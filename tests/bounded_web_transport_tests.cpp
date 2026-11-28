@@ -288,5 +288,100 @@ int main(){
     request(slow_asset[1]);web.handleClient();assert(web.assetBusy());
     web.close();assert(!web.assetBusy() && ingress_allocations==0);
     assert(drain(slow_asset[1]).find("Content-Length: 8")!=std::string::npos);
+    // Read-only API replies, including exact chunk framing from the
+    // unchanged JSON serializers, now survive real socket backpressure.
+    // A different API read and a control POST must remain dispatchable.
+    int slow_json[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,slow_json)==0);
+    assert(setsockopt(slow_json[0],SOL_SOCKET,SO_SNDBUF,&buf,sizeof(buf))==0);
+    std::string json_part(7051,'q'),expected_wire="HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for(int i=0;i<3;++i) {
+        char length[32];std::snprintf(length,sizeof(length),"%zx\r\n",json_part.size());
+        expected_wire+=length+json_part+"\r\n";
+    }
+    expected_wire+="0\r\n\r\n";
+    const auto json_abort_before=web.responseAborts();
+    fake_clock=100;const auto json_start=fake_clock;
+    web.attach(slow_json[0],[&](){
+        assert(web.header("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")>0);
+        web.startChunks();
+        for(int i=0;i<3;++i)assert(web.streamContent(json_part.data(),json_part.size()));
+        assert(web.streamContent(""));
+    });
+    send_all(slow_json[1],"GET /api/history?range=24h HTTP/1.1\r\nHost: lite\r\n\r\n");
+    web.handleClient();
+    assert(web.deferredApiCount()==1 && ingress_allocations==1);
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,fast)==0);
+    web.attach(fast[0],[&](){web.send(200,"application/json","{\"ok\":true}");});
+    send_all(fast[1],"GET /api/status HTTP/1.1\r\nHost: lite\r\n\r\n");
+    web.handleClient();assert(drain(fast[1]).find("{\"ok\":true}")!=std::string::npos);
+    assert(web.deferredApiCount()==1);
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,fast)==0);
+    web.attach(fast[0],[&](){assert(web.method()==HTTP_POST);assert(web.header("POST_OK")==7);});
+    send_all(fast[1],"POST /api/settings HTTP/1.1\r\nHost: lite\r\nContent-Length: 0\r\n\r\n");
+    web.handleClient();assert(drain(fast[1])=="POST_OK");
+    received.clear();done=false;
+    for(int turns=0;turns<400 && !done;++turns) {
+        fake_clock+=200;const auto tick=fake_clock;
+        web.handleClient();assert(fake_clock-tick<=1);
+        char bytes[256];const auto n=recv(slow_json[1],bytes,sizeof(bytes),MSG_DONTWAIT);
+        if(n>0)received.append(bytes,size_t(n));
+        else if(n==0)done=true;
+        else assert(errno==EAGAIN || errno==EWOULDBLOCK);
+    }
+    assert(done && received==expected_wire);
+    assert(fake_clock-json_start>web_response_budget_ms && web.responseAborts()==json_abort_before);
+    assert(!web.deferredApiCount() && !ingress_allocations);
+    close(slow_json[1]);
+
+    // Oversize and allocation failures cannot leak a partial successful
+    // response. Both are explicit 503s; the next API request still works.
+    for(bool allocation_failure:{false,true}) {
+        assert(socketpair(AF_UNIX,SOCK_STREAM,0,fast)==0);
+        web.attach(fast[0],[&](){
+            if(allocation_failure)fail_ingress_allocation=true;
+            const auto n=web.header("HTTP/1.1 200 OK\r\n\r\n");
+            fail_ingress_allocation=false;
+            if(allocation_failure)assert(n==0);
+            else assert(web.streamContent(large.data(),large.size())==false);
+            assert(web.responseAborted());
+        });
+        send_all(fast[1],"GET /api/history HTTP/1.1\r\nHost: lite\r\n\r\n");
+        web.handleClient();
+        auto error=drain(fast[1]);
+        assert(error.find("503 Response")!=std::string::npos && error.find("200 OK")==std::string::npos);
+        assert(error.find("RESPONSE_UNAVAILABLE")!=std::string::npos);
+        assert(!web.deferredApiCount() && !ingress_allocations);
+    }
+    // At most two API snapshots. A third request gets an explicit busy
+    // response; the page's separate slot is not taken by API readers.
+    int stalled_api[2][2];
+    for(auto& sock:stalled_api) {
+        assert(socketpair(AF_UNIX,SOCK_STREAM,0,sock)==0);
+        assert(setsockopt(sock[0],SOL_SOCKET,SO_SNDBUF,&buf,sizeof(buf))==0);
+        web.attach(sock[0],[&](){
+            assert(web.header("HTTP/1.1 200 OK\r\n\r\n")>0);
+            assert(web.streamContent(json_part.data(),json_part.size()));
+            assert(web.streamContent(json_part.data(),json_part.size()));
+        });
+        send_all(sock[1],"GET /api/history HTTP/1.1\r\nHost: lite\r\n\r\n");
+        web.handleClient();
+    }
+    assert(web.deferredApiCount()==2 && ingress_allocations==2);
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,fast)==0);
+    web.attach(fast[0],[&](){assert(false);});
+    send_all(fast[1],"GET /api/status HTTP/1.1\r\nHost: lite\r\n\r\n");
+    web.handleClient();
+    assert(drain(fast[1]).find("RESPONSE_BUSY")!=std::string::npos);
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,fast)==0);
+    web.attach(fast[0],[&](){
+        assert(web.deferAsset("text/html",reinterpret_cast<const uint8_t*>("page"),4));
+    });
+    request(fast[1]);web.handleClient();assert(web.assetBusy());web.handleClient();
+    assert(drain(fast[1]).find("page")!=std::string::npos && web.deferredApiCount()==2);
+    const auto stalled_aborts=web.responseAborts();
+    fake_clock+=web_asset_idle_ms;web.handleClient();
+    assert(web.deferredApiCount()==0 && ingress_allocations==0 && web.responseAborts()==stalled_aborts+2);
+    for(auto& sock:stalled_api)assert(drain(sock[1]).size()<json_part.size()*2);
+    assert(web.unbounded_finalizers==0);
     std::cout<<"PASS actual CottageWebServer ingress and output: fairness, preconnect, bounded partial request, timeout categories, recovery and chunk framing\n";
 }

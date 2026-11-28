@@ -4047,6 +4047,7 @@ static void status_endpoint() {
     // high-water mark covers /api/status and /api/mpc serialization.
     cJSON_AddNumberToObject(root,"loop_stack_free",uxTaskGetStackHighWaterMark(nullptr));
     cJSON_AddNumberToObject(root,"web_response_aborts",web.responseAborts());
+    cJSON_AddNumberToObject(root,"web_deferred_api_responses",web.deferredApiCount());
     cJSON_AddNumberToObject(root,"web_request_rejects",web.requestRejects());
     cJSON_AddNumberToObject(root,"web_request_timeouts",web.requestTimeouts());
     cJSON_AddNumberToObject(root,"web_idle_timeouts",web.idleTimeouts());

@@ -32,6 +32,7 @@ public:
     bool assetBusy()const{return asset_.data!=nullptr;}
     bool deferAsset(const char* type,const uint8_t* data,size_t size,uint8_t* owned=nullptr);
     bool responseAborted()const{return aborted_;}
+    size_t deferredApiCount()const;
     bool acceptsGzip()const {
         return enevina::cottage::accepts_gzip(ingress_.head().headers);
     }
@@ -55,7 +56,18 @@ private:
         uint8_t* owned=nullptr;
         size_t size=0,sent=0;
         uint32_t started=0,last_progress=0;
+        bool scrub=false;
     } asset_{};
+    std::array<DeferredAsset,enevina::cottage::web_api_response_slots> api_responses_{};
+    DeferredAsset* capture_slot_=nullptr;
+    uint8_t* capture_data_=nullptr;
+    size_t capture_size_=0,capture_capacity_=0;
+    size_t appendCapture(const char*,size_t);
+    void discardCapture();
+    void finishCapture();
+    void pollDeferred(DeferredAsset&);
+    void closeDeferred(DeferredAsset&,bool aborted);
+    DeferredAsset* freeApiSlot();
     void pollAsset();
     void closeAsset(bool aborted);
     void finishRequest();

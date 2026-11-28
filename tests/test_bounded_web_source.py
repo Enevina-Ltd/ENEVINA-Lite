@@ -31,6 +31,17 @@ class BoundedWebSource(unittest.TestCase):
         self.assertNotIn('_parseArguments(',c)
         self.assertIn('args[i].key==arg.key',c)
         self.assertIn('finishRequest();',c)
+    def test_read_api_snapshots_do_not_block_socket_writes(self):
+        c=(FW/'src/cottage_bounded_web.cpp').read_text()
+        self.assertIn('_currentMethod==HTTP_GET && path.size()>=5',c)
+        self.assertIn('capture_slot_?appendCapture(data,size):writeBounded(data,size)',c)
+        self.assertIn('for(auto& r:api_responses_)pollDeferred(r)',c)
+        self.assertIn('size>web_api_response_limit-capture_size_',c)
+        self.assertIn('wipe_response(r.owned,r.size)',c)
+        self.assertIn('if(capture_slot_)finishCapture();',c)
+        self.assertIn('return _currentClientWrite(bytes,count);',c)
+        self.assertNotIn('web_response_budget_ms',c.split('void CottageWebServer::pollDeferred',1)[1].split('void CottageWebServer::handleClient',1)[0])
+
     def test_every_stream_uses_explicit_chunk_transport(self):
         for p in (FW/'src').glob('*.cpp'):
             self.assertNotIn('web.sendContent(',p.read_text(),p.name)

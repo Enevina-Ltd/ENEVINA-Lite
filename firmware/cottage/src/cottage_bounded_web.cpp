@@ -33,6 +33,7 @@ void release_request_buffer(char*& buffer,HttpIngress& ingress) {
 bool retryable_socket_error(){return errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR;}
 }
 void CottageWebServer::finishRequest() {
+    discardCapture();
     _currentClient.stop();
     _currentStatus=HC_NONE;
     _currentHandler=nullptr;
@@ -53,6 +54,7 @@ void CottageWebServer::closePending(Pending& p) {
 void CottageWebServer::finishAllRequests() {
     finishRequest();
     closeAsset(false);
+    for(auto& response:api_responses_)closeDeferred(response,false);
     for(auto& p:pending_)closePending(p);
 }
 void CottageWebServer::close() {
@@ -186,17 +188,97 @@ bool CottageWebServer::pollPending(Pending& p) {
     }
     start_ms_=millis();aborted_=false;
     ++completed_requests_;
+    // A read-only API route must not hold the control loop while TCP is
+    // backpressured. Capture its entire already-authorized HTTP response
+    // (including the explicit chunk framing), then transfer ownership.
+    const auto path=ingress_.head().path;
+    if(_currentMethod==HTTP_GET && path.size()>=5 && path.substr(0,5)=="/api/") {
+        capture_slot_=freeApiSlot();
+        if(!capture_slot_) {
+            ++resource_rejects_;
+            send(503,"application/json","{\"error\":\"RESPONSE_BUSY\"}");
+            finishRequest();return true;
+        }
+    }
     _handleRequest();
+    if(capture_slot_)finishCapture();
     finishRequest();
     return true;
 }
-void CottageWebServer::closeAsset(bool aborted) {
-    if(aborted && assetBusy())++aborts_;
-    asset_.client.stop();
-    if(asset_.owned)heap_caps_free(asset_.owned);
-    asset_.data=nullptr;asset_.owned=nullptr;
-    asset_.size=asset_.sent=0;
+namespace {
+// API snapshots may contain private settings or authorization metadata.
+void wipe_response(uint8_t* bytes,size_t size) {
+    volatile uint8_t* p=bytes;
+    for(size_t i=0;i<size;++i)p[i]=0;
 }
+}
+size_t CottageWebServer::deferredApiCount()const {
+    size_t count=0;
+    for(const auto& r:api_responses_)if(r.data)++count;
+    return count;
+}
+CottageWebServer::DeferredAsset* CottageWebServer::freeApiSlot() {
+    for(auto& r:api_responses_)if(!r.data)return &r;
+    return nullptr;
+}
+void CottageWebServer::discardCapture() {
+    if(capture_data_) {
+        wipe_response(capture_data_,capture_size_);
+        heap_caps_free(capture_data_);
+    }
+    capture_data_=nullptr;capture_size_=capture_capacity_=0;capture_slot_=nullptr;
+}
+size_t CottageWebServer::appendCapture(const char* data,size_t size) {
+    if(!size || aborted_)return 0;
+    if(!data || size>web_api_response_limit-capture_size_) {
+        abortResponse();return 0;
+    }
+    const size_t need=capture_size_+size;
+    if(need>capture_capacity_) {
+        size_t capacity=capture_capacity_?capture_capacity_:web_api_response_initial;
+        while(capacity<need)capacity=std::min(web_api_response_limit,capacity*2);
+        auto* buffer=static_cast<uint8_t*>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+        if(!buffer){abortResponse();return 0;}
+        if(capture_data_) {
+            std::memcpy(buffer,capture_data_,capture_size_);
+            wipe_response(capture_data_,capture_size_);
+            heap_caps_free(capture_data_);
+        }
+        capture_data_=buffer;capture_capacity_=capacity;
+    }
+    std::memcpy(capture_data_+capture_size_,data,size);
+    capture_size_=need;
+    return size;
+}
+void CottageWebServer::finishCapture() {
+    if(aborted_ || _chunked || !capture_size_ || _currentClient.fd()<0) {
+        // No partial 200 was transmitted. Send an explicit bounded error
+        // instead, with neither stale Content-Length nor Transfer-Encoding.
+        discardCapture();_chunked=false;_responseHeaders="";
+        _contentLength=CONTENT_LENGTH_NOT_SET;aborted_=false;
+        ++resource_rejects_;
+        send(503,"application/json","{\"error\":\"RESPONSE_UNAVAILABLE\"}");
+        return;
+    }
+    auto& r=*capture_slot_;
+    r.client=std::move(_currentClient);_currentClient.stop();
+    r.data=r.owned=capture_data_;r.size=capture_size_;r.sent=0;r.scrub=true;
+    r.started=r.last_progress=millis();
+    capture_data_=nullptr;capture_size_=capture_capacity_=0;capture_slot_=nullptr;
+    // Short replies typically complete this turn; congested replies
+    // remain in their bounded slot while subsequent requests run.
+    pollDeferred(r);
+}
+void CottageWebServer::closeDeferred(DeferredAsset& r,bool aborted) {
+    if(aborted && r.data)++aborts_;
+    r.client.stop();
+    if(r.owned) {
+        if(r.scrub)wipe_response(r.owned,r.size);
+        heap_caps_free(r.owned);
+    }
+    r.data=nullptr;r.owned=nullptr;r.size=r.sent=0;r.scrub=false;
+}
+void CottageWebServer::closeAsset(bool aborted) {closeDeferred(asset_,aborted);}
 bool CottageWebServer::deferAsset(const char* type,const uint8_t* data,size_t size,uint8_t* owned) {
     if(assetBusy() || !data || !size || size>1024u*1024u) {
         if(owned)heap_caps_free(owned);
@@ -217,26 +299,27 @@ bool CottageWebServer::deferAsset(const char* type,const uint8_t* data,size_t si
     asset_.started=asset_.last_progress=millis();
     return true;
 }
-void CottageWebServer::pollAsset() {
-    if(!assetBusy())return;
-    if(web_asset_expired(millis(),asset_.started,asset_.last_progress) ||
-       asset_.client.fd()<0){closeAsset(true);return;}
-    // No sleeps, no waiting on a congested socket, and no extra task.
-    // A slow dashboard reader cannot prevent the next control-loop turn.
+void CottageWebServer::pollDeferred(DeferredAsset& r) {
+    if(!r.data)return;
+    if(web_asset_expired(millis(),r.started,r.last_progress) ||
+       r.client.fd()<0){closeDeferred(r,true);return;}
+    // Each admitted response has a fixed nonblocking write quota.
     for(unsigned i=0;i<web_asset_writes_per_poll;++i) {
-        const size_t count=std::min(asset_.size-asset_.sent,web_write_block);
-        const int n=::send(asset_.client.fd(),asset_.data+asset_.sent,count,MSG_DONTWAIT);
+        const size_t count=std::min(r.size-r.sent,web_write_block);
+        const int n=::send(r.client.fd(),r.data+r.sent,count,MSG_DONTWAIT);
         if(n<=0) {
-            if(n<0 && !retryable_socket_error())closeAsset(true);
+            if(n<0 && !retryable_socket_error())closeDeferred(r,true);
             return;
         }
-        if(size_t(n)>count){closeAsset(true);return;}
-        asset_.sent+=size_t(n);asset_.last_progress=millis();
-        if(asset_.sent==asset_.size){closeAsset(false);return;}
+        if(size_t(n)>count){closeDeferred(r,true);return;}
+        r.sent+=size_t(n);r.last_progress=millis();
+        if(r.sent==r.size){closeDeferred(r,false);return;}
     }
 }
+void CottageWebServer::pollAsset() {pollDeferred(asset_);}
 void CottageWebServer::handleClient() {
     pollAsset();
+    for(auto& r:api_responses_)pollDeferred(r);
     // First give both established connections a nonblocking turn.
     // A ready request is dispatched even when the other socket is idle.
     for(size_t offset=0;offset<pending_.size();++offset) {
@@ -273,6 +356,7 @@ void CottageWebServer::handleClient() {
     if(_nullDelay)delay(1);
 }
 void CottageWebServer::abortResponse() {
+    if(capture_slot_) {aborted_=true;_chunked=false;return;}
     if(!aborted_)++aborts_;
     aborted_=true;
     // Prevent the SDK finalizer from attempting an unbounded chunk footer.
@@ -297,20 +381,20 @@ size_t CottageWebServer::writeBounded(const char* data,size_t size) {
     return sent;
 }
 size_t CottageWebServer::_currentClientWrite(const char* data,size_t size) {
-    return writeBounded(data,size);
+    return capture_slot_?appendCapture(data,size):writeBounded(data,size);
 }
 size_t CottageWebServer::_currentClientWrite_P(PGM_P data,size_t size) {
     // ESP32 PROGMEM is memory mapped, exactly as WiFiClient::write_P.
-    return writeBounded(data,size);
+    return _currentClientWrite(data,size);
 }
 bool CottageWebServer::streamContent(const char* data) {
     return data && streamContent(data,std::strlen(data));
 }
 bool CottageWebServer::streamContent(const char* data,size_t size) {
     if(aborted_ || !data)return false;
-    if(!_chunked)return writeBounded(data,size)==size;
+    if(!_chunked)return _currentClientWrite(data,size)==size;
     const bool ok=bounded_http_chunk(data,size,[this](const char* bytes,size_t count){
-        return writeBounded(bytes,count);
+        return _currentClientWrite(bytes,count);
     });
     if(!ok)abortResponse();
     else if(!size)_chunked=false;

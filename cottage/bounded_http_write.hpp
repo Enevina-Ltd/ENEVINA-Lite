@@ -12,7 +12,12 @@ namespace enevina::cottage {
 inline constexpr uint32_t web_response_budget_ms=3500;
 inline constexpr size_t web_write_block=4096;
 // Large immutable dashboard bodies have their own bounded lifetime.
-// The normal 3.5-second synchronous route budget stays unchanged.
+// The normal 3.5-second synchronous mutation/short route budget stays unchanged.
+// Read-only API responses are assembled in a bounded PSRAM snapshot and
+// drained by the same nonblocking mechanism, independently of the page.
+inline constexpr size_t web_api_response_limit=128u*1024u;
+inline constexpr size_t web_api_response_initial=4096u;
+inline constexpr size_t web_api_response_slots=2;
 inline constexpr uint32_t web_asset_idle_ms=10000;
 inline constexpr uint32_t web_asset_total_ms=180000;
 inline constexpr unsigned web_asset_writes_per_poll=4;
