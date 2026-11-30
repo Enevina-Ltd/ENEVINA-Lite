@@ -501,6 +501,35 @@ void test_planner() {
         CHECK(!plan_mpc(pi,nullptr).energy_in_kwh); }
 }
 
+void test_terminal_stock_value_is_bounded_and_not_billed() {
+    Parameters p=closed_loop::true_cottage();
+    p.planning_min_c=10.0;p.maximum_indoor_c=14.0;
+    p.min_heat_minutes=p.min_off_minutes=15;p.switching_penalty_eur=0;
+    const State initial{12.0,false,120};
+    std::array<Period,4> periods{};
+    for(auto& d:periods)d={0.0,0.15,0,1};
+    MpcRunControls controls{};
+    controls.terminal_min_c=11.5;
+    const auto normal=optimize(p,initial,periods.data(),periods.size(),3*1024*1024,controls);
+    controls.terminal_value_per_c=0.25;controls.terminal_value_cap_c=0.4;
+    const auto valued=optimize(p,initial,periods.data(),periods.size(),3*1024*1024,controls);
+    CHECK(normal.status==MpcStatus::Ok && valued.status==MpcStatus::Ok);
+    CHECK(valued.final_c>=controls.terminal_min_c-1e-8);
+    const auto objective=[&](const MpcResult& r) {
+        return r.cost_eur-controls.terminal_value_per_c*
+            std::clamp(r.final_c-controls.terminal_min_c,0.,controls.terminal_value_cap_c);
+    };
+    CHECK(objective(valued)<=objective(normal)+1e-5);
+    State state=initial;
+    double bill=0;
+    for(size_t i=0;i<valued.count;++i) {
+        const auto st=advance(p,state,periods[i],valued.heat_16_c[i]!=0);
+        bill+=st.electric_kwh*periods[i].total_price_eur_per_kwh;state=st.next;
+    }
+    CHECK(std::fabs(bill-valued.cost_eur)<1e-9);
+    controls.terminal_value_cap_c=-1;
+    CHECK(optimize(p,initial,periods.data(),periods.size(),3*1024*1024,controls).status==MpcStatus::InvalidInput);
+}
 void test_afterheat_is_consistent() {
     // MPC search and exact replay use the same after-heat term.
     Parameters p=closed_loop::true_cottage();
@@ -755,6 +784,7 @@ int main() {
     test_arbiter_order_and_fallbacks();
     test_arbiter_feeds_existing_policy();
     test_planner();
+    test_terminal_stock_value_is_bounded_and_not_billed();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}
     std::puts("cottage_mpc_control_tests: all passed");

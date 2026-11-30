@@ -88,6 +88,7 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     // postponement. The terminal condition below also protects heat stock.
     const size_t minimum=std::max(in.min_slots,4*dwell/slot_minutes);
     if(b.count<minimum)return no_plan(MpcFallback::HorizonTooShort);
+    const size_t available=b.count;
     const auto qualification=qualify_horizon(cal,in.now_utc,b.count);
     if(qualification.slots<minimum)return no_plan(MpcFallback::ModelValidating);
     if(b.count>qualification.slots) {
@@ -168,6 +169,35 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
             // initial state does not carry a forecast error margin.
             controls.terminal_min_c=std::max(band.target_c,
                 p.planning_min_c+periods[count-1].lower_margin_c);
+            // Value the usable heat above the terminal floor/target only
+            // against the next known slot's real heating deficit and tariff.
+            // If no tail is known, do not manufacture a continuation price.
+            controls.terminal_value_per_c=0;
+            controls.terminal_value_cap_c=0;
+            if(count<available) {
+                auto tail=periods[count];
+                tail.lower_margin_c=tail.upper_margin_c=0;
+                tail.internal_gain_kw=gain_kw;
+                if(tail.outdoor_c>=lo && tail.outdoor_c<=hi &&
+                   std::isfinite(tail.total_price_eur_per_kwh) &&
+                   tail.total_price_eur_per_kwh>0) {
+                    const State off{controls.terminal_min_c,false,600};
+                    const double native=rec.variable_setpoints?
+                        in.pump_limits.quantized(std::min(in.pump_limits.maximum_c,
+                            band.target_c+p.thermostat_band_c)):cn105_minimum_heat_setpoint_c;
+                    const State on{controls.terminal_min_c,true,600};
+                    const auto coast=advance_setpoint(p,off,tail,0);
+                    const auto heat=advance_setpoint(p,on,tail,native);
+                    const double alpha=std::exp(-p.loss_kw_per_c*slot_hours/p.thermal_mass_kwh_per_c);
+                    const double response=heat.next.indoor_c-coast.next.indoor_c;
+                    const double delta=heat.electric_kwh-coast.electric_kwh;
+                    if(response>0 && delta>0 && alpha>0 && std::isfinite(coast.next.indoor_c)) {
+                        controls.terminal_value_cap_c=std::max(0.0,
+                            (controls.terminal_min_c-coast.next.indoor_c)/alpha);
+                        controls.terminal_value_per_c=alpha*delta/response*tail.total_price_eur_per_kwh;
+                    }
+                }
+            }
             if(envelope_ok && controls.terminal_min_c<=p.maximum_indoor_c-periods[count-1].upper_margin_c &&
                in.indoor_c<=p.maximum_indoor_c) {
                 const auto now=clock();

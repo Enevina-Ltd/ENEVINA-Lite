@@ -41,6 +41,8 @@ bool history_model_present(bool variable); // true also when absence cannot be v
 // The fixed-model reset also erases this file or advances its bound epoch.
 enevina::cottage::CheckpointRead history_maintenance_read(uint8_t* data,size_t cap,size_t& used);
 bool history_maintenance_write(const uint8_t* data,size_t used);
+enevina::cottage::CheckpointRead history_maintenance_trials_read(uint8_t* data,size_t cap,size_t& used);
+bool history_maintenance_trials_write(const uint8_t* data,size_t used);
 enevina::cottage::CheckpointRead history_baseload_read(uint8_t* data,size_t cap,size_t& used);
 bool history_baseload_write(const uint8_t* data,size_t used);
 bool history_maintenance_present(); // true if absence cannot be verified

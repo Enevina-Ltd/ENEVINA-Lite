@@ -122,6 +122,26 @@ struct MaintenanceCycleImage {
 static_assert(sizeof(MaintenanceCycleDiskRecord)==80,"cycle record layout");
 static_assert(offsetof(MaintenanceCycleImage,crc)==952 && sizeof(MaintenanceCycleImage)==960,
               "cycle checkpoint layout");
+// Separate, rollback-compatible checkpoint for completed phase trials.
+// The v1 ordinary cycle image is unchanged. No pending trial, active
+// control authorization or unconfirmed transition is persisted.
+struct MaintenanceTrialDiskRecord {
+    MaintenanceCycleDiskRecord cycle{};
+    double total_kwh=0,total_cost=0,run_hours=0,off_hours=0,min_room_c=0;
+    double startup_kwh=0,reported_defrost_kwh=0,baseload_kwh=0,loss_degree_hours=0;
+    double lower=0,upper=0,mean_tariff=0;
+    uint8_t flags=0,reserved[7]{};
+};
+struct MaintenanceTrialImage {
+    uint32_t magic=0x31544D45u,version=1;
+    uint32_t identity=0,meter=0,tariff=0,reserved=0;
+    double target=0,lower=0,upper=0,regime_w=0;
+    MaintenanceTrialDiskRecord latest[4]{},previous[4]{};
+    uint32_t counts[4]{};
+    uint16_t crc=0;
+    uint8_t tail[6]{};
+};
+static_assert(sizeof(MaintenanceTrialImage)<=2048,"phase evidence checkpoint bounded");
 class MaintenanceCycleLearner {
 public:
     void reset(){this->~MaintenanceCycleLearner();new(this) MaintenanceCycleLearner{};}
@@ -179,6 +199,44 @@ public:
         // Never resume an unfinished experiment at a high ceiling. Rechoose
         // only from comparable, qualified completed cycles, or candidate 0.
         candidate_=choose(sample.outdoor_c,true);restored_=true;
+        return true;
+    }
+    bool save_trials(const MaintenanceCycleKey& key,MaintenanceTrialImage& image) const {
+        if(!enabled_ || !key.valid() || key.meter!=identity_ || key.target!=target_ ||
+           !std::isfinite(regime_w_) || regime_w_<0)return false;
+        new(&image) MaintenanceTrialImage{};
+        image.identity=key.identity;image.meter=key.meter;image.tariff=key.tariff;
+        image.target=key.target;image.lower=key.lower;image.upper=key.upper;
+        image.regime_w=regime_w_;
+        for(size_t i=0;i<trials_.size();++i) {
+            image.latest[i]=encode_trial(trials_[i]);
+            image.previous[i]=encode_trial(previous_trials_[i]);
+            image.counts[i]=trial_counts_[i];
+        }
+        image.crc=history_crc16(reinterpret_cast<const uint8_t*>(&image),offsetof(MaintenanceTrialImage,crc));
+        return true;
+    }
+    bool restore_trials(const MaintenanceCycleKey& key,const MaintenanceCycleSample& sample,
+                        const MaintenanceTrialImage& image) {
+        if(!enabled_ || !restored_ || !key.valid() || !valid_sample(sample,key.meter) ||
+           key.meter!=identity_ || key.target!=target_ ||
+           image.magic!=0x31544D45u || image.version!=1 || image.reserved ||
+           image.crc!=history_crc16(reinterpret_cast<const uint8_t*>(&image),offsetof(MaintenanceTrialImage,crc)) ||
+           !(key==MaintenanceCycleKey{image.identity,image.meter,image.tariff,image.target,image.lower,image.upper}) ||
+           !std::isfinite(image.regime_w) || image.regime_w<0 || image.regime_w>20000 ||
+           std::fabs(regime_w_-image.regime_w)>std::max(25.0,0.15*image.regime_w) ||
+           std::fabs(sample.base_w-image.regime_w)>std::max(25.0,0.15*image.regime_w))return false;
+        for(size_t i=0;i<trials_.size();++i) {
+            const auto& a=image.latest[i];const auto& b=image.previous[i];
+            if(!valid_trial_record(a,sample.utc) || !valid_trial_record(b,sample.utc) ||
+               image.counts[i]<unsigned(a.cycle.flags!=0)+unsigned(b.cycle.flags!=0) ||
+               (b.cycle.flags && (!a.cycle.flags || b.cycle.end_utc>=a.cycle.end_utc)))return false;
+        }
+        for(size_t i=0;i<trials_.size();++i) {
+            trials_[i]=decode_trial(image.latest[i],sample.utc);
+            previous_trials_[i]=decode_trial(image.previous[i],sample.utc);
+            trial_counts_[i]=image.counts[i];
+        }
         return true;
     }
     MaintenanceCycleReport observe(bool enabled,uint32_t identity,uint32_t site_generation,
@@ -398,6 +456,48 @@ private:
         return {true,r.energy,r.hours,r.outdoor,r.mean,r.peak,r.cost,
             (r.flags&2)!=0,r.start,r.end,r.end_utc};
     }
+    static MaintenanceTrialDiskRecord encode_trial(const TrialCycleObservation& t) {
+        MaintenanceTrialDiskRecord r{};
+        if(!t.cycle.valid)return r;
+        r.cycle=encode(t.cycle);r.total_kwh=t.total_kwh;r.total_cost=t.total_cost;
+        r.run_hours=t.run_hours;r.off_hours=t.off_hours;r.min_room_c=t.min_room_c;
+        r.startup_kwh=t.startup_kwh;r.reported_defrost_kwh=t.reported_defrost_kwh;
+        r.baseload_kwh=t.baseload_kwh;r.loss_degree_hours=t.loss_degree_hours;
+        r.lower=t.lower;r.upper=t.upper;r.mean_tariff=t.mean_tariff;
+        r.flags=uint8_t(unsigned(t.startup_seen)|(unsigned(t.defrost_seen)<<1)|
+            (unsigned(t.phase_end_seen)<<2)|(unsigned(t.equal_thermal_endpoints)<<3)|
+            (unsigned(t.tariff_advice_seen)<<4));
+        return r;
+    }
+    static bool valid_trial_record(const MaintenanceTrialDiskRecord& r,int64_t now) {
+        if(r.flags>31 || !valid_record(r.cycle,now))return false;
+        if(!r.cycle.flags)return r.flags==0;
+        const double finite_values[]={r.total_kwh,r.total_cost,r.run_hours,r.off_hours,
+            r.min_room_c,r.startup_kwh,r.reported_defrost_kwh,r.baseload_kwh,
+            r.loss_degree_hours,r.lower,r.upper,r.mean_tariff};
+        for(double v:finite_values)if(!std::isfinite(v))return false;
+        return r.total_kwh>=0 && r.total_kwh<=40*r.cycle.hours &&
+            r.run_hours>=0 && r.off_hours>=0 &&
+            std::fabs(r.run_hours+r.off_hours-r.cycle.hours)<=0.001 &&
+            r.lower>=5 && r.upper<=26 && r.lower<r.upper &&
+            r.min_room_c>=r.lower && r.cycle.peak<=r.upper &&
+            r.startup_kwh>=0 && r.reported_defrost_kwh>=0 &&
+            r.baseload_kwh>=0 && r.loss_degree_hours>=0 &&
+            std::fabs(r.total_kwh-r.baseload_kwh-r.cycle.energy)<=0.001 &&
+            (!(r.flags&8) || std::fabs(r.cycle.start-r.cycle.end)<=0.5);
+    }
+    static TrialCycleObservation decode_trial(const MaintenanceTrialDiskRecord& r,int64_t now) {
+        TrialCycleObservation t{};
+        t.cycle=decode(r.cycle,now);
+        if(!t.cycle.valid)return t;
+        t.total_kwh=r.total_kwh;t.total_cost=r.total_cost;t.run_hours=r.run_hours;
+        t.off_hours=r.off_hours;t.min_room_c=r.min_room_c;t.startup_kwh=r.startup_kwh;
+        t.reported_defrost_kwh=r.reported_defrost_kwh;t.baseload_kwh=r.baseload_kwh;
+        t.loss_degree_hours=r.loss_degree_hours;t.lower=r.lower;t.upper=r.upper;t.mean_tariff=r.mean_tariff;
+        t.startup_seen=r.flags&1;t.defrost_seen=r.flags&2;t.phase_end_seen=r.flags&4;
+        t.equal_thermal_endpoints=r.flags&8;t.tariff_advice_seen=r.flags&16;
+        return t;
+    }
     static bool valid_sample(const MaintenanceCycleSample& s,uint32_t id) {
         return s.valid && id && s.meter_id==id && s.utc>0 &&
             std::isfinite(s.room_c) && s.room_c>=-10 && s.room_c<=40 &&
@@ -435,6 +535,7 @@ private:
             previous_trials_[i]=trials_[i];
             trials_[i]=trial_stats_;
             ++trial_counts_[i];
+            dirty_=true;
             open_=false;
             return;
         }

@@ -129,6 +129,8 @@ LfsFile validation_files[2][2]={{LfsFile(kValidationPaths[0][0]),LfsFile(kValida
     {LfsFile(kValidationPaths[1][0]),LfsFile(kValidationPaths[1][1])}};
 constexpr char kMaintenancePath[]="/maint1.bin";
 LfsFile maintenance_file(kMaintenancePath);
+constexpr char kMaintenanceTrialsPath[]="/mtrial1.bin";
+LfsFile maintenance_trials_file(kMaintenanceTrialsPath);
 LfsFile open_slot_file("/histopen1.bin"),baseload_file("/base1.bin");
 struct OpenSlotFile {HistoryOpenSlot slot;uint16_t crc;};
 bool ota_history_frozen=false; // protected by guard
@@ -216,6 +218,7 @@ void history_initialize() {
     records_file.remove_stale_temp();
     events_file.remove_stale_temp();
     maintenance_file.remove_stale_temp();
+    maintenance_trials_file.remove_stale_temp();
     for(auto& domain:validation_files)for(auto& file:domain)file.remove_stale_temp();
     open_slot_file.remove_stale_temp();
     baseload_file.remove_stale_temp();
@@ -426,6 +429,10 @@ bool history_model_erase(bool variable) {
         const bool cycle_erased=(!maintenance_file.exists() || LittleFS.remove(kMaintenancePath)) &&
             !maintenance_file.exists();
         ok=ok && cycle_erased;
+        maintenance_trials_file.remove_stale_temp();
+        const bool trials_erased=(!maintenance_trials_file.exists() || LittleFS.remove(kMaintenanceTrialsPath)) &&
+            !maintenance_trials_file.exists();
+        ok=ok && trials_erased;
     }
     xSemaphoreGive(guard);return ok;
 }
@@ -449,6 +456,18 @@ bool history_maintenance_write(const uint8_t* data,size_t used) {
     xSemaphoreGive(guard);return ok;
 }
 
+CheckpointRead history_maintenance_trials_read(uint8_t* data,size_t cap,size_t& used) {
+    used=0;
+    if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)
+        return CheckpointRead::Error;
+    const auto result=read_model_checkpoint(maintenance_trials_file,data,cap,used);
+    xSemaphoreGive(guard);return result;
+}
+bool history_maintenance_trials_write(const uint8_t* data,size_t used) {
+    if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)return false;
+    const bool ok=write_model_checkpoint(maintenance_trials_file,data,used);
+    xSemaphoreGive(guard);return ok;
+}
 CheckpointRead history_baseload_read(uint8_t* data,size_t cap,size_t& used) {
     used=0;
     if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)

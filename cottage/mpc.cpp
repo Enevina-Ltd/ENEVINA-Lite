@@ -97,6 +97,10 @@ MpcResult optimize(const Parameters& p, const State& initial,
         initial.indoor_c > p.maximum_indoor_c ||
         initial.indoor_c < p.critical_c ||
         memory_budget_bytes==0 ||
+        !std::isfinite(controls.terminal_value_per_c) ||
+        controls.terminal_value_per_c<0 ||
+        !std::isfinite(controls.terminal_value_cap_c) ||
+        controls.terminal_value_cap_c<0 ||
         ((controls.workspace_alloc==nullptr)!=(controls.workspace_free==nullptr)) ||
         (std::isfinite(controls.terminal_min_c) &&
          controls.terminal_min_c > p.maximum_indoor_c))
@@ -333,9 +337,14 @@ MpcResult optimize(const Parameters& p, const State& initial,
            !terminals.push_back(i))return interrupted(MpcStatus::ResourceLimit);
     }
     if(terminals.empty()) {result.status=MpcStatus::Infeasible;return result;}
+    const auto terminal_objective=[&](uint16_t idx) {
+        const double usable=std::clamp(double(current[idx].temperature)-end_min,0.0,
+                                      controls.terminal_value_cap_c);
+        return double(current[idx].objective)-controls.terminal_value_per_c*usable;
+    };
     std::sort(terminals.begin(),terminals.end(),[&](uint16_t a,uint16_t b) {
-        if(current[a].objective!=current[b].objective)
-            return current[a].objective<current[b].objective;
+        const double a_cost=terminal_objective(a),b_cost=terminal_objective(b);
+        if(a_cost!=b_cost)return a_cost<b_cost;
         if(current[a].temperature!=current[b].temperature)
             return current[a].temperature>current[b].temperature;
         return a<b;

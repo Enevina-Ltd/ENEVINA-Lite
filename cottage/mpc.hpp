@@ -36,6 +36,12 @@ struct MpcRunControls {
     // by receding-horizon control, where "end >= now" ratchets the room up
     // after every pre-heat and can make the next plan infeasible.
     double terminal_min_c=__builtin_nan("");
+    // Value only thermal stock above the terminal requirement that can
+    // displace near-term, positively priced heating. The planner supplies
+    // both the marginal value and a finite usable stock cap. No credit is
+    // included in reported electricity or monetary consumption.
+    double terminal_value_per_c=0;
+    double terminal_value_cap_c=0;
     // The planner supplies a sorted set of adapter-approved heating setpoints.
     // The legacy fixed-setpoint mode still considers only 16 C and OFF.
     std::array<double,4> heat_setpoints_c{};

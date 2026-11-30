@@ -119,6 +119,23 @@ static void trial_control_regression() {
     assert(result.total_kwh>result.cycle.energy_kwh && result.loss_degree_hours>0);
     assert(std::abs(result.total_kwh-result.cycle.energy_kwh-result.baseload_kwh)<1e-9);
     assert(f.r.completed==0 && f.r.trial_counts[1]==1);
+    // Completed phase evidence persists independently of the original
+    // cycle format; neither an unfinished trial nor authority is restored.
+    assert(f.learner.checkpoint_dirty());
+    MaintenanceCycleKey key{11,3,7,12,0,0};
+    MaintenanceCycleImage base{};
+    MaintenanceTrialImage trials{};
+    assert(f.learner.save(key,base) && f.learner.save_trials(key,trials));
+    MaintenanceCycleLearner restored;
+    assert(restored.restore(key,1,1,f.s,base));
+    assert(restored.restore_trials(key,f.s,trials));
+    const auto recovered=restored.report(f.s.outdoor_c);
+    assert(recovered.trial_counts[1]==1 && recovered.trials[1].phase_end_seen);
+    assert(recovered.trials[1].cycle.end_utc==result.cycle.end_utc);
+    assert(recovered.trials[1].total_cost==result.total_cost);
+    trials.crc^=1;
+    assert(!restored.restore_trials(key,f.s,trials));
+    assert(restored.report(f.s.outdoor_c).trial_counts[1]==1);
     // Keep a complete measured cycle even if price-driven start occurs at
     // a different room temperature; it must not become matched evidence.
     Fixture shifted;

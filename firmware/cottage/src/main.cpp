@@ -2681,6 +2681,10 @@ static void optimizer_worker(void*) {
     auto* cycle_image=static_cast<MaintenanceCycleImage*>(heap_caps_malloc(
         sizeof(MaintenanceCycleImage),scratch_caps));
     if(cycle_image)new(cycle_image) MaintenanceCycleImage{};
+    auto* cycle_trials_image=static_cast<MaintenanceTrialImage*>(heap_caps_malloc(
+        sizeof(MaintenanceTrialImage),scratch_caps));
+    if(cycle_trials_image)new(cycle_trials_image) MaintenanceTrialImage{};
+    static_assert(sizeof(MaintenanceTrialImage)<=BuildingIdentifier::blob_capacity,"trial checkpoint cap");
     static_assert(sizeof(MaintenanceCycleImage)<=BuildingIdentifier::blob_capacity,"checkpoint cap");
     bool cycle_restore_attempted=false;
     uint32_t cycle_restore_failures=0,cycle_last_restore_ms=0;
@@ -3075,23 +3079,35 @@ static void optimizer_worker(void*) {
             cycle_restore_attempted=true; // do not overwrite newer completed observations
         if(checkpoint_current && !cycle_restore_attempted && maintenance_cycles->can_restore() &&
            (cycle_restore_failures==0 || static_cast<uint32_t>(millis()-cycle_last_restore_ms)>=60000u)) {
-            size_t used=0;
+            size_t used=0,trial_used=0;
             cycle_last_restore_ms=millis();
-            const auto read=enevina_firmware::history_maintenance_read(
-                reinterpret_cast<uint8_t*>(cycle_image),sizeof(*cycle_image),used);
-            // Busy/unreadable storage may be transient. Retry without
-            // overwriting an open or newly completed observation.
+            // Read the optional phase image BEFORE replacing the learner.
+            // A transient busy read must not silently discard old evidence.
+            const auto tr=cycle_trials_image?enevina_firmware::history_maintenance_trials_read(
+                reinterpret_cast<uint8_t*>(cycle_trials_image),sizeof(*cycle_trials_image),trial_used):
+                CheckpointRead::Error;
+            const auto read=tr==CheckpointRead::Error?CheckpointRead::Error:
+                enevina_firmware::history_maintenance_read(
+                    reinterpret_cast<uint8_t*>(cycle_image),sizeof(*cycle_image),used);
             cycle_restore_attempted=read!=CheckpointRead::Error;
             if(read==CheckpointRead::Error)++cycle_restore_failures;
-            else if(read==CheckpointRead::Read && used==sizeof(*cycle_image) &&
-                !maintenance_cycles->restore(cycle_key,optimizer_site_generation,
-                    optimizer_config_generation,cycle_sample,*cycle_image))++cycle_restore_failures;
-            else if(read==CheckpointRead::Read && used!=sizeof(*cycle_image))++cycle_restore_failures;
+            else if(read==CheckpointRead::Read) {
+                if(used!=sizeof(*cycle_image) ||
+                   !maintenance_cycles->restore(cycle_key,optimizer_site_generation,
+                       optimizer_config_generation,cycle_sample,*cycle_image))++cycle_restore_failures;
+                else if(tr==CheckpointRead::Read &&
+                    (trial_used!=sizeof(*cycle_trials_image) ||
+                     !maintenance_cycles->restore_trials(cycle_key,cycle_sample,*cycle_trials_image)))
+                    ++cycle_restore_failures;
+            }
         }
         // Retain completed trial observations between runs in the same
         // configuration, even when the ordinary profile is not Saving.
         const bool keep_trial_evidence=maintenance_cycles && maintenance_cycles->has_trial_results(now);
-        auto cycle_report=maintenance_cycles?(ota_installing?
+        // A failed/busy restore is not a blank checkpoint: leave the old
+        // evidence untouched until the next qualified read.
+        const bool waiting_cycle_restore=collect_cycles && !cycle_restore_attempted;
+        auto cycle_report=maintenance_cycles?((ota_installing || waiting_cycle_restore)?
             maintenance_cycles->report(cycle_sample.outdoor_c):
             maintenance_cycles->observe(collect_cycles || keep_trial_evidence,shared_id,
                 optimizer_site_generation,optimizer_config_generation,cycle_mode.hold_target_c,cycle_sample)):
@@ -3102,9 +3118,12 @@ static void optimizer_worker(void*) {
         if(checkpoint_current && maintenance_cycles->checkpoint_dirty() &&
            (!cycle_write_attempted || static_cast<uint32_t>(millis()-cycle_last_write_ms)>=600000u)) {
             cycle_write_attempted=true;cycle_last_write_ms=millis();
-            if(maintenance_cycles->save(cycle_key,*cycle_image) &&
+            if(cycle_trials_image && maintenance_cycles->save(cycle_key,*cycle_image) &&
+               maintenance_cycles->save_trials(cycle_key,*cycle_trials_image) &&
                enevina_firmware::history_maintenance_write(
-                   reinterpret_cast<const uint8_t*>(cycle_image),sizeof(*cycle_image))) {
+                   reinterpret_cast<const uint8_t*>(cycle_image),sizeof(*cycle_image)) &&
+               enevina_firmware::history_maintenance_trials_write(
+                   reinterpret_cast<const uint8_t*>(cycle_trials_image),sizeof(*cycle_trials_image))) {
                 maintenance_cycles->checkpoint_saved();++cycle_checkpoint_writes;
             } else ++cycle_checkpoint_failures;
             cycle_report=maintenance_cycles->report(cycle_sample.outdoor_c);
@@ -3442,10 +3461,13 @@ static void optimizer_worker(void*) {
                 }
             }
             if(saved && maintenance_cycles && maintenance_cycles->checkpoint_dirty()) {
-                saved=cycle_image && !reset_unpersisted && cycle_key.valid() &&
+                saved=cycle_image && cycle_trials_image && !reset_unpersisted && cycle_key.valid() &&
                     maintenance_cycles->save(cycle_key,*cycle_image) &&
+                    maintenance_cycles->save_trials(cycle_key,*cycle_trials_image) &&
                     enevina_firmware::history_maintenance_write(
-                        reinterpret_cast<const uint8_t*>(cycle_image),sizeof(*cycle_image));
+                        reinterpret_cast<const uint8_t*>(cycle_image),sizeof(*cycle_image)) &&
+                    enevina_firmware::history_maintenance_trials_write(
+                        reinterpret_cast<const uint8_t*>(cycle_trials_image),sizeof(*cycle_trials_image));
                 if(saved){maintenance_cycles->checkpoint_saved();++cycle_checkpoint_writes;}
                 else ++cycle_checkpoint_failures;
             }
