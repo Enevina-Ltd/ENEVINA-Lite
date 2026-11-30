@@ -295,6 +295,55 @@ void test_standard_gateway_can_calibrate_without_uart_extension_or_meter() {
     CHECK(!kwh && valid(model));
 }
 
+// Compare the previous blanket invalidation with the new bounded
+// transport-only recovery on the SAME independent room response. Every
+// slot has a single missed read; the real neighboring GETs are 120 s
+// apart. Do not invent a compressor or room measurement.
+void test_gateway_transport_misses_preserve_learning() {
+    Sim sim;
+    BuildingIdentifier recovered,old_policy;
+    CN105GatewayRequestHistory current,previous;
+    uint64_t ms=10000;
+    unsigned eligible=0,old_eligible=0;
+    for(int i=0;i<12*96;++i) {
+        auto o=sim.step();
+        CHECK(current.note(o.heat_requested,16,o.slot_utc,ms,1,1));
+        CHECK(previous.note(o.heat_requested,16,o.slot_utc,ms,1,1));
+        const auto start=current.snapshot(o.slot_utc,ms,1,1);
+        const auto old_start=previous.snapshot(o.slot_utc,ms,1,1);
+        for(unsigned minute=1;minute<=15;++minute) {
+            const auto t=o.slot_utc+minute*60;
+            const auto stamp=ms+minute*60000;
+            if(minute==6) {
+                current.missed_poll(t,stamp,1,1);
+                previous.invalidate();
+                CHECK(current.snapshot(t,stamp,1,1).source==enevina::PumpStateSource::None);
+            } else {
+                CHECK(current.note(o.heat_requested,16,t,stamp,1,1));
+                CHECK(previous.note(o.heat_requested,16,t,stamp,1,1));
+            }
+        }
+        o.heat_valid=cn105_learning_request(current,start,
+            current.snapshot(o.slot_utc+900,ms+900000,1,1),{}).valid;
+        o.electric_valid=false;o.meter_pump_only=false;
+        eligible+=o.heat_valid;
+        recovered.add(o);
+        o.heat_valid=cn105_learning_request(previous,old_start,
+            previous.snapshot(o.slot_utc+900,ms+900000,1,1),{}).valid;
+        old_eligible+=o.heat_valid;
+        old_policy.add(o);
+        ms+=900000;
+    }
+    const auto r=recovered.report(sim.utc);
+    const auto old=old_policy.report(sim.utc);
+    std::printf("Bounded missed-poll simulation: eligible=%u vs %u, accepted=%u vs %u, qualified=%zu slots\n",
+        eligible,old_eligible,r.samples,old.samples,qualify_horizon(r,sim.utc).slots);
+    CHECK(eligible==12*96 && old_eligible==0);
+    CHECK(r.samples>1000 && old.samples==0);
+    CHECK(r.state==CalibrationState::Calibrated);
+    CHECK(qualify_horizon(r,sim.utc).slots>0);
+}
+
 // Independent minute-level plant, switches at irregular times, not at
 // quarter-hour boundaries. Gateway polls bracket the switch, never claim
 // a compressor timestamp. The model is still evaluated in 15-min windows.
@@ -1057,6 +1106,7 @@ int main() {
     test_comfort_band();
     test_recovers_truth_and_calibrates();
     test_standard_gateway_can_calibrate_without_uart_extension_or_meter();
+    test_gateway_transport_misses_preserve_learning();
     test_gateway_mid_slot_switches_can_calibrate();
     test_gateway_requests_without_physical_response_do_not_calibrate();
     test_residential_identification_and_planning();

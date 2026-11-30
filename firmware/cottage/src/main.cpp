@@ -1315,6 +1315,7 @@ static TemperatureSample selected_room_sample(int64_t now) {
 }
 static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target) {
     const Cn105LinkIdentity link{site_settings_endpoint_generation(),cottage_wifi_link_generation()};
+    bool transport_missed=false;
     const auto perform=[&]()->bool {
     if(!cn105_selected()) return false;
     const String url=cn105_local_url(
@@ -1325,6 +1326,9 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
     // though the CN105 ESPHome gateway stayed healthy. Retry only READS
     // after transport timeouts, never physical POST commands.
     for(unsigned attempt=0;attempt<cn105_read_max_attempts;++attempt) {
+        // Each attempt classifies its own failure. A later invalid reply
+        // must never inherit an earlier transport-only failure classification.
+        transport_missed=false;
         int code=0;
         bool verified=false;
         {
@@ -1339,6 +1343,8 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
                 control_get_http_code.store(0);
                 cn105_get_lease_denials.fetch_add(1);
                 const auto& detail=lease.diagnostic();
+                transport_missed=detail.failure==enevina_firmware::NetworkBudgetFailure::LowMemory ||
+                    detail.failure==enevina_firmware::NetworkBudgetFailure::MutexBusy;
                 cn105_get_last_free_internal.store(detail.free_internal);
                 cn105_get_last_largest_internal.store(detail.largest_internal);
                 if(detail.failure==enevina_firmware::NetworkBudgetFailure::LowMemory)
@@ -1412,6 +1418,7 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
         }
         // Reject malformed/unauthorized/non-200 responses; only -11 (HTTP
         // read timeout) and -5 (connection lost) are transient retry cases.
+        transport_missed=cn105_read_retryable(code);
         if(!cn105_should_retry_read(code,attempt) || !wifi_ok.load())
             return false;
         cn105_get_retry_count.fetch_add(1);
@@ -1426,8 +1433,12 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
     const bool current=ok && link.current() && wifi_ok.load() && clock_ok() &&
         !cottage_ota_network_maintenance();
     const bool observed=current && cn105_gateway_requests.note_mode(observed_mode,target,utc,ms,link.endpoint,link.wifi);
-    if(!observed)cn105_gateway_requests.invalidate();
-    else control_last_bridge_read_utc.store(utc);
+    if(!observed) {
+        if(!ok && transport_missed && link.current() && wifi_ok.load() &&
+           clock_ok() && !cottage_ota_network_maintenance())
+            cn105_gateway_requests.missed_poll(utc,ms,link.endpoint,link.wifi);
+        else cn105_gateway_requests.invalidate();
+    } else control_last_bridge_read_utc.store(utc);
     xSemaphoreGive(lock_data);
     return observed;
 }
@@ -2863,6 +2874,13 @@ static void optimizer_worker(void*) {
             // unfinished quarter-hour: learn and plan only at the boundary.
             boundary=(now-slot_start)<=60 && slot_start!=last_boundary;
         }
+        // Do not consume a learning boundary on its first missed bridge
+        // read when another fresh GET fits inside the existing jitter window.
+        // Leave the slot open; all other control decisions still run normally.
+        const bool retry_learning_boundary=boundary && observe_bridge &&
+            bridge.source==enevina::PumpStateSource::None &&
+            (now-slot_start)<=25;
+        if(retry_learning_boundary)boundary=false;
         CN105Telemetry cp;TemperatureSample ts;ShellyTelemetry meter;
         bool meter_relay=false;
         xSemaphoreTake(lock_data,portMAX_DELAY);
@@ -3570,6 +3588,9 @@ static void optimizer_worker(void*) {
         const time_t t=time(nullptr);
         int sleep_s=clock_ok()?static_cast<int>(900-(t%900)):60;
         if(sleep_s>60)sleep_s=60; // Allows freshness monitoring during long slots.
+        // Bounded read-only recovery of this existing quarter boundary;
+        // never retry physical POSTs or extend the allowed observation span.
+        if(retry_learning_boundary)sleep_s=5;
         ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(std::max(5,sleep_s)*1000));
     }
 }

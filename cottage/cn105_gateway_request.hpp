@@ -46,8 +46,18 @@ class CN105GatewayRequestHistory {
 public:
     static constexpr uint64_t max_gap_ms=180000;
     void invalidate() {
+        available_=false;
         transition_valid_=false;
         if(valid_) {valid_=false;++generation_;}
+    }
+    // A transport-only missed poll is not a new observation, and must
+    // immediately make the live state unavailable to control/planning.
+    // Preserve the last successful bracket only inside its EXISTING
+    // 180-second continuity limit; the next real GET must prove continuity.
+    // Malformed replies, uncertain writes and identity changes still invalidate.
+    void missed_poll(int64_t utc,uint64_t ms,uint32_t endpoint,uint32_t link) {
+        available_=false;
+        if(!continuous_at(utc,ms,endpoint,link))invalidate();
     }
     bool note(bool heat,double target,int64_t utc,uint64_t ms,
               uint32_t endpoint,uint32_t link) {
@@ -61,9 +71,7 @@ public:
                  (!std::isfinite(target) || (target!=0 && (target<5 || target>35))))) {
             invalidate();return false;
         }
-        const bool continuous=valid_ && endpoint==endpoint_ && link==link_ &&
-            utc>=received_utc_ && utc-received_utc_<=180 &&
-            ms>=received_ms_ && ms-received_ms_<=max_gap_ms;
+        const bool continuous=continuous_at(utc,ms,endpoint,link);
         const bool mode_changed=!continuous || mode_!=mode;
         const bool request_changed=mode_changed ||
             (heat && std::fabs(target-target_)>0.001);
@@ -88,15 +96,13 @@ public:
             request_since_ms_=ms;
             ++generation_;
         }
-        valid_=true;mode_=mode;target_=target;received_utc_=utc;received_ms_=ms;
+        valid_=true;available_=true;mode_=mode;target_=target;received_utc_=utc;received_ms_=ms;
         endpoint_=endpoint;link_=link;
         return true;
     }
     PumpRoomState snapshot(int64_t utc,uint64_t ms,uint32_t endpoint,uint32_t link) const {
         PumpRoomState s{};
-        if(!valid_ || endpoint!=endpoint_ || link!=link_ ||
-           utc<received_utc_ || utc-received_utc_>180 ||
-           ms<received_ms_ || ms-received_ms_>max_gap_ms)return s;
+        if(!available_ || !continuous_at(utc,ms,endpoint,link))return s;
         s.type=HeatPumpType::AirToAir;
         s.protocol=PumpRoomProtocol::Cn105EspHome;
         s.source=PumpStateSource::Gateway;
@@ -113,7 +119,7 @@ public:
         return s;
     }
     bool matches_current(const PumpRoomState& end) const {
-        return valid_ && end.source==PumpStateSource::Gateway &&
+        return valid_ && available_ && end.source==PumpStateSource::Gateway &&
             end.protocol==PumpRoomProtocol::Cn105EspHome &&
             end.endpoint_generation==endpoint_ && end.link_generation==link_ &&
             end.request_generation==generation_ && end.evidence.received_utc==received_utc_ &&
@@ -254,6 +260,11 @@ public:
         return out;
     }
 private:
+    bool continuous_at(int64_t utc,uint64_t ms,uint32_t endpoint,uint32_t link) const {
+        return valid_ && endpoint==endpoint_ && link==link_ &&
+            utc>=received_utc_ && utc-received_utc_<=180 &&
+            ms>=received_ms_ && ms-received_ms_<=max_gap_ms;
+    }
     struct Transition {
         uint32_t generation=0;
         bool valid=false;
@@ -269,7 +280,7 @@ private:
     uint32_t transition_generation_=0;
     int64_t transition_before_utc_=0,transition_after_utc_=0;
     uint64_t transition_before_ms_=0,transition_after_ms_=0;
-    bool valid_=false;
+    bool valid_=false,available_=false;
     PumpRoomMode mode_=PumpRoomMode::Unknown;
     double target_=0;
     uint32_t generation_=0,endpoint_=0,link_=0;

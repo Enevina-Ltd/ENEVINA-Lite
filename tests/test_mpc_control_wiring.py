@@ -268,6 +268,15 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("incremental_slot_energy(slot.baseload,base,shared_id",WORKER)
         self.assertIn("pi.meter_incremental=shared_id!=0 && baseload_current",WORKER)
 
+    def test_failed_boundary_read_is_retried_inside_existing_minute(self):
+        self.assertIn("const bool retry_learning_boundary=boundary && observe_bridge",WORKER)
+        self.assertIn("bridge.source==enevina::PumpStateSource::None",WORKER)
+        self.assertIn("(now-slot_start)<=25",WORKER)
+        self.assertIn("if(retry_learning_boundary)boundary=false;",WORKER)
+        self.assertLess(WORKER.index("if(retry_learning_boundary)boundary=false;"),
+                        WORKER.index("last_boundary=slot_start;"))
+        self.assertIn("if(retry_learning_boundary)sleep_s=5;",WORKER)
+        self.assertIn("cottage_control_tick(bridge);",WORKER)
     def test_learning_is_read_only_and_persisted_hourly(self):
         self.assertIn('nvs_open("cottage_mdl",NVS_READWRITE,&handle)', MAIN)
         self.assertIn("checkpoint.due(learned_samples,revision!=saved_revision || learned_utc!=saved_sample)", WORKER)

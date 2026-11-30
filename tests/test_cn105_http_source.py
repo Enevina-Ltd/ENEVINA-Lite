@@ -23,6 +23,13 @@ class Cn105ReadRegression(unittest.TestCase):
         http=READ.split("WiFiClient client;",1)[1]
         self.assertLess(http.index("req.end();"),
                         http.index("vTaskDelay(pdMS_TO_TICKS(cn105_read_retry_delay_ms))"))
+    def test_only_transient_read_misses_preserve_bounded_history(self):
+        self.assertIn("transport_missed=false;",READ)
+        self.assertIn("transport_missed=cn105_read_retryable(code);",READ)
+        self.assertIn("if(!ok && transport_missed && link.current() && wifi_ok.load()",READ)
+        self.assertIn("clock_ok() && !cottage_ota_network_maintenance()",READ)
+        self.assertIn("cn105_gateway_requests.missed_poll(utc,ms,link.endpoint,link.wifi);",READ)
+        self.assertIn("else cn105_gateway_requests.invalidate();",READ)
     def test_revalidate_source_identity_and_content(self):
         self.assertIn("strcmp(id->valuestring",READ)
         self.assertIn("mitsubishi_valid_setpoint(setpoint)",READ)

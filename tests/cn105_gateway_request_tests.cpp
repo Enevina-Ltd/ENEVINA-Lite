@@ -236,6 +236,52 @@ int main(){
         CHECK(result.valid==distinct_ms);
         if(distinct_ms)CHECK(std::fabs(result.before_fraction-0.4)<1e-9);
     }
+    // A read-only transport miss is not an observed state or a new
+    // command. It must not expose stale state during the miss, but a
+    // real GET within the existing 180 s continuity bracket can recover
+    // the same request without throwing away the whole learning slot.
+    for(int scenario=0;scenario<7;++scenario) {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<=15;++i) {
+            if(i==6 || (scenario==1 && i==7) ||
+                (scenario==2 && (i==7 || i==8))) {
+                tracker.missed_poll(t+i*60,ms+i*60000,1,1);
+                CHECK(tracker.snapshot(t+i*60,ms+i*60000,1,1).source==PumpStateSource::None);
+                CHECK(!tracker.matches_current(begin));
+                continue;
+            }
+            if(scenario==3 && i==7)tracker.invalidate(); // invalid response
+            const bool heat=scenario==6 && i>=7;
+            const auto ep=scenario==4 && i>=7?2u:1u;
+            const auto link=scenario==5 && i>=7?2u:1u;
+            CHECK(tracker.note(heat,16,t+i*60,ms+i*60000,ep,link));
+        }
+        const auto end=tracker.snapshot(t+900,ms+900000,
+            scenario==4?2:1,scenario==5?2:1);
+        const auto result=cn105_learning_request(tracker,begin,end,{});
+        CHECK(result.valid==(scenario==0 || scenario==1 || scenario==6));
+        if(scenario==6)CHECK(result.before_fraction>0 && result.timing_uncertainty_fraction>0.06);
+    }
+    {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<15;++i)CHECK(tracker.note(false,16,t+i*60,ms+i*60000,1,1));
+        tracker.missed_poll(t+900,ms+900000,1,1);
+        const auto missing=tracker.snapshot(t+900,ms+900000,1,1);
+        CHECK(!cn105_learning_request(tracker,begin,missing,{}).valid);
+        // Retry at the same quarter boundary, within the original +/-60 s
+        // tolerance. No fabricated observation at the failed boundary.
+        CHECK(tracker.note(false,16,t+920,ms+920000,1,1));
+        const auto recovered=tracker.snapshot(t+920,ms+920000,1,1);
+        CHECK(cn105_learning_request(tracker,begin,recovered,{}).valid);
+        // The next normal quarter closes 880 s later, also in tolerance.
+        for(unsigned i=16;i<=30;++i)CHECK(tracker.note(false,16,t+i*60,ms+i*60000,1,1));
+        CHECK(cn105_learning_request(tracker,recovered,
+            tracker.snapshot(t+1800,ms+1800000,1,1),{}).valid);
+    }
     // Two acknowledged mode transitions in the same 15-minute interval.
     // Endpoints are both OFF, so endpoint-only learning misses the cycle.
     for(int scenario=0;scenario<8;++scenario) {
