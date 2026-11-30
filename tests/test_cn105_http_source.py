@@ -30,6 +30,9 @@ class Cn105ReadRegression(unittest.TestCase):
         self.assertIn("clock_ok() && !cottage_ota_network_maintenance()",READ)
         self.assertIn("cn105_gateway_requests.missed_poll(utc,ms,link.endpoint,link.wifi);",READ)
         self.assertIn("else cn105_gateway_requests.invalidate();",READ)
+        self.assertIn("cn105_http_connection_refused==HTTPC_ERROR_CONNECTION_REFUSED",READ)
+        self.assertIn("cn105_get_connection_refused_count.fetch_add(1)",READ)
+        self.assertIn("cn105_get_transport_missed_count.fetch_add(1)",READ)
     def test_revalidate_source_identity_and_content(self):
         self.assertIn("strcmp(id->valuestring",READ)
         self.assertIn("mitsubishi_valid_setpoint(setpoint)",READ)

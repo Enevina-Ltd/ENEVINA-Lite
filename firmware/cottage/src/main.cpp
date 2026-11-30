@@ -322,6 +322,8 @@ static std::atomic<uint32_t> cn105_get_recovered_count{0};
 static std::atomic<uint32_t> cn105_get_timeout_count{0};
 // Distinguish a temporarily busy TLS/BLE network lease from a true shortage
 // of internal RAM, without weakening the existing per-GET memory limits.
+static std::atomic<uint32_t> cn105_get_connection_refused_count{0};
+static std::atomic<uint32_t> cn105_get_transport_missed_count{0};
 static std::atomic<uint32_t> cn105_get_lease_denials{0};
 static std::atomic<uint32_t> cn105_get_lease_low_memory{0};
 static std::atomic<uint32_t> cn105_get_lease_busy{0};
@@ -1314,6 +1316,8 @@ static TemperatureSample selected_room_sample(int64_t now) {
     return selected_room_sample(now,site_room_temperature_config());
 }
 static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target) {
+    static_assert(cn105_http_connection_refused==HTTPC_ERROR_CONNECTION_REFUSED,
+                  "HTTPClient connection error identity");
     const Cn105LinkIdentity link{site_settings_endpoint_generation(),cottage_wifi_link_generation()};
     bool transport_missed=false;
     const auto perform=[&]()->bool {
@@ -1377,6 +1381,8 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
             control_get_http_code.store(code);
             if(code==cn105_http_read_timeout)
                 cn105_get_timeout_count.fetch_add(1);
+            if(code==cn105_http_connection_refused)
+                cn105_get_connection_refused_count.fetch_add(1);
             const int body_size=req.getSize();
             if(code==200 && body_size>0 && body_size<1800) {
                 const String body=req.getString();
@@ -1416,8 +1422,9 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
             if(attempt>0)cn105_get_recovered_count.fetch_add(1);
             return true;
         }
-        // Reject malformed/unauthorized/non-200 responses; only -11 (HTTP
-        // read timeout) and -5 (connection lost) are transient retry cases.
+        // A failed TCP connection (-1), lost connection (-5) or read
+        // timeout (-11) is transport-only. Reject all malformed/HTTP
+        // error replies without manufacturing continuity.
         transport_missed=cn105_read_retryable(code);
         if(!cn105_should_retry_read(code,attempt) || !wifi_ok.load())
             return false;
@@ -1435,9 +1442,10 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
     const bool observed=current && cn105_gateway_requests.note_mode(observed_mode,target,utc,ms,link.endpoint,link.wifi);
     if(!observed) {
         if(!ok && transport_missed && link.current() && wifi_ok.load() &&
-           clock_ok() && !cottage_ota_network_maintenance())
+           clock_ok() && !cottage_ota_network_maintenance()) {
+            cn105_get_transport_missed_count.fetch_add(1);
             cn105_gateway_requests.missed_poll(utc,ms,link.endpoint,link.wifi);
-        else cn105_gateway_requests.invalidate();
+        } else cn105_gateway_requests.invalidate();
     } else control_last_bridge_read_utc.store(utc);
     xSemaphoreGive(lock_data);
     return observed;
@@ -3699,6 +3707,8 @@ static void status_endpoint() {
     cJSON_AddNumberToObject(root,"cn105_get_retry_count",cn105_get_retry_count.load());
     cJSON_AddNumberToObject(root,"cn105_get_recovered_count",cn105_get_recovered_count.load());
     cJSON_AddNumberToObject(root,"cn105_get_timeout_count",cn105_get_timeout_count.load());
+    cJSON_AddNumberToObject(root,"cn105_get_connection_refused_count",cn105_get_connection_refused_count.load());
+    cJSON_AddNumberToObject(root,"cn105_get_transport_missed_count",cn105_get_transport_missed_count.load());
     cJSON_AddNumberToObject(root,"cn105_get_lease_denials",
                             cn105_get_lease_denials.load());
     cJSON_AddNumberToObject(root,"cn105_get_lease_low_memory",
