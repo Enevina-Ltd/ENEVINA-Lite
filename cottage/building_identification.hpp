@@ -78,6 +78,11 @@ struct SlotObservation {
     // Qualified whole-house increment above a learned OFF reference.
     // Never assert that this is a direct pump-only meter.
     bool meter_incremental=false;
+    // Explicit, continuously bracketed multiple request transitions.
+    // Negative fraction retains the legacy constant/single-switch input.
+    double request_heat_fraction=-1.0;
+    bool request_initial_heat=false;
+    uint8_t request_starts=0,request_stops=0;
 };
 
 template<size_t N> struct RlsState {
@@ -125,6 +130,19 @@ struct ModelEstimate {
     bool cop_identified=false;              // always false, see header comment
 };
 
+// Disjoint, frozen-parameter validation windows per horizon. The same
+// interval may appear at several horizons; counts must never be summed.
+inline constexpr std::array<unsigned,7> validation_horizon_slots{{1,4,8,16,48,96,192}};
+struct HorizonError {
+    uint32_t count=0;
+    double mae_c=0,rms_c=0,bias_c=0,max_abs_c=0;
+};
+struct HorizonValidationReport {
+    unsigned slots=0;
+    uint32_t completed=0,aborted=0; // independent windows since last regime reset
+    int64_t last_end_utc=0;
+    HorizonError recent{},heating{},cooling{},mixed{}; // recent 24 endpoints per horizon
+};
 struct CalibrationReport {
     CalibrationState state=CalibrationState::NoData;
     CalibrationBlock block=CalibrationBlock::TooFewSamples;
@@ -137,6 +155,10 @@ struct CalibrationReport {
     uint32_t revision=0;                    // increments on every model update
     LearningObservation last_observation=LearningObservation::None;
     uint32_t defrost_skipped_this_boot=0;
+    // Legacy persisted aggregate is retained; new reason counters describe
+    // this boot only, since old images did not retain individual causes.
+    std::array<uint32_t,10> observation_counts_this_boot{};
+    std::array<HorizonValidationReport,validation_horizon_slots.size()> horizons{};
     ModelEstimate model{};
 };
 
@@ -227,7 +249,25 @@ public:
 
 private:
     ModelEstimate estimate() const;
-    void validation_step(const SlotObservation& o,bool start,bool stop);
+    void validation_step(const SlotObservation& o,unsigned starts,unsigned stops);
+    void horizon_step(const SlotObservation& o,unsigned starts,unsigned stops);
+    void abort_horizons();
+    void clear_horizons();
+    static constexpr size_t horizon_ring=24;
+    struct HorizonSample {
+        float error=0;
+        uint8_t regime=0; // 1 HEAT request, 2 OFF, 3 mixed
+    };
+    struct HorizonState {
+        double theta[thermal_n]{};
+        double pred=0;
+        int64_t next_utc=0,last_end_utc=0;
+        uint32_t progress=0,completed=0,aborted=0;
+        unsigned head=0,count=0;
+        uint8_t regime=0;
+        std::array<HorizonSample,horizon_ring> recent{};
+    };
+    std::array<HorizonState,validation_horizon_slots.size()> horizons_{};
     double heat_demand(const SlotObservation& o,double indoor_c) const;
     double requested_heat_fraction(const SlotObservation& o,double indoor_c) const;
     void push_trend(int64_t utc, double measured, double one_step, double open_loop);
@@ -265,6 +305,7 @@ private:
     uint32_t revision_=0;
     LearningObservation last_observation_=LearningObservation::None;
     uint32_t defrost_skipped_this_boot_=0;
+    std::array<uint32_t,10> observation_counts_this_boot_{};
     // Display-only, not persisted.
     std::array<TrendPoint,trend_slots> trend_{};
     uint32_t trend_count_=0, trend_head_=0;

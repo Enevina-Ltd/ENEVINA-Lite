@@ -5407,6 +5407,28 @@ function render(){
   }
   const obs=LEARNING_OBS[lang()][cal.last_observation];
   if(obs)c.append(node('p','tiny muted',(lang()==='en'?'Last observation: ':'Viimeisin mittausjakso: ')+obs));
+  if(cal.observation_counts_this_boot && typeof cal.observation_counts_this_boot==='object'){
+    const lines=Object.entries(cal.observation_counts_this_boot).filter(([k,v])=>k!=='ACCEPTED'&&num(v)!==null&&v>0)
+      .map(([k,v])=>(LEARNING_OBS[lang()][k]||k)+': '+v);
+    if(lines.length)c.append(node('p','tiny muted',(lang()==='en'?'Rejected observations since boot: ':'Hylkäyssyyt käynnistyksestä: ')+lines.join(' · ')));
+  }
+  if(Array.isArray(cal.validation_horizons)&&cal.validation_horizons.length){
+    const en=lang()==='en';
+    c.append(node('h3',null,en?'Independent validation by horizon':'Riippumaton validointi horisonteittain'));
+    c.append(node('p','tiny muted',en?'Observed requests and outdoor inputs; recent 24 disjoint windows per horizon, since model regime reset or boot. Not a weather-forecast accuracy test.':'Havaitut pyynnöt ja ulkolämpötilat; enintään 24 viimeistä erillistä jaksoa per horisontti käynnistyksestä tai mallin tilan muutoksesta. Ei sääennusteen tarkkuustesti.'));
+    const hg=node('div','mpc-grid');
+    for(const h of cal.validation_horizons){
+      const e=h.recent||{},n=e.count??0;
+      const title=h.minutes<60?h.minutes+' min':f(h.minutes/60,0)+' '+t('h');
+      const metric=(label,v)=>label+' '+f(v,2)+' °C';
+      const detail=n?[metric('MAE',e.mae_c),metric(en?'Bias':'Harha',e.bias_c),metric(en?'Max':'Suurin',e.max_abs_c)].join(' · '):'';
+      const b=box(title,n?metric('RMS',e.rms_c):'—',(en?'Completed':'Valmiit')+' '+(h.completed??0)+' · '+(en?'Aborted':'Keskeytetyt')+' '+(h.aborted??0)+(detail?' · '+detail:''));
+      for(const [label,x] of [[en?'HEAT request':'HEAT-pyyntö',h.heat_request],[en?'OFF request':'OFF-pyyntö',h.off_request],[en?'Mixed':'Yhdistelmä',h.mixed]])
+        if(x&&x.count>0)b.append(node('div','tiny muted',label+' · n='+x.count+' · '+metric('RMS',x.rms_c)));
+      hg.append(b);
+    }
+    c.append(hg);
+  }
   if(typeof cal.defrost_skipped_this_boot==='number' && cal.defrost_skipped_this_boot>0)
     c.append(node('p','tiny muted',(lang()==='en'?'Defrost/recovery slots excluded since boot: ':'Sulatuksen/jälkivaiheen vuoksi ohitetut jaksot käynnistyksestä: ')+cal.defrost_skipped_this_boot));
   if(typeof cal.last_saved_sample_utc==='number'){

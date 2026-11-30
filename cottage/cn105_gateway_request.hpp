@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,13 @@ struct CN105SlotCommands {
 struct CN105LearningRequest {
     bool valid=false;
     double before_fraction=-1.0; // unchanged request if -1, otherwise one switch
+    // Multi-transition input only. These are estimated gateway-request
+    // durations, never measured compressor runtimes.
+    double heat_fraction=-1.0;
+    double heat_target_c=0;
+    bool initial_heat=false;
+    uint8_t starts=0,stops=0;
+    double timing_uncertainty_fraction=0; // sum of half-bracket widths / span
 };
 // Only recognized ESPHome climate modes. An unknown/missing response is
 // neither OFF nor evidence of another powered mode.
@@ -69,6 +77,11 @@ public:
             transition_before_ms_=received_ms_;
             transition_after_ms_=ms;
             transition_generation_=generation_+1;
+            // Keep a bounded ledger of ALL changes, including invalid ones.
+            // A missing generation or invalid event rejects the entire span.
+            auto& e=transitions_[transition_generation_%transitions_.size()];
+            e={transition_generation_,transition_valid_,mode_,mode,target_,
+               target,received_utc_,utc,received_ms_,ms,0,0,false};
         }
         if(mode_changed)mode_since_ms_=ms;
         if(request_changed) {
@@ -165,7 +178,91 @@ public:
         fraction_before=(double(lower-start)+0.5*double(transition_after_utc_-lower))/double(finish-start);
         return fraction_before>0 && fraction_before<1;
     }
+    // Called only at the actual successful local command acknowledgement,
+    // under the same lock as note_mode(). A failed or uncertain dispatch
+    // never becomes timing evidence.
+    void note_confirmed_command(ControlStep step,double target,int64_t sent,int64_t ack) {
+        auto& e=transitions_[generation_%transitions_.size()];
+        if(e.generation!=generation_ || !e.valid || e.confirmed ||
+           (e.to==PumpRoomMode::Heat?(step!=ControlStep::SetHeat ||
+               !std::isfinite(target) || std::fabs(target-e.to_target)>0.001):
+               step!=ControlStep::SetOff) ||
+           sent<=0 || sent>e.after_utc || ack<e.after_utc ||
+           ack<sent || ack-e.after_utc>180)return;
+        e.sent_utc=sent;e.ack_utc=ack;e.confirmed=true;
+    }
+    CN105LearningRequest multiple_mode_transitions(const PumpRoomState& begin,
+            const PumpRoomState& end,const CN105SlotCommands& commands) const {
+        if(!matches_current(end) || begin.source!=PumpStateSource::Gateway ||
+           begin.protocol!=PumpRoomProtocol::Cn105EspHome ||
+           begin.endpoint_generation!=end.endpoint_generation ||
+           begin.link_generation!=end.link_generation ||
+           (begin.mode!=PumpRoomMode::Off && begin.mode!=PumpRoomMode::Heat))return {};
+        const uint32_t count=end.request_generation-begin.request_generation;
+        if(count<2 || count>transitions_.size() ||
+           commands.failed || commands.sent!=commands.confirmed ||
+           commands.sent>count)return {};
+        const int64_t start=begin.evidence.received_utc,finish=end.evidence.received_utc;
+        const double span=double(finish-start);
+        if(start<=0 || span<840 || span>960)return {};
+        CN105LearningRequest out{};
+        out.initial_heat=begin.mode==PumpRoomMode::Heat;
+        auto mode=begin.mode;
+        double previous=0,heat_seconds=0,uncertainty=0,target=0;
+        uint32_t confirmed=0;
+        const auto accept_target=[&](double v) {
+            if(!mitsubishi_heating_limits.accepts(v))return false;
+            if(target>0 && std::fabs(v-target)>0.001)return false;
+            target=v;return true;
+        };
+        if(out.initial_heat && !accept_target(begin.setpoint_c))return {};
+        for(uint32_t i=1;i<=count;++i) {
+            const uint32_t g=begin.request_generation+i;
+            const auto& e=transitions_[g%transitions_.size()];
+            if(e.generation!=g || !e.valid || e.from!=mode ||
+               (e.to!=PumpRoomMode::Heat && e.to!=PumpRoomMode::Off) ||
+               e.to==mode || e.before_utc<start || e.after_utc>finish ||
+               e.after_utc<e.before_utc || e.after_ms<=e.before_ms)return {};
+            if(mode==PumpRoomMode::Heat && !accept_target(e.from_target))return {};
+            if(e.to==PumpRoomMode::Heat && !accept_target(e.to_target))return {};
+            int64_t lower=e.before_utc;
+            if(e.confirmed) {
+                if(e.sent_utc<start || e.ack_utc>finish)return {};
+                lower=std::max(lower,e.sent_utc);++confirmed;
+            }
+            const double at=double(lower-start)+0.5*double(e.after_utc-lower);
+            if(at<=previous || at>=span)return {};
+            if(mode==PumpRoomMode::Heat){heat_seconds+=at-previous;++out.stops;}
+            else ++out.starts;
+            uncertainty+=0.5*double(e.after_utc-lower);
+            previous=at;mode=e.to;
+        }
+        // Every locally dispatched mode command must be paired with its
+        // actual ack and independent bracket. External changes may coexist
+        // but are never substituted for an unacknowledged local command.
+        if(confirmed!=commands.sent || mode!=end.mode)return {};
+        if(mode==PumpRoomMode::Heat) {
+            if(!accept_target(end.setpoint_c))return {};
+            heat_seconds+=span-previous;
+        }
+        out.heat_fraction=heat_seconds/span;
+        out.heat_target_c=target;
+        out.timing_uncertainty_fraction=uncertainty/span;
+        out.valid=out.heat_fraction>0 && out.heat_fraction<1;
+        return out;
+    }
 private:
+    struct Transition {
+        uint32_t generation=0;
+        bool valid=false;
+        PumpRoomMode from=PumpRoomMode::Unknown,to=PumpRoomMode::Unknown;
+        double from_target=0,to_target=0;
+        int64_t before_utc=0,after_utc=0;
+        uint64_t before_ms=0,after_ms=0;
+        int64_t sent_utc=0,ack_utc=0;
+        bool confirmed=false;
+    };
+    std::array<Transition,12> transitions_{};
     bool transition_valid_=false;
     uint32_t transition_generation_=0;
     int64_t transition_before_utc_=0,transition_after_utc_=0;
@@ -199,6 +296,8 @@ inline CN105LearningRequest cn105_learning_request(const CN105GatewayRequestHist
     if(span<840 || span>960)return {};
     const bool quiet=commands.sent==0 && commands.confirmed==0 && commands.failed==0;
     if(quiet && end.request_minutes>=14 && same_cn105_gateway_request(begin,end))return {true,-1.0};
+    if(end.request_generation-begin.request_generation>1)
+        return history.multiple_mode_transitions(begin,end,commands);
     double fraction=0;
     const bool transition=quiet?history.single_mode_transition(begin,end,fraction):
         history.confirmed_mode_transition(begin,end,commands,fraction);

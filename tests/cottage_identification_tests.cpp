@@ -85,6 +85,65 @@ void test_last_observation_reason() {
     CHECK(id.report(o.slot_utc).last_observation==LearningObservation::OutsideDomain);
 }
 
+void test_multiple_request_transitions() {
+    BuildingIdentifier id;
+    SlotObservation o{};
+    o.slot_utc=t_start;
+    o.indoor_start_c=12;o.indoor_end_c=11.95;o.outdoor_c=-2;
+    o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+    o.setpoint_c=16;
+    CHECK(!id.add(o)); // previous mode required by legacy RLS
+    o.slot_utc+=900;
+    o.indoor_end_c=12.1;
+    o.request_heat_fraction=0.5;
+    o.request_initial_heat=false;
+    o.request_starts=o.request_stops=1;
+    CHECK(id.add(o));
+    auto r=id.report(o.slot_utc);
+    CHECK(r.samples==1 && r.heating_slots==1 && r.starts==1 && r.stops==1);
+    CHECK(r.observation_counts_this_boot[static_cast<size_t>(LearningObservation::Accepted)]==1);
+    o.slot_utc+=900;
+    o.request_initial_heat=true; // does not match previous OFF
+    CHECK(!id.add(o));
+    r=id.report(o.slot_utc);
+    CHECK(r.observation_counts_this_boot[static_cast<size_t>(LearningObservation::InvalidTransition)]==1);
+    CHECK(r.samples==1);
+}
+
+void test_independent_horizon_validation() {
+    Sim sim;
+    BuildingIdentifier id;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    const auto base=id.report(sim.utc);
+    CHECK(base.state==CalibrationState::Calibrated);
+    for(const auto& h:base.horizons) {
+        CHECK(h.completed>0 && h.recent.count<=24);
+        CHECK(h.recent.count==h.heating.count+h.cooling.count+h.mixed.count);
+        CHECK(h.recent.rms_c>=h.recent.mae_c-1e-10);
+        CHECK(h.recent.max_abs_c>=h.recent.rms_c-1e-10);
+        CHECK(h.recent.mae_c>=std::fabs(h.recent.bias_c)-1e-10);
+        CHECK(h.last_end_utc<=sim.utc);
+    }
+    // A gap interrupts long validation only; short completed windows survive.
+    auto missing=sim.step();missing.indoor_valid=false;id.add(missing);
+    const auto gap=id.report(sim.utc);
+    for(size_t i=0;i<gap.horizons.size();++i)
+        CHECK(gap.horizons[i].completed==base.horizons[i].completed);
+    for(int i=0;i<3;++i)id.add(sim.step());
+    const auto short_run=id.report(sim.utc);
+    CHECK(short_run.horizons[0].completed>gap.horizons[0].completed);
+    for(size_t i=1;i<short_run.horizons.size();++i)
+        CHECK(short_run.horizons[i].completed==gap.horizons[i].completed);
+    // Model compatibility: old blob format and legacy state are unchanged.
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> blob{};
+    size_t used=0;CHECK(id.save(1234,blob.data(),blob.size(),used));
+    BuildingIdentifier restored;
+    CHECK(restored.load(1234,blob.data(),used));
+    const auto r=restored.report(sim.utc);
+    CHECK(r.samples==short_run.samples && r.revision==short_run.revision);
+    for(const auto& h:r.horizons)CHECK(h.completed==0);
+}
+
 void test_defrost_slots_not_trained() {
     BuildingIdentifier id;
     SlotObservation o{};
@@ -912,6 +971,8 @@ int main() {
     test_transition_continuity();
     test_no_data_is_honest();
     test_last_observation_reason();
+    test_multiple_request_transitions();
+    test_independent_horizon_validation();
     test_defrost_slots_not_trained();
     test_comfort_band();
     test_recovers_truth_and_calibrates();

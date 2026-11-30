@@ -2126,6 +2126,8 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
         const int64_t ack_utc=time(nullptr);
         xSemaphoreTake(lock_data,portMAX_DELAY);
         cn105_reconciliation.clear();
+        cn105_gateway_requests.note_confirmed_command(decision.step,decision.target_c,
+            cn105_command_readback.sent.utc,ack_utc);
         cn105_history_ack={static_cast<uint32_t>(ack_utc),
             static_cast<uint8_t>(decision.step),static_cast<uint8_t>(arbitration.source),
             static_cast<uint16_t>(std::lround(decision.target_c*10))};
@@ -3159,11 +3161,17 @@ static void optimizer_worker(void*) {
                     o.defrost_observed=slot.defrost_at_start || defrost.defer_write ||
                         defrost.generation!=slot.defrost_reports;
                     o.transition_before_fraction=input.before_fraction;
+                    o.request_heat_fraction=input.heat_fraction;
+                    o.request_initial_heat=input.initial_heat;
+                    o.request_starts=input.starts;
+                    o.request_stops=input.stops;
+                    if(input.valid && input.heat_fraction>=0)
+                        o.setpoint_c=input.heat_target_c;
                     if(input.valid && input.before_fraction>0 && !view_heat)
                         o.setpoint_c=slot.pump_start.setpoint_c;
                 }
                 o.in_model_domain=id->variable_setpoints() ||
-                    (!view_heat && o.transition_before_fraction<0) || o.setpoint_c<=16.01;
+                    (!view_heat && o.transition_before_fraction<0 && o.request_heat_fraction<0) || o.setpoint_c<=16.01;
                 const int64_t dt=meter.captured_utc-slot.energy_utc;
                 o.meter_pump_only=meter_id!=0 && slot.energy_meter_identity==meter_id &&
                     meter.meter_identity==meter_id;
@@ -3180,7 +3188,7 @@ static void optimizer_worker(void*) {
                    !o.defrost_observed && !gain_regime_changed &&
                    incremental_slot_energy(slot.baseload,base,shared_id,
                        slot.energy_utc,meter.captured_utc,slot.total_wh,meter.total_wh,
-                       o.heat_requested || o.transition_before_fraction>0,o.electric_kwh)) {
+                       o.heat_requested || o.transition_before_fraction>0 || o.request_heat_fraction>0,o.electric_kwh)) {
                     o.meter_incremental=true;
                     o.electric_valid=true;
                 }
@@ -4251,6 +4259,39 @@ static void mpc_endpoint() {
         CalibrationLimits::min_samples,CalibrationLimits::min_heating,CalibrationLimits::min_off,
         CalibrationLimits::min_starts,CalibrationLimits::min_stops);
     web.streamContent(buf);
+    web.streamContent("\"observation_counts_this_boot\":{");
+    for(size_t i=1;i<cal.observation_counts_this_boot.size();++i) {
+        snprintf(buf,buf_capacity,"%s\"%s\":%u",i==1?"":",",
+            learning_observation_name(static_cast<LearningObservation>(i)),
+            cal.observation_counts_this_boot[i]);
+        web.streamContent(buf);
+    }
+    web.streamContent("},");
+    // Per-horizon independent conditional validation, current boot/regime.
+    // No evidence is represented by null, never zero error.
+    web.streamContent("\"validation_horizons\":[");
+    for(size_t i=0;i<cal.horizons.size();++i) {
+        const auto& h=cal.horizons[i];
+        snprintf(buf,buf_capacity,
+            "%s{\"minutes\":%u,\"completed\":%u,\"aborted\":%u,\"last_end_utc\":%lld",
+            i?",":"",h.slots*15,h.completed,h.aborted,static_cast<long long>(h.last_end_utc));
+        web.streamContent(buf);
+        const char* names[]={"recent","heat_request","off_request","mixed"};
+        const HorizonError* groups[]={&h.recent,&h.heating,&h.cooling,&h.mixed};
+        for(size_t j=0;j<4;++j) {
+            const auto& e=*groups[j];
+            char ma[32],rm[32],bi[32],mx[32];
+            json_number_or_null(ma,sizeof(ma),e.mae_c,"%.4f",e.count>0);
+            json_number_or_null(rm,sizeof(rm),e.rms_c,"%.4f",e.count>0);
+            json_number_or_null(bi,sizeof(bi),e.bias_c,"%.4f",e.count>0);
+            json_number_or_null(mx,sizeof(mx),e.max_abs_c,"%.4f",e.count>0);
+            snprintf(buf,buf_capacity,",\"%s\":{\"count\":%u,\"mae_c\":%s,\"rms_c\":%s,\"bias_c\":%s,\"max_abs_c\":%s}",
+                names[j],e.count,ma,rm,bi,mx);
+            web.streamContent(buf);
+        }
+        web.streamContent("}");
+    }
+    web.streamContent("],");
     const bool have_model=cal.samples>0 && m.tau_h>0;
     auto& a=scratch->numeric[0];auto& b=scratch->numeric[1];
     auto& c=scratch->numeric[2];auto& d=scratch->numeric[3];

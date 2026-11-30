@@ -236,5 +236,46 @@ int main(){
         CHECK(result.valid==distinct_ms);
         if(distinct_ms)CHECK(std::fabs(result.before_fraction-0.4)<1e-9);
     }
+    // Two acknowledged mode transitions in the same 15-minute interval.
+    // Endpoints are both OFF, so endpoint-only learning misses the cycle.
+    for(int scenario=0;scenario<8;++scenario) {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<=15;++i) {
+            if(scenario==3 && i==6)tracker.invalidate();
+            const bool heat=i>=3 && i<10;
+            const double target=scenario==4 && i>=7 && i<10?17:16;
+            CHECK(tracker.note(heat,target,t+i*60,ms+i*60000,1,1));
+            if(i==3 && scenario!=1)
+                tracker.note_confirmed_command(ControlStep::SetHeat,16,t+177,t+180);
+            if(i==10 && scenario!=2)
+                tracker.note_confirmed_command(ControlStep::SetOff,16,t+597,t+600);
+        }
+        const auto end=tracker.snapshot(t+900,ms+900000,1,1);
+        CN105SlotCommands cmds{2,2,0,ControlStep::SetOff,t+597,t+600,16};
+        if(scenario==5)cmds.failed=1;
+        if(scenario==6)cmds.confirmed=1;
+        if(scenario==7)cmds.sent=3;
+        const auto result=cn105_learning_request(tracker,begin,end,cmds);
+        CHECK(result.valid==(scenario==0));
+        if(result.valid) {
+            CHECK(result.starts==1 && result.stops==1 && !result.initial_heat);
+            CHECK(std::fabs(result.heat_fraction-420.0/900.0)<1e-9);
+            CHECK(result.heat_target_c==16);
+            CHECK(std::fabs(result.timing_uncertainty_fraction-3.0/900.0)<1e-9);
+        }
+    }
+    {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<=15;++i)
+            CHECK(tracker.note(i>=3 && i<10,16,t+i*60,ms+i*60000,1,1));
+        const auto end=tracker.snapshot(t+900,ms+900000,1,1);
+        const auto result=cn105_learning_request(tracker,begin,end,{});
+        CHECK(result.valid && result.starts==1 && result.stops==1);
+        CHECK(std::fabs(result.heat_fraction-420.0/900.0)<1e-9);
+    }
     std::puts("CN105 standard gateway request regressions PASS");
 }

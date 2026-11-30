@@ -201,6 +201,7 @@ bool BuildingIdentifier::note_baseload_regime(double watts) {
     thermal_.p[5][5]=prior_p;
     ring_count_=ring_head_=window_count_=0;
     window_active_=false;learning_ok_=false;was_calibrated_=false;
+    clear_horizons();
     prev_heat_=-1;
     rls_init(electric_,nullptr,prior_p);
     elec_err_sq_=0;elec_sq_=0;elec_on_=0;
@@ -248,11 +249,59 @@ double BuildingIdentifier::heat_demand(const SlotObservation& o,double indoor_c)
 }
 double BuildingIdentifier::requested_heat_fraction(const SlotObservation& o,double indoor_c) const {
     const double f=o.transition_before_fraction;
-    const double duty=f<0?(o.heat_requested?1.0:0.0):(o.heat_requested?1.0-f:f);
+    const double duty=o.request_heat_fraction>=0?o.request_heat_fraction:f<0?(o.heat_requested?1.0:0.0):(o.heat_requested?1.0-f:f);
     return duty>0?duty*heat_demand(o,indoor_c):0.0;
 }
 
-void BuildingIdentifier::validation_step(const SlotObservation& o,bool start,bool stop) {
+void BuildingIdentifier::abort_horizons() {
+    for(auto& h:horizons_) {
+        if(h.progress)++h.aborted;
+        h.progress=0;
+    }
+}
+void BuildingIdentifier::clear_horizons() {
+    // No full object temporary on the ESP task stack.
+    for(auto& h:horizons_)h=HorizonState{};
+}
+void BuildingIdentifier::horizon_step(const SlotObservation& o,unsigned starts,unsigned stops) {
+    if(!learning_ok_) {abort_horizons();return;}
+    // Conditional model validation: later observed outdoor and gateway
+    // request inputs are used, not future fitted parameters. These are not
+    // operational weather-forecast or compressor forecast accuracy claims.
+    const double duty=o.request_heat_fraction>=0?o.request_heat_fraction:
+        o.transition_before_fraction<0?(o.heat_requested?1.:0.):
+        (o.heat_requested?1.-o.transition_before_fraction:o.transition_before_fraction);
+    for(size_t i=0;i<horizons_.size();++i) {
+        auto& h=horizons_[i];
+        if(h.progress && o.slot_utc!=h.next_utc) {++h.aborted;h.progress=0;}
+        if(!h.progress) {
+            std::memcpy(h.theta,thermal_.theta,sizeof(h.theta));
+            h.pred=o.indoor_start_c;
+            h.regime=0;
+        }
+        h.regime|=duty>0?1:0;
+        h.regime|=duty<1?2:0;
+        const double to=o.outdoor_c,u=requested_heat_fraction(o,h.pred);
+        const auto* t=h.theta;
+        h.pred=to+t[0]*(h.pred-to)+t[1]*u+t[2]*u*to+
+            t[3]*starts*heat_demand(o,h.pred)+t[4]*stops+t[5];
+        ++h.progress;
+        h.next_utc=o.slot_utc+900;
+        if(!id_finite(h.pred) || std::fabs(h.pred)>1000.) {
+            ++h.aborted;h.progress=0;continue;
+        }
+        if(h.progress==validation_horizon_slots[i]) {
+            h.recent[h.head]={static_cast<float>(h.pred-o.indoor_end_c),h.regime};
+            h.head=(h.head+1)%horizon_ring;
+            h.count=std::min<unsigned>(h.count+1,horizon_ring);
+            ++h.completed;
+            h.last_end_utc=h.next_utc;
+            h.progress=0;
+        }
+    }
+}
+
+void BuildingIdentifier::validation_step(const SlotObservation& o,unsigned starts,unsigned stops) {
     if(!learning_ok_) {window_active_=false;return;}
     if(window_active_ && o.slot_utc!=window_next_utc_) {
         window_active_=false;windows_aborted_++;
@@ -267,12 +316,12 @@ void BuildingIdentifier::validation_step(const SlotObservation& o,bool start,boo
     const double to=o.outdoor_c,u=requested_heat_fraction(o,window_pred_);
     const double* t=window_theta_;
     window_pred_=to+t[0]*(window_pred_-to)+t[1]*u+t[2]*u*to+
-        t[3]*(start?heat_demand(o,window_pred_):0.0)+t[4]*(stop?1.0:0.0)+t[5];
+        t[3]*starts*heat_demand(o,window_pred_)+t[4]*stops+t[5];
     const double err=window_pred_-o.indoor_end_c;
     window_sq_+=err*err;
     window_max_=std::max(window_max_,std::fabs(err));
     window_count_++;
-    if(start||stop) window_switch_=1;
+    if(starts||stops) window_switch_=1;
     window_next_utc_+=static_cast<int64_t>(slot_minutes)*60;
     if(window_count_>=window_slots) {
         ValidationWindow w{};
@@ -296,13 +345,22 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
         prev_heat_>=0;
     const bool heat=o.heat_valid && o.heat_requested;
     const double f=o.transition_before_fraction;
-    const bool transition=f>0 && f<1;
-    const bool valid_fraction=f==-1.0 || transition;
-    // A mixed slot is only usable when its beginning matches the preceding
-    // accepted end mode. An unobserved extra boundary change is not counted.
-    const bool transition_contiguous=!transition || (contiguous && prev_heat_==(heat?0:1));
-    const bool start=contiguous && o.heat_valid && heat && prev_heat_==0;
-    const bool stop=contiguous && o.heat_valid && !heat && prev_heat_==1;
+    const bool multi=o.request_heat_fraction>=0;
+    const bool single=f>0 && f<1;
+    const bool transition=multi || single;
+    const bool valid_multi=multi && f==-1.0 && id_finite(o.request_heat_fraction) &&
+        o.request_heat_fraction>0 && o.request_heat_fraction<1 &&
+        o.request_starts+o.request_stops>=2 && o.request_starts+o.request_stops<=12 &&
+        int(o.request_starts)-int(o.request_stops)==int(heat)-int(o.request_initial_heat);
+    const bool valid_fraction=multi?valid_multi:
+        (o.request_heat_fraction==-1.0 && (f==-1.0 || single) &&
+         !o.request_starts && !o.request_stops);
+    const bool transition_contiguous=!transition ||
+        (contiguous && prev_heat_==(multi?int(o.request_initial_heat):(heat?0:1)));
+    const unsigned starts=multi?o.request_starts:
+        unsigned(contiguous && o.heat_valid && heat && prev_heat_==0);
+    const unsigned stops=multi?o.request_stops:
+        unsigned(contiguous && o.heat_valid && !heat && prev_heat_==1);
     const bool contains_heat=heat || transition;
     const bool known_setpoint=!variable_setpoints_ || !contains_heat ||
         (id_finite(o.setpoint_c) && o.setpoint_c>=5.0 && o.setpoint_c<=35.0);
@@ -340,10 +398,11 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     if(thermal_ok) {
         const double to=o.outdoor_c,u=requested_heat_fraction(o,o.indoor_start_c);
         const double phi[thermal_n]={o.indoor_start_c-to,u,u*to,
-            start?heat_demand(o,o.indoor_start_c):0.0,stop?1.0:0.0,1.0};
+            starts*heat_demand(o,o.indoor_start_c),double(stops),1.0};
         const double y=o.indoor_end_c-to;
         const double one_step=samples_>0?to+rls_dot(thermal_,phi):nan;
-        validation_step(o,start,stop);
+        horizon_step(o,starts,stops);
+        validation_step(o,starts,stops);
         const double open_loop=window_active_||window_count_>=window_slots?
             window_pred_:nan;
         updated=rls_update(thermal_,phi,y,thermal_lambda,true);
@@ -353,13 +412,14 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
             last_observation_=LearningObservation::Accepted;
             if(u>0.05) heating_++;
             else if(!contains_heat) off_++;
-            if(start) {starts_++;start_outdoor_sum_+=to;}
-            if(stop) {stops_++;stop_outdoor_sum_+=to;}
+            if(starts) {starts_+=starts;start_outdoor_sum_+=starts*to;}
+            if(stops) {stops_+=stops;stop_outdoor_sum_+=stops*to;}
             outdoor_min_=std::min(outdoor_min_,to);
             outdoor_max_=std::max(outdoor_max_,to);
             revision_++;
         } else skipped_++;
     } else {
+        abort_horizons();
         if(window_active_) {window_active_=false;windows_aborted_++;}
         skipped_++;
         if(o.indoor_valid && id_finite(o.indoor_end_c))
@@ -375,7 +435,7 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
        o.outdoor_valid && o.in_model_domain && id_finite(o.electric_kwh) &&
        o.electric_kwh>=0 && o.electric_kwh<=5.0 && id_finite(o.outdoor_c)) {
         const double to=o.outdoor_c,u=requested_heat_fraction(o,o.indoor_start_c);
-        const double phi[electric_n]={u,u*to,start?heat_demand(o,o.indoor_start_c):0.0,1.0};
+        const double phi[electric_n]={u,u*to,starts*heat_demand(o,o.indoor_start_c),1.0};
         const double y=o.electric_kwh/slot_hours;
         if(electric_.updates>=48) {
             const double e=y-rls_dot(electric_,phi);
@@ -383,6 +443,7 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
         }
         if(rls_update(electric_,phi,y,electric_lambda,true) && u>0.05) elec_on_++;
     }
+    ++observation_counts_this_boot_[static_cast<size_t>(last_observation_)];
     refresh_state();
     return updated;
 }
@@ -482,6 +543,7 @@ void BuildingIdentifier::refresh_state() {
     if(learning_ok_ && !ok) {
         // A model that is no longer plausible invalidates its validation.
         ring_count_=0;ring_head_=0;window_active_=false;was_calibrated_=false;
+        clear_horizons();
     }
     learning_ok_=ok;
     if(samples_==0) {state_=CalibrationState::NoData;block_=CalibrationBlock::TooFewSamples;return;}
@@ -529,7 +591,26 @@ CalibrationReport BuildingIdentifier::report(int64_t now_utc) const {
     r.last_sample_utc=last_sample_utc_;r.revision=revision_;
     r.last_observation=last_observation_;
     r.defrost_skipped_this_boot=defrost_skipped_this_boot_;
+    r.observation_counts_this_boot=observation_counts_this_boot_;
     r.model=estimate();
+    for(size_t i=0;i<horizons_.size();++i) {
+        const auto& h=horizons_[i];
+        auto& v=r.horizons[i];
+        v.slots=validation_horizon_slots[i];
+        v.completed=h.completed;v.aborted=h.aborted;v.last_end_utc=h.last_end_utc;
+        const auto accumulate=[](HorizonError& e,double x) {
+            ++e.count;e.mae_c+=std::fabs(x);e.rms_c+=x*x;e.bias_c+=x;
+            e.max_abs_c=std::max(e.max_abs_c,std::fabs(x));
+        };
+        for(unsigned j=0;j<h.count;++j) {
+            const auto& x=h.recent[j];
+            accumulate(v.recent,x.error);
+            accumulate(x.regime==1?v.heating:x.regime==2?v.cooling:v.mixed,x.error);
+        }
+        for(auto* e:{&v.recent,&v.heating,&v.cooling,&v.mixed})if(e->count) {
+            e->mae_c/=e->count;e->rms_c=std::sqrt(e->rms_c/e->count);e->bias_c/=e->count;
+        }
+    }
     const uint32_t k=std::min<uint32_t>(ring_count_,CalibrationLimits::windows_needed);
     if(k) {
         double sq=0,bias=0,maxabs=0;
