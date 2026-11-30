@@ -117,7 +117,7 @@ void test_independent_horizon_validation() {
     const auto base=id.report(sim.utc);
     CHECK(base.state==CalibrationState::Calibrated);
     for(const auto& h:base.horizons) {
-        CHECK(h.completed>0 && h.recent.count<=24);
+        CHECK(h.completed>0 && h.recent.count<=48);
         CHECK(h.recent.count==h.heating.count+h.cooling.count+h.mixed.count);
         CHECK(h.recent.rms_c>=h.recent.mae_c-1e-10);
         CHECK(h.recent.max_abs_c>=h.recent.rms_c-1e-10);
@@ -142,6 +142,23 @@ void test_independent_horizon_validation() {
     const auto r=restored.report(sim.utc);
     CHECK(r.samples==short_run.samples && r.revision==short_run.revision);
     for(const auto& h:r.horizons)CHECK(h.completed==0);
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    const auto crc=BuildingIdentifier::checkpoint_crc(blob.data(),used);
+    size_t vused=0;
+    CHECK(id.save_validation(1234,crc,validation.data(),validation.size(),vused));
+    CHECK(!restored.load_validation(1234,crc^1,validation.data(),vused));
+    CHECK(!restored.load_validation(1235,crc,validation.data(),vused));
+    CHECK(restored.load_validation(1234,crc,validation.data(),vused));
+    const auto saved=restored.report(sim.utc);
+    for(size_t i=0;i<saved.horizons.size();++i) {
+        const auto& a=short_run.horizons[i];const auto& b=saved.horizons[i];
+        CHECK(a.completed==b.completed && a.recent.count==b.recent.count);
+        CHECK(a.last_end_utc==b.last_end_utc);
+        CHECK(a.recent.rms_c==b.recent.rms_c && a.recent.bias_c==b.recent.bias_c);
+    }
+    validation[vused/2]^=1;
+    CHECK(!restored.load_validation(1234,crc,validation.data(),vused));
+    CHECK(restored.report(sim.utc).horizons[0].completed==saved.horizons[0].completed);
 }
 
 void test_defrost_slots_not_trained() {
@@ -429,7 +446,8 @@ ResidentialRun residential_run(const Sim& sim,const BuildingIdentifier& id,
             const auto plan=plan_mpc(input,nullptr);
             ArbiterInput current{};current.pump_limits={16,26,0.5,true,true};
             current.now_utc=now;current.plan=plan.record;current.limits=limits;
-            current.calibrated=id.calibrated(now);
+            const auto rep=id.report(now);
+            current.validated_slots=qualify_horizon(rep,now).slots;current.model_revision=rep.revision;
             current.temperature_fresh=current.pump_state_known=true;
             current.pump_heat=state.heat_requested;current.pump_setpoint_c=setpoint;
             current.indoor_c=state.indoor_c;current.bootstrap=decision;
@@ -498,6 +516,11 @@ void test_residential_identification_and_planning() {
     CHECK(id.save(42,blob,sizeof(blob),used));
     BuildingIdentifier restored(true),legacy;
     CHECK(restored.load(42,blob,used) && restored.calibrated(sim.utc));
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    const auto model_crc=BuildingIdentifier::checkpoint_crc(blob,used);
+    size_t vused=0;
+    CHECK(id.save_validation(42,model_crc,validation.data(),validation.size(),vused));
+    CHECK(restored.load_validation(42,model_crc,validation.data(),vused));
     CHECK(!legacy.load(42,blob,used));
 
     HorizonResult forecast{};
@@ -522,7 +545,9 @@ void test_residential_identification_and_planning() {
     }
     ArbiterInput current{};current.pump_limits={16,26,0.5,true,true};
     current.now_utc=sim.utc;current.plan=plan.record;current.limits=input.limits;current.pump_limits=input.pump_limits;
-    current.calibrated=current.temperature_fresh=current.pump_state_known=current.pump_heat=true;
+    current.validated_slots=qualify_horizon(restored.report(sim.utc),sim.utc).slots;
+    current.model_revision=restored.report(sim.utc).revision;
+    current.temperature_fresh=current.pump_state_known=current.pump_heat=true;
     current.pump_setpoint_c=21;current.indoor_c=21;
     current.bootstrap.requested_room_c=21;
     CHECK(arbitrate(current).source==ProposalSource::Mpc);

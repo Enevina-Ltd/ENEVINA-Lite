@@ -5236,7 +5236,7 @@ fi:{title:'Ennakoiva säätö (MPC)',active:'Käytössä',calibrating:'Kalibroid
  price:'Kokonaishinta',heating:'Lämmitys (suunnitelma)',band:'Mukavuusalue',now:'nyt',h:'h',
  err:'MPC-tietoja ei saatu laitteelta.',sim:'Kaikki luvut ovat laitteen omia laskelmia; säästöjä ei väitetä.',
  limit_MAX_48H:'48 h',limit_PRICES_END:'hinnat loppuvat',limit_PRICE_GAP:'hinnoissa aukko',limit_BAD_PRICE:'hinta ei kelpaa',
- limit_WEATHER_END:'sääennuste loppuu',limit_WEATHER_GAP:'sääennusteessa aukko',limit_LEARNED_OUTDOOR_RANGE:'opitun ulkolämpötila-alueen raja',limit_NONE:'—',
+ limit_WEATHER_END:'sääennuste loppuu',limit_WEATHER_GAP:'sääennusteessa aukko',limit_LEARNED_OUTDOOR_RANGE:'opitun ulkolämpötila-alueen raja',limit_MODEL_VALIDATION:'validoidun mallin horisontti',limit_NONE:'—',
  rejected:'Aiempi suunnitelma ei ole käytössä: ',
  unverified:'Pumpulta ei ole tuoretta tilalukemaa. MPC odottaa seuraavaa kelvollista lukemaa.'},
 en:{title:'Predictive control (MPC)',active:'Active',calibrating:'Calibrating',fallback:'Fallback',
@@ -5254,7 +5254,7 @@ en:{title:'Predictive control (MPC)',active:'Active',calibrating:'Calibrating',f
  price:'Total price',heating:'Heating (plan)',band:'Comfort band',now:'now',h:'h',
  err:'MPC data could not be read from the device.',sim:'All numbers are the device’s own calculations; no savings are claimed.',
  limit_MAX_48H:'48 h',limit_PRICES_END:'prices end',limit_PRICE_GAP:'gap in prices',limit_BAD_PRICE:'invalid price',
- limit_WEATHER_END:'weather forecast ends',limit_WEATHER_GAP:'gap in weather forecast',limit_LEARNED_OUTDOOR_RANGE:'learned outdoor-temperature range',limit_NONE:'—',
+ limit_WEATHER_END:'weather forecast ends',limit_WEATHER_GAP:'gap in weather forecast',limit_LEARNED_OUTDOOR_RANGE:'learned outdoor-temperature range',limit_MODEL_VALIDATION:'validated model horizon',limit_NONE:'—',
  rejected:'The earlier plan is not being executed: ',
  unverified:'A fresh pump reading is unavailable. MPC waits for the next valid reading.'}};
 const WHY={
@@ -5415,14 +5415,15 @@ function render(){
   if(Array.isArray(cal.validation_horizons)&&cal.validation_horizons.length){
     const en=lang()==='en';
     c.append(node('h3',null,en?'Independent validation by horizon':'Riippumaton validointi horisonteittain'));
-    c.append(node('p','tiny muted',en?'Observed requests and outdoor inputs; recent 24 disjoint windows per horizon, since model regime reset or boot. Not a weather-forecast accuracy test.':'Havaitut pyynnöt ja ulkolämpötilat; enintään 24 viimeistä erillistä jaksoa per horisontti käynnistyksestä tai mallin tilan muutoksesta. Ei sääennusteen tarkkuustesti.'));
+    c.append(node('p','tiny muted',en?'Observed requests and outdoor inputs; recent 48 disjoint windows per horizon, since model regime reset. Not a weather-forecast accuracy test.':'Havaitut pyynnöt ja ulkolämpötilat; enintään 48 viimeistä erillistä jaksoa per horisontti mallin tilan muutoksesta. Ei sääennusteen tarkkuustesti.'));
     const hg=node('div','mpc-grid');
     for(const h of cal.validation_horizons){
       const e=h.recent||{},n=e.count??0;
       const title=h.minutes<60?h.minutes+' min':f(h.minutes/60,0)+' '+t('h');
+      const qualification=typeof h.qualified==='boolean'?(h.qualified?(en?'Model qualified':'Malli hyväksytty'):(en?'Not yet qualified':'Malli ei vielä hyväksytty')):'';
       const metric=(label,v)=>label+' '+f(v,2)+' °C';
       const detail=n?[metric('MAE',e.mae_c),metric(en?'Bias':'Harha',e.bias_c),metric(en?'Max':'Suurin',e.max_abs_c)].join(' · '):'';
-      const b=box(title,n?metric('RMS',e.rms_c):'—',(en?'Completed':'Valmiit')+' '+(h.completed??0)+' · '+(en?'Aborted':'Keskeytetyt')+' '+(h.aborted??0)+(detail?' · '+detail:''));
+      const b=box(title,n?metric('RMS',e.rms_c):'—',(en?'Completed':'Valmiit')+' '+(h.completed??0)+' · '+(en?'Aborted':'Keskeytetyt')+' '+(h.aborted??0)+(qualification?' · '+qualification:'')+(detail?' · '+detail:''));
       for(const [label,x] of [[en?'HEAT request':'HEAT-pyyntö',h.heat_request],[en?'OFF request':'OFF-pyyntö',h.off_request],[en?'Mixed':'Yhdistelmä',h.mixed]])
         if(x&&x.count>0)b.append(node('div','tiny muted',label+' · n='+x.count+' · '+metric('RMS',x.rms_c)));
       hg.append(b);

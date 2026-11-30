@@ -224,12 +224,12 @@ MpcResult optimize(const Parameters& p, const State& initial,
         p.variable_setpoints?controls.setpoint_change_penalty:0.0);
     // Same HEAT->OFF after-heat term as advance(); 0 leaves the search unchanged.
     const float afterheat=beta*static_cast<float>(p.stop_afterheat_kwh/slot_hours);
-    const float search_min=static_cast<float>(min_c);
-    const float search_max=static_cast<float>(p.maximum_indoor_c);
     for(size_t t=0;t<count;t++) {
         if(const auto stop=check_interrupt(true);stop!=MpcStatus::Ok)
             return interrupted(stop);
         const auto& period=periods[t];
+        const float search_min=static_cast<float>(min_c+period.lower_margin_c);
+        const float search_max=static_cast<float>(p.maximum_indoor_c-period.upper_margin_c);
         const float input=static_cast<float>(period.outdoor_c)*(1.0f-alpha) +
             beta*static_cast<float>(period.internal_gain_kw);
         const float thermal_max=static_cast<float>(
@@ -259,12 +259,15 @@ MpcResult optimize(const Parameters& p, const State& initial,
                 const bool changed=on!=prior_on;
                 if(changed && age<(prior_on?min_on:min_off)) continue;
                 const bool starting=on && !prior_on;
-                float thermal=on ? thermal_max*(starting?startup_fraction:1.0f) : 0.0f;
-                const float demand=std::clamp(
+                float thermal=on ? thermal_max*(starting&&!p.identified_response?startup_fraction:1.0f) : 0.0f;
+                const float demand=p.identified_response&&!p.variable_setpoints?(on?1.0f:0.0f):std::clamp(
                     (static_cast<float>(setpoints[choice])-node.temperature)/width,0.0f,1.0f);
                 thermal*=demand;
                 const float temp=alpha*node.temperature+input+beta*thermal+
-                    (prior_on && !on ? afterheat : 0.0f);
+                    (p.identified_response?
+                      ((starting?static_cast<float>(p.start_effect_c)*demand:0.0f)+
+                       (prior_on&&!on?static_cast<float>(p.stop_effect_c):0.0f)):
+                      (prior_on && !on ? afterheat : 0.0f));
                 // Small FP32 search tolerance only. Exact FP64 replay below
                 // rejects out-of-bounds candidates before returning Ok.
                 if(!std::isfinite(temp) ||
@@ -272,10 +275,14 @@ MpcResult optimize(const Parameters& p, const State& initial,
                     continue;
                 const size_t new_age=changed?1:std::min(age+1,age_max);
                 const size_t to=representatives*key(bin_of(temp),choice,new_age,actions,age_dim);
-                const float electricity=static_cast<float>(slot_hours) *
+                float electricity=static_cast<float>(slot_hours) *
                     (on?standby_heat:standby_off) +
                     (on?thermal*thermal_to_electric:0.0f) +
                     (starting?startup_electric*(p.variable_setpoints?demand:1.0f):0.0f);
+                if(p.identified_electric)electricity=static_cast<float>(slot_hours)*std::max(0.0f,
+                    static_cast<float>(p.electric_intercept_kw)+
+                    (on?static_cast<float>(p.electric_on_kw+p.electric_outdoor_kw_per_c*period.outdoor_c)*demand:0.0f)+
+                    (starting?static_cast<float>(p.electric_start_delta_kw)*demand:0.0f));
                 const float objective=node.objective+electricity*price+
                     (changed?switching_penalty:0.0f)+
                     (prior_on && on && std::fabs(setpoints[choice]-prior_setpoint)>0.001?
@@ -376,8 +383,8 @@ MpcResult optimize(const Parameters& p, const State& initial,
             electric+=step.electric_kwh;
             cost+=step.cost_eur;
             if(!std::isfinite(replay.indoor_c) ||
-               replay.indoor_c<min_c-1e-8 ||
-               replay.indoor_c>p.maximum_indoor_c+1e-8) {
+               replay.indoor_c<min_c+periods[t].lower_margin_c-1e-8 ||
+               replay.indoor_c>p.maximum_indoor_c-periods[t].upper_margin_c+1e-8) {
                 replayable=false;
                 break;
             }

@@ -1146,7 +1146,8 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     const auto trial_market=enevina_firmware::market_status();
     xSemaphoreTake(lock_data,portMAX_DELAY);
     in.calibration=calibration_snapshot.state;
-    in.calibrated=calibration_snapshot.state==CalibrationState::Calibrated;
+    in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;
+    in.model_revision=calibration_snapshot.revision;
     in.plan=mpc_plan;
     const bool verified_pump=current_cycle_pump_proof(now,state);
     const bool adapter_phase=current_adapter_phase(now,state);
@@ -2394,7 +2395,25 @@ static uint32_t maintenance_tariff_identity(const SiteSettings& s) {
     return h?h:1;
 }
 static std::atomic<bool> identifier_reset_requested{false};
+// Only the optimizer task reads/writes checkpoints. Keep the validation
+// generation paired with the currently durable primary model. Writing the
+// other generation first preserves the old matched pair through power loss.
+static int identifier_validation_slot[2]={-1,-1};
+static void identifier_load_validation(BuildingIdentifier& id,uint32_t identity,uint32_t crc) {
+    constexpr size_t cap=BuildingIdentifier::validation_blob_capacity;
+    auto* v=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    if(!v)return;
+    for(unsigned i=0;i<2;++i) {
+        size_t used=0;
+        if(enevina_firmware::history_validation_read(id.variable_setpoints(),i,v,cap,used)==CheckpointRead::Read &&
+           id.load_validation(identity,crc,v,used)) {
+            identifier_validation_slot[id.variable_setpoints()?1:0]=static_cast<int>(i);break;
+        }
+    }
+    heap_caps_free(v);
+}
 static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
+    identifier_validation_slot[id.variable_setpoints()?1:0]=-1;
     identifier_checkpoint_backend.store(0);
     constexpr size_t cap=BuildingIdentifier::blob_capacity;
     auto* file_buf=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
@@ -2402,8 +2421,14 @@ static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
     size_t used=0;
     const auto file=enevina_firmware::history_model_read(id.variable_setpoints(),file_buf,cap,used);
     const bool restored=file==CheckpointRead::Read && id.load(identity,file_buf,used);
+    const uint32_t model_crc=restored?BuildingIdentifier::checkpoint_crc(file_buf,used):0;
     heap_caps_free(file_buf);
-    if(restored) {identifier_checkpoint_backend.store(2);return true;}
+    if(restored) {
+        // Missing/mismatched/corrupt validation must not erase the valid
+        // legacy RLS image. Requalify horizons instead of inventing evidence.
+        identifier_load_validation(id,identity,model_crc);
+        identifier_checkpoint_backend.store(2);return true;
+    }
     // A present-but-invalid or unreadable authoritative file is not an
     // absent file. Do not resurrect an older NVS model in that case.
     if(file!=CheckpointRead::Missing)return false;
@@ -2417,6 +2442,7 @@ static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
         auto* buf=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         if(buf) {
             ok=prefs.getBytes(key,buf,n)==n && id.load(identity,buf,n);
+            if(ok)identifier_load_validation(id,identity,BuildingIdentifier::checkpoint_crc(buf,n));
             heap_caps_free(buf);
         }
     }
@@ -2440,7 +2466,20 @@ static ModelStore identifier_store(const BuildingIdentifier& id,uint32_t identit
     const bool known=nvs_get_stats(nullptr,&stats)==ESP_OK;
     identifier_nvs_required_entries.store(static_cast<uint32_t>(2*entries+128));
     identifier_nvs_free_entries.store(known?static_cast<int32_t>(stats.free_entries):-1);
-    if(enevina_firmware::history_model_write(id.variable_setpoints(),buf,used)) {
+    constexpr size_t vcap=BuildingIdentifier::validation_blob_capacity;
+    auto* validation=static_cast<uint8_t*>(heap_caps_malloc(vcap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    size_t vused=0;
+    int& durable_slot=identifier_validation_slot[id.variable_setpoints()?1:0];
+    const unsigned next_slot=durable_slot==0?1u:0u;
+    const bool validation_saved=validation &&
+        id.save_validation(identity,BuildingIdentifier::checkpoint_crc(buf,used),validation,vcap,vused) &&
+        enevina_firmware::history_validation_write(id.variable_setpoints(),next_slot,validation,vused);
+    heap_caps_free(validation);
+    if(!validation_saved && enevina_firmware::history_model_present(id.variable_setpoints())) {
+        heap_caps_free(buf);return ModelStore::FileFailed;
+    }
+    if(validation_saved && enevina_firmware::history_model_write(id.variable_setpoints(),buf,used)) {
+        durable_slot=static_cast<int>(next_slot);
         heap_caps_free(buf);identifier_checkpoint_backend.store(2);
         return ModelStore::StoredFile;
     }
@@ -2474,8 +2513,11 @@ static ModelStore identifier_store(const BuildingIdentifier& id,uint32_t identit
         ok=err==ESP_OK;
     }
     heap_caps_free(buf);
-    if(ok)identifier_checkpoint_backend.store(1);
-    return ok?ModelStore::Stored:ModelStore::Failed;
+    if(ok) {
+        identifier_checkpoint_backend.store(1);
+        if(validation_saved)durable_slot=static_cast<int>(next_slot);
+    }
+    return ok?(validation_saved?ModelStore::Stored:ModelStore::FileFailed):ModelStore::Failed;
 }
 // NVS side of the verifiable model reset (cottage/model_persistence.hpp):
 // the learned model is bound to a persistent "reset epoch" so that a failed
@@ -2651,6 +2693,7 @@ static void optimizer_worker(void*) {
     uint32_t baseload_building_identity=identity;
     int64_t last_boundary=0;
     uint32_t saved_revision=id?id->report(0).revision:0;
+    int64_t saved_sample=id?id->report(0).last_sample_utc:0;
     LearningCheckpoint checkpoint;
     checkpoint.reset(restored);
     for(;;) {
@@ -2697,6 +2740,7 @@ static void optimizer_worker(void*) {
                 reset_unpersisted=false;reset_by_owner=false;
                 slot=LearningSlot{};
                 saved_revision=id->report(now).revision;
+                saved_sample=id->report(now).last_sample_utc;
                 checkpoint.reset(domain_restored);
                 xSemaphoreTake(lock_data,portMAX_DELAY);
                 identifier_restored=domain_restored;
@@ -2716,7 +2760,7 @@ static void optimizer_worker(void*) {
                 reset_unpersisted=persist_model_reset(model_store,model_epoch,epoch_known)!=
                     ModelResetResult::Persisted;
                 slot=LearningSlot{};
-                saved_revision=0;
+                saved_revision=0;saved_sample=0;
                 checkpoint.reset(false);
                 reset_by_owner=owner_reset;
                 if(owner_reset) identifier_reset_state.store(reset_unpersisted?3:2);
@@ -3165,6 +3209,7 @@ static void optimizer_worker(void*) {
                     o.request_initial_heat=input.initial_heat;
                     o.request_starts=input.starts;
                     o.request_stops=input.stops;
+                    o.request_timing_uncertainty_fraction=input.timing_uncertainty_fraction;
                     if(input.valid && input.heat_fraction>=0)
                         o.setpoint_c=input.heat_target_c;
                     if(input.valid && input.before_fraction>0 && !view_heat)
@@ -3199,13 +3244,13 @@ static void optimizer_worker(void*) {
             // when the model changed. Keep the NVS space reserve unchanged.
             const auto learned=id->report(now);
             const uint32_t revision=learned.revision;
-            if(checkpoint.due(learned.samples,revision!=saved_revision)) {
+            if(checkpoint.due(learned.samples,revision!=saved_revision || learned.last_sample_utc!=saved_sample)) {
                 if(!epoch_known) epoch_known=load_model_epoch(model_store,model_epoch);
                 const ModelStore stored=epoch_known?
                     identifier_store(*id,model_store_identity(identity,model_epoch)):
                     ModelStore::Failed;
                 if(stored==ModelStore::Stored || stored==ModelStore::StoredFile)
-                    saved_revision=revision;
+                    {saved_revision=revision;saved_sample=learned.last_sample_utc;}
                 xSemaphoreTake(lock_data,portMAX_DELAY);
                 if(stored==ModelStore::Stored || stored==ModelStore::StoredFile) {
                     if(stored==ModelStore::StoredFile)identifier_file_saves++;
@@ -3260,7 +3305,7 @@ static void optimizer_worker(void*) {
             pi.controls.runtime_budget_ms=1800;
             pi.controls.monotonic_now_ms=cottage_now_ms;
             pi.controls.cancel_requested=cottage_cancel;
-            const bool attempt=id->calibrated(now);
+            const bool attempt=qualify_horizon(id->report(now),now).slots>=mpc_min_horizon_slots;
             const uint32_t begun=millis();
             const PlannerOutput po=plan_mpc(pi,rows);
             const uint32_t elapsed=millis()-begun;
@@ -3289,7 +3334,7 @@ static void optimizer_worker(void*) {
             mpc_energy_in_kwh=po.energy_in_kwh;
             mpc_energy_incremental=po.energy_incremental;
             mpc_energy_kwh=po.energy_kwh;mpc_cost=po.cost;
-            mpc_uncertainty_c=po.params.planning_uncertainty_c;
+            mpc_uncertainty_c=po.uncertainty_c;
             horizon_price_slots=hz->price_slots;horizon_weather_slots=hz->weather_slots;
             horizon_slots=hz->bridge.count;horizon_limit=hz->limit;
             bridge_status=hz->bridge.status;
@@ -3388,12 +3433,12 @@ static void optimizer_worker(void*) {
                 c23_config_generation()==optimizer_config_generation;
             if(id && saved) {
                 const auto learned=id->report(now);
-                if(learned.samples && learned.revision!=saved_revision) {
+                if(learned.samples && (learned.revision!=saved_revision || learned.last_sample_utc!=saved_sample)) {
                     if(!epoch_known)epoch_known=load_model_epoch(model_store,model_epoch);
                     const auto stored=epoch_known?identifier_store(*id,
                         model_store_identity(identity,model_epoch)):ModelStore::Failed;
                     saved=stored==ModelStore::Stored || stored==ModelStore::StoredFile;
-                    if(saved)saved_revision=learned.revision;
+                    if(saved){saved_revision=learned.revision;saved_sample=learned.last_sample_utc;}
                 }
             }
             if(saved && maintenance_cycles && maintenance_cycles->checkpoint_dirty()) {
@@ -3849,13 +3894,17 @@ static void status_endpoint() {
         const auto arb=arbitrate(inputs);
         const auto& mp=inputs.plan;
         xSemaphoreTake(lock_data,portMAX_DELAY);
-        const auto cal=calibration_snapshot;
+        const auto cal_state=calibration_snapshot.state;
+        const auto cal_block=calibration_snapshot.block;
+        const bool cal_has_samples=calibration_snapshot.samples>0;
+        const auto cal_slots=qualify_horizon(calibration_snapshot,now).slots;
         const auto base=baseload_snapshot;
         xSemaphoreGive(lock_data);
         const int64_t current_slot=(now/900)*900;
-        cJSON_AddBoolToObject(root,"model_calibrated",cal.state==CalibrationState::Calibrated);
-        cJSON_AddStringToObject(root,"calibration_state",calibration_state_name(cal.state));
-        cJSON_AddStringToObject(root,"calibration_block",calibration_block_name(cal.block));
+        cJSON_AddBoolToObject(root,"model_calibrated",cal_state==CalibrationState::Calibrated);
+        cJSON_AddNumberToObject(root,"model_validated_slots",cal_slots);
+        cJSON_AddStringToObject(root,"calibration_state",calibration_state_name(cal_state));
+        cJSON_AddStringToObject(root,"calibration_block",calibration_block_name(cal_block));
         cJSON_AddStringToObject(root,"control_source",proposal_source_name(arb.source));
         cJSON_AddStringToObject(root,"control_proposal_reason",bootstrap_reason_name(arb.proposal.reason));
         // Presentation only: this is a fresh observed request, NOT proof
@@ -3899,7 +3948,7 @@ static void status_endpoint() {
                 cJSON_AddNullToObject(load,"watts");
                 cJSON_AddNullToObject(load,"incremental_w");
             }
-            cJSON_AddBoolToObject(load,"heat_gain_learned_from_room",cal.samples>0);
+            cJSON_AddBoolToObject(load,"heat_gain_learned_from_room",cal_has_samples);
         }
         cJSON_AddBoolToObject(root,"mpc_pump_source_verified",
             valid_cn105(cp,now) && cp.evidence.source_time_verified);
@@ -4087,7 +4136,6 @@ static void plan_endpoint() {
     const MpcPlanRecord record=mpc_plan;
     const size_t n=(mpc_rows && rows_mem)?mpc_row_count:0;
     if(n>0 && n<=max_horizon_slots) std::copy(mpc_rows,mpc_rows+n,rows_mem.get());
-    const bool calibrated=calibration_snapshot.state==CalibrationState::Calibrated;
     const bool energy=mpc_energy_in_kwh;
     const bool incremental=mpc_energy_incremental;
     const double cost=mpc_cost;
@@ -4104,7 +4152,7 @@ static void plan_endpoint() {
     char buf[256];
     // Only the CURRENT slot's plan from a calibrated model is ever shown:
     // a plan from an earlier slot is stale and never displayed as valid.
-    const bool ok=rows_mem && calibrated && record.has_plan && record.status==MpcStatus::Ok &&
+    const bool ok=rows_mem && record.has_plan && record.status==MpcStatus::Ok &&
         validity==MpcFallback::None && inputs.plan.computed_utc==record.computed_utc &&
         n>0 && n<=max_horizon_slots && current_utc>=record.first_utc &&
         current_utc<record.first_utc+900;
@@ -4191,7 +4239,7 @@ static void mpc_endpoint() {
     scratch->baseline=baseload_snapshot;
     const auto& base=scratch->baseline;
     const double energy_kwh=mpc_energy_kwh,cost=mpc_cost,uncertainty=mpc_uncertainty_c;
-    const size_t hp=horizon_price_slots,hw=horizon_weather_slots,hs=horizon_slots;
+    const size_t hp=horizon_price_slots,hw=horizon_weather_slots;
     const HorizonLimit hl=horizon_limit;
     const BridgeStatus bs=bridge_status;
     const uint32_t solve_ms=mpc_solve_ms,worst=mpc_solve_worst_ms,solves=mpc_solves,
@@ -4212,7 +4260,7 @@ static void mpc_endpoint() {
     const auto market=enevina_firmware::market_status();
     const int64_t current_slot=(now/900)*900;
     // Never display a plan from an earlier slot or from an uncalibrated model.
-    const bool plan_ok=cal.state==CalibrationState::Calibrated && plan.has_plan &&
+    const bool plan_ok=plan.has_plan &&
         validity==MpcFallback::None && arb_in.plan.computed_utc==plan.computed_utc &&
         plan.first_utc==current_slot && row_count>0;
     const bool energy_ok=plan_ok && energy;
@@ -4272,9 +4320,13 @@ static void mpc_endpoint() {
     web.streamContent("\"validation_horizons\":[");
     for(size_t i=0;i<cal.horizons.size();++i) {
         const auto& h=cal.horizons[i];
+        const auto q=qualify_horizon(cal,now,h.slots);
+        const bool eligible=h.slots>0 && q.slots==h.slots;
         snprintf(buf,buf_capacity,
-            "%s{\"minutes\":%u,\"completed\":%u,\"aborted\":%u,\"last_end_utc\":%lld",
-            i?",":"",h.slots*15,h.completed,h.aborted,static_cast<long long>(h.last_end_utc));
+            "%s{\"minutes\":%u,\"completed\":%u,\"aborted\":%u,\"last_end_utc\":%lld,"
+            "\"qualified\":%s,\"required_windows\":%u",
+            i?",":"",h.slots*15,h.completed,h.aborted,static_cast<long long>(h.last_end_utc),
+            eligible?"true":"false",horizon_windows_needed(h.slots));
         web.streamContent(buf);
         const char* names[]={"recent","heat_request","off_request","mixed"};
         const HorizonError* groups[]={&h.recent,&h.heating,&h.cooling,&h.mixed};
@@ -4376,7 +4428,7 @@ static void mpc_endpoint() {
         static_cast<long long>(plan.first_utc),plan_ok&&plan.first_heat?"true":"false",
         mpc_fallback_name(plan.planning_fallback),mpc_fallback_name(validity),
         bridge_status_name(bs),
-        static_cast<unsigned>(hs),horizon_limit_name(hl),static_cast<unsigned>(hp),
+        static_cast<unsigned>(plan_ok?row_count:0),horizon_limit_name(hl),static_cast<unsigned>(hp),
         static_cast<unsigned>(hw),plan.target_c,plan.band.lower_c,plan.band.upper_c,
         energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures);
     web.streamContent(buf);

@@ -54,7 +54,8 @@ struct ArbiterInput {
     int64_t now_utc=0;
     bool temperature_fresh=false;
     double indoor_c=0;
-    bool calibrated=false;
+    unsigned validated_slots=0; // current model evidence, not the legacy 4 h flag
+    uint32_t model_revision=0;
     CalibrationState calibration=CalibrationState::NoData;
     MpcPlanRecord plan{};
     uint32_t mode_generation=0, config_generation=0, settings_generation=0;
@@ -117,7 +118,9 @@ inline void apply_mpc_profile(ComfortBand& band,OptimizationProfile profile) {
 // limits and finally the measured room against the band the plan protects.
 inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(in.pump_defrost_hold && in.pump_heat)return MpcFallback::DefrostHold;
-    if(!in.calibrated) {
+    if(!in.temperature_fresh || !std::isfinite(in.indoor_c))
+        return MpcFallback::TemperatureStale;
+    if(!in.validated_slots) {
         if(in.calibration==CalibrationState::Degraded) return MpcFallback::ModelDegraded;
         return in.calibration==CalibrationState::Validating?
             MpcFallback::ModelValidating:MpcFallback::ModelLearning;
@@ -127,12 +130,12 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(in.bootstrap.reason==BootstrapReason::NoHeatingRequested &&
        in.bootstrap.action==BootstrapAction::Off)
         return MpcFallback::NoHeatingMode;
-    if(!in.temperature_fresh || !std::isfinite(in.indoor_c))
-        return MpcFallback::TemperatureStale;
     const MpcPlanRecord& p=in.plan;
     if(!p.has_plan) return p.planning_fallback==MpcFallback::None?
         MpcFallback::SolverFailed:p.planning_fallback;
     if(p.status!=MpcStatus::Ok || p.count==0) return fallback_for_status(p.status);
+    if(p.count>in.validated_slots || p.model_revision!=in.model_revision)
+        return MpcFallback::ModelValidating;
     // Never use a stale plan: only inside the slot it was computed for.
     if(in.now_utc<p.first_utc || in.now_utc>=p.first_utc+900 ||
        p.computed_utc>in.now_utc || p.computed_utc<p.first_utc)

@@ -263,7 +263,7 @@ int main(){
             CHECK(result.starts==1 && result.stops==1 && !result.initial_heat);
             CHECK(std::fabs(result.heat_fraction-420.0/900.0)<1e-9);
             CHECK(result.heat_target_c==16);
-            CHECK(std::fabs(result.timing_uncertainty_fraction-3.0/900.0)<1e-9);
+            CHECK(std::fabs(result.timing_uncertainty_fraction-5.0/900.0)<1e-9);
         }
     }
     {

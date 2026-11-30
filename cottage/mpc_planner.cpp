@@ -1,6 +1,7 @@
 #include "cottage/mpc_planner.hpp"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <limits>
 
 namespace enevina::cottage {
@@ -49,7 +50,7 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     if(rec.variable_setpoints)rec.initial_setpoint_c=in.pump_setpoint_c;
     const CalibrationReport cal=in.identifier->report(in.now_utc);
     rec.model_revision=cal.revision;
-    if(cal.state!=CalibrationState::Calibrated)
+    if(!qualify_horizon(cal,in.now_utc).slots)
         return no_plan(cal.state==CalibrationState::Degraded?MpcFallback::ModelDegraded:
             cal.state==CalibrationState::Validating?MpcFallback::ModelValidating:
             MpcFallback::ModelLearning);
@@ -82,30 +83,18 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     if(b.count<in.min_slots || b.count>max_horizon_slots)
         return no_plan(MpcFallback::HorizonTooShort);
     if(b.first_utc!=rec.first_utc) return no_plan(MpcFallback::PlanStale);
+    const size_t dwell=rec.low_temperature_cycle?cn105_low_temperature_dwell_minutes:30;
+    // At least two complete ON/OFF dwell cycles, not a cheap one-slot
+    // postponement. The terminal condition below also protects heat stock.
+    const size_t minimum=std::max(in.min_slots,4*dwell/slot_minutes);
+    if(b.count<minimum)return no_plan(MpcFallback::HorizonTooShort);
+    const auto qualification=qualify_horizon(cal,in.now_utc,b.count);
+    if(qualification.slots<minimum)return no_plan(MpcFallback::ModelValidating);
+    if(b.count>qualification.slots) {
+        b.count=qualification.slots;in.horizon->limit=HorizonLimit::ModelValidation;
+    }
     Parameters p{};
     bool kwh=false;
-    switch(in.identifier->build_parameters(in.now_utc,band,in.meter_pump_only,
-                                           in.currency_scale,p,kwh,in.meter_incremental)) {
-    case ModelBuildError::None:break;
-    case ModelBuildError::OutsideDomain:return no_plan(MpcFallback::TargetOutsideModel);
-    case ModelBuildError::NotCalibrated:return no_plan(MpcFallback::ModelValidating);
-    case ModelBuildError::Implausible:
-    case ModelBuildError::NumericalFailure:return no_plan(MpcFallback::SolverFailed);
-    }
-    // Economy maintenance must optimize validated electrical consumption,
-    // not the old price-weighted runtime proxy. Until then use measured
-    // complete-cycle selection in the existing bootstrap controller.
-    if(rec.maintenance_storage && !kwh)return no_plan(MpcFallback::MaintenanceElectricLearning);
-    if(rec.low_temperature_cycle) {
-        // The full-slot solver can express 15-min pulses, but the live
-        // independent thermostat may stop one earlier at the room ceiling.
-        // A rejected full-slot plan falls back; it is never forced through.
-        p.min_heat_minutes=cn105_low_temperature_dwell_minutes;
-        p.min_off_minutes=cn105_low_temperature_dwell_minutes;
-    }
-    out.params=p;
-    out.energy_in_kwh=kwh;
-    out.energy_incremental=kwh && cal.model.electric_incremental;
     // The model may not extrapolate far beyond the outdoor range it learned.
     const ModelEstimate& m=cal.model;
     const double lo=m.outdoor_min_c-CalibrationLimits::outdoor_margin_c;
@@ -113,41 +102,100 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     // This gain is fitted to actual room response, including steady
     // indoor equipment such as mining devices. Baseline electrical watts
     // are NOT added a second time to this normalised thermal model.
-    const double gain_kw=std::clamp(m.gain_rise_k*p.loss_kw_per_c,-29.0,29.0);
     // An uncertain weather tail does not invalidate today's supported
     // prefix. Never extrapolate through the first unsupported slot; retain
     // the existing minimum horizon, replay and terminal-temperature gates.
     for(size_t i=0;i<b.count;++i) {
         if(!std::isfinite(b.periods[i].outdoor_c) ||
            b.periods[i].outdoor_c<lo || b.periods[i].outdoor_c>hi) {
-            if(i<in.min_slots)return no_plan(MpcFallback::OutdoorOutsideLearned);
+            if(i<minimum)return no_plan(MpcFallback::OutdoorOutsideLearned);
             b.count=i;in.horizon->limit=HorizonLimit::LearnedOutdoorRange;
             break;
         }
     }
+    const auto build=[&](size_t slots) {
+        const auto err=in.identifier->build_parameters(in.now_utc,band,in.meter_pump_only,
+            in.currency_scale,p,kwh,in.meter_incremental,slots);
+        if(err!=ModelBuildError::None)return err;
+        if(rec.low_temperature_cycle) {
+            p.min_heat_minutes=cn105_low_temperature_dwell_minutes;
+            p.min_off_minutes=cn105_low_temperature_dwell_minutes;
+        }
+        return ModelBuildError::None;
+    };
     Period* periods=b.periods.data();
-    for(size_t i=0;i<b.count;++i) periods[i].internal_gain_kw=gain_kw;
     const State initial{in.indoor_c,in.pump_heat,in.minutes_in_mode};
     MpcRunControls controls=in.controls;
-    if(rec.variable_setpoints) {
-        controls.initial_setpoint_c=in.pump_setpoint_c;
-        if(controls.setpoint_change_penalty==0)
-            controls.setpoint_change_penalty=p.switching_penalty_eur/2;
-        if(!choose_setpoints(in.pump_limits,band,p.thermostat_band_c,controls))
-            return no_plan(MpcFallback::PumpStateUnknown);
-        if(rec.low_temperature_cycle) {
-            const double native_min=in.pump_limits.quantized(in.pump_limits.minimum_c);
-            if(!std::isfinite(native_min))
-                return no_plan(MpcFallback::PumpStateUnknown);
-            controls.heat_setpoint_count=1;
-            controls.heat_setpoints_c[0]=native_min;
+    const auto clock=[&]() -> uint64_t {
+        if(controls.monotonic_now_ms)return controls.monotonic_now_ms(controls.clock_context);
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const uint64_t begun=clock();
+    const uint32_t budget=controls.runtime_budget_ms;
+    size_t count=b.count;
+    while(true) {
+        const auto error=build(count);
+        if(error==ModelBuildError::NotCalibrated)return no_plan(MpcFallback::ModelValidating);
+        if(error!=ModelBuildError::None && error!=ModelBuildError::OutsideDomain)
+            return no_plan(MpcFallback::SolverFailed);
+        if(error==ModelBuildError::None) {
+            if(rec.maintenance_storage && !kwh)return no_plan(MpcFallback::MaintenanceElectricLearning);
+            const double gain_kw=std::clamp(m.gain_rise_k*p.loss_kw_per_c,-29.0,29.0);
+            bool envelope_ok=true;
+            for(size_t i=0;i<count;++i) {
+                periods[i].internal_gain_kw=gain_kw;
+                const auto q=qualify_horizon(cal,in.now_utc,i+1);
+                periods[i].lower_margin_c=q.lower_margin_c;
+                periods[i].upper_margin_c=q.upper_margin_c;
+                if(q.slots<i+1 || p.planning_min_c+q.lower_margin_c>
+                    p.maximum_indoor_c-q.upper_margin_c)envelope_ok=false;
+            }
+            if(rec.variable_setpoints) {
+                controls.initial_setpoint_c=in.pump_setpoint_c;
+                if(controls.setpoint_change_penalty==0)
+                    controls.setpoint_change_penalty=p.switching_penalty_eur/2;
+                if(!choose_setpoints(in.pump_limits,band,p.thermostat_band_c,controls))
+                    return no_plan(MpcFallback::PumpStateUnknown);
+                if(rec.low_temperature_cycle) {
+                    const double native_min=in.pump_limits.quantized(in.pump_limits.minimum_c);
+                    if(!std::isfinite(native_min))return no_plan(MpcFallback::PumpStateUnknown);
+                    controls.heat_setpoint_count=1;controls.heat_setpoints_c[0]=native_min;
+                }
+            }
+            // Expected terminal heat stock >= target, while the robust
+            // floor and ceiling still apply at the last slot. The measured
+            // initial state does not carry a forecast error margin.
+            controls.terminal_min_c=std::max(band.target_c,
+                p.planning_min_c+periods[count-1].lower_margin_c);
+            if(envelope_ok && controls.terminal_min_c<=p.maximum_indoor_c-periods[count-1].upper_margin_c &&
+               in.indoor_c<=p.maximum_indoor_c) {
+                const auto now=clock();
+                if(now<begun || now-begun>=budget)return no_plan(MpcFallback::SolverTimeout);
+                controls.runtime_budget_ms=budget-static_cast<uint32_t>(now-begun);
+                out.result=optimize(p,initial,periods,count,in.memory_budget_bytes,controls);
+                if(out.result.status==MpcStatus::Ok)break;
+                rec.status=out.result.status;
+                if(out.result.status!=MpcStatus::Infeasible && out.result.status!=MpcStatus::ReplayFailed)
+                    return no_plan(fallback_for_status(out.result.status));
+            } else if(in.indoor_c>p.maximum_indoor_c) {
+                out.result.status=MpcStatus::Infeasible;
+            }
         }
+        // Try the next shorter independently validated horizon, not an
+        // arbitrary prefix of an infeasible plan. Share one clock budget.
+        size_t shorter=0;
+        for(auto n:validation_horizon_slots)
+            if(n>=minimum && n<count)shorter=n;
+        if(!shorter)return no_plan(error==ModelBuildError::OutsideDomain?
+            MpcFallback::TargetOutsideModel:MpcFallback::SolverFailed);
+        count=shorter;in.horizon->limit=HorizonLimit::ModelValidation;
     }
-    // Receding horizon: end at the room target (inside the band), never
-    // "at least as warm as now" (see MpcRunControls::terminal_min_c).
-    controls.terminal_min_c=std::clamp(band.target_c,p.planning_min_c+p.planning_uncertainty_c,
-                                       p.maximum_indoor_c-0.1);
-    out.result=optimize(p,initial,periods,b.count,in.memory_budget_bytes,controls);
+    b.count=count;
+    out.params=p;
+    for(size_t i=0;i<count;++i)out.uncertainty_c=std::max({out.uncertainty_c,periods[i].lower_margin_c,periods[i].upper_margin_c});
+    out.energy_in_kwh=kwh;
+    out.energy_incremental=kwh && cal.model.electric_incremental;
     rec.status=out.result.status;
     rec.count=out.result.count;
     if(out.result.status!=MpcStatus::Ok || out.result.count==0)

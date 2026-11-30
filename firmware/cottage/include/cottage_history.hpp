@@ -33,6 +33,8 @@ uint32_t history_read_busy_count();
 // A failed mount/lock/read is not evidence that a checkpoint is absent.
 enevina::cottage::CheckpointRead history_model_read(bool variable,uint8_t* data,size_t cap,size_t& used);
 bool history_model_write(bool variable,const uint8_t* data,size_t used);
+enevina::cottage::CheckpointRead history_validation_read(bool variable,unsigned slot,uint8_t* data,size_t cap,size_t& used);
+bool history_validation_write(bool variable,unsigned slot,const uint8_t* data,size_t used);
 bool history_model_erase(bool variable);
 bool history_model_present(bool variable); // true also when absence cannot be verified
 // Completed maintenance observations, same atomic file/lock as model storage.

@@ -321,7 +321,9 @@ private:
         pi.minutes_in_mode=since_change;
         pi.horizon=(prices.empty()||weather.size()<2)?nullptr:&hz;
         pi.controls.runtime_budget_ms=60000;
-        const bool calibrated=id.calibrated(now);
+        const auto rep=id.report(now);
+        const auto qualification=qualify_horizon(rep,now);
+        const bool calibrated=qualification.slots>=mpc_min_horizon_slots;
         PlannerOutput po{};
         double ms=0;
         if(calibrated) {
@@ -343,8 +345,7 @@ private:
         }
         ArbiterInput ai{};ai.pump_limits={16,26,0.5,true,true};
         ai.now_utc=now;ai.temperature_fresh=sensor_ok;ai.indoor_c=t_meas;
-        const auto rep=id.report(now);
-        ai.calibrated=rep.state==CalibrationState::Calibrated;
+        ai.validated_slots=qualification.slots;ai.model_revision=rep.revision;
         ai.calibration=rep.state;
         ai.plan=po.record;
         ai.pump_state_known=true;ai.pump_heat=st.heat_requested;

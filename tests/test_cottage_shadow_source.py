@@ -51,7 +51,7 @@ class ShadowSurfaceTests(unittest.TestCase):
         # only MPC proposal path is a plan from the measured-data identifier
         # whose calibration state is CALIBRATED (walk-forward validated).
         self.assertRegex(self.config, r"#define COTTAGE_SYNTHETIC_TEST_MODEL 0")
-        self.assertIn("in.calibrated=calibration_snapshot.state==CalibrationState::Calibrated;", self.main)
+        self.assertIn("in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;", self.main)
         self.assertIn("const PlannerOutput po=plan_mpc(pi,rows);", self.main)
         self.assertIn("pi.identifier=id;", self.main)
         worker = self.main.split("static void optimizer_worker(void*) {", 1)[1].split(

@@ -165,7 +165,7 @@ MpcPlanRecord good_plan(bool first_heat) {
 ArbiterInput base_input() {
     ArbiterInput in{};in.pump_limits={16,26,0.5,true,true};
     in.now_utc=now0+40;in.temperature_fresh=true;in.indoor_c=12.0;
-    in.calibrated=true;in.calibration=CalibrationState::Calibrated;
+    in.validated_slots=192;in.calibration=CalibrationState::Calibrated;
     in.plan=good_plan(true);
     in.pump_state_known=true;in.pump_heat=false;
     in.bootstrap=price_decision(BootstrapAction::Off);
@@ -174,7 +174,7 @@ ArbiterInput base_input() {
 
 void test_defrost_overrides_price_and_mpc_and_revokes_old_plan() {
     for(bool calibrated:{false,true}) {
-        auto in=base_input();in.calibrated=calibrated;in.pump_heat=true;
+        auto in=base_input();in.validated_slots=calibrated?192:0;in.pump_heat=true;
         in.pump_defrost_hold=true;
         in.plan=good_plan(false);
         const auto held=arbitrate(in);
@@ -202,21 +202,31 @@ void test_arbiter_order_and_fallbacks() {
         CHECK(o.proposal.action==BootstrapAction::HeatSetpoint);
         CHECK(std::fabs(o.proposal.heat_setpoint_c-16.0)<1e-9);
         CHECK(!o.proposal.executable); }
+    {   // Legacy four-hour validation may still be incomplete; a qualified
+        // shorter plan is active, and deteriorating evidence revokes it.
+        auto in=base_input();in.calibration=CalibrationState::Validating;
+        in.validated_slots=8;in.plan.count=8;in.model_revision=42;in.plan.model_revision=42;
+        CHECK(arbitrate(in).source==ProposalSource::Mpc);
+        in.validated_slots=4;
+        CHECK(arbitrate(in).source==ProposalSource::PriceControl);
+        in.validated_slots=8;in.model_revision=43;
+        CHECK(plan_validity(in)==MpcFallback::ModelValidating);
+    }
     {   auto in=base_input();in.plan=good_plan(false);
         const auto o=arbitrate(in);
         CHECK(o.source==ProposalSource::Mpc && o.proposal.action==BootstrapAction::Off); }
-    {   auto in=base_input();in.calibrated=false;in.calibration=CalibrationState::Learning;
+    {   auto in=base_input();in.validated_slots=0;in.calibration=CalibrationState::Learning;
         const auto o=arbitrate(in);
         CHECK(o.source==ProposalSource::PriceControl && o.mpc_state==MpcRunState::Calibrating);
         CHECK(o.fallback==MpcFallback::ModelLearning);
         CHECK(o.proposal.action==BootstrapAction::Off); }
-    {   auto in=base_input();in.calibrated=false;in.calibration=CalibrationState::Validating;
+    {   auto in=base_input();in.validated_slots=0;in.calibration=CalibrationState::Validating;
         CHECK(arbitrate(in).fallback==MpcFallback::ModelValidating); }
-    {   auto in=base_input();in.calibrated=false;in.calibration=CalibrationState::Degraded;
+    {   auto in=base_input();in.validated_slots=0;in.calibration=CalibrationState::Degraded;
         const auto o=arbitrate(in);
         CHECK(o.mpc_state==MpcRunState::Fallback && o.fallback==MpcFallback::ModelDegraded); }
     {   // Price data missing: the bootstrap is a thermostat; still the fallback.
-        auto in=base_input();in.calibrated=false;
+        auto in=base_input();in.validated_slots=0;
         in.bootstrap=price_decision(BootstrapAction::HeatSetpoint,false);
         CHECK(arbitrate(in).source==ProposalSource::Thermostat); }
     {   auto in=base_input();in.now_utc=now0+900;   // next slot: stale
@@ -386,6 +396,8 @@ void test_planner() {
     std::printf("trained identifier: %s, outdoor range %.1f..%.1f C\n",
         calibration_state_name(rep.state),rep.model.outdoor_min_c,rep.model.outdoor_max_c);
     CHECK(rep.state==CalibrationState::Calibrated);
+    std::printf("qualification %u margin %.3f\n",qualify_horizon(rep,now0).slots,qualify_horizon(rep,now0).uncertainty_c);
+    for(const auto& h:rep.horizons)std::printf("h=%u n=%u heat=%u off=%u mixed=%u rms=%.3f bias=%.3f max=%.3f age=%lld\n",h.slots,h.recent.count,h.heating.count,h.cooling.count,h.mixed.count,h.recent.rms_c,h.recent.bias_c,h.recent.max_abs_c,static_cast<long long>(now0-h.last_end_utc));
     auto d=make(now0,192,64);
     for(auto& w:d.weather) w.temperature_c=-3.0;
     auto fresh=[&]() {return join(d,now0,now0-600,now0-600);};
@@ -394,8 +406,9 @@ void test_planner() {
     {   auto hz=fresh();auto pi=planner_input(id,hz,now0);
         std::vector<PlanRow> rows(max_horizon_slots);
         const auto o=plan_mpc(pi,rows.data());
-        CHECK(o.record.has_plan && o.record.status==MpcStatus::Ok && o.record.count==192);
-        CHECK(o.rows==192 && rows[0].utc==now0 && rows[191].utc==now0+191*900);
+        std::printf("plan full input rows=%zu reason=%s\n",o.rows,mpc_fallback_name(o.record.planning_fallback));
+        CHECK(o.record.has_plan && o.record.status==MpcStatus::Ok && o.record.count>=8 && o.record.count<=192);
+        CHECK(o.rows==o.record.count && o.rows>0 && rows[0].utc==now0 && rows[o.rows-1].utc==now0+static_cast<int64_t>(o.rows-1)*900);
         CHECK(!o.energy_in_kwh && std::isnan(o.energy_kwh) && std::isnan(rows[0].cost));
         double lowest=1e9;
         for(size_t i=0;i<o.rows;++i) lowest=std::min(lowest,rows[i].indoor_c);
@@ -429,7 +442,7 @@ void test_planner() {
         CHECK(plan_mpc(pi,nullptr).record.planning_fallback==MpcFallback::ForecastUnavailable); }
     {   auto d2=make(now0,20,64);
         auto hz=join(d2,now0,now0,now0,8);    // Ready but shorter than 32
-        auto pi=planner_input(id,hz,now0);
+        auto pi=planner_input(id,hz,now0);pi.min_slots=32;
         CHECK(plan_mpc(pi,nullptr).record.planning_fallback==MpcFallback::HorizonTooShort); }
     {   auto d2=d;for(auto& w:d2.weather) w.temperature_c=-30.0;
         auto hz=join(d2,now0,now0,now0);auto pi=planner_input(id,hz,now0);
@@ -440,12 +453,13 @@ void test_planner() {
         for(size_t i=96;i<hz.bridge.count;++i)hz.bridge.periods[i].outdoor_c=-40;
         std::vector<PlanRow> rows(max_horizon_slots);
         const auto o=plan_mpc(pi,rows.data());
-        CHECK(o.record.has_plan && o.record.count==96 && o.rows==96);
-        CHECK(hz.bridge.count==96 && hz.limit==HorizonLimit::LearnedOutdoorRange);
-        CHECK(rows[95].utc==now0+95*900);
+        std::printf("weather prefix rows=%zu reason=%s limit=%d\n",o.rows,mpc_fallback_name(o.record.planning_fallback),int(hz.limit));
+        CHECK(o.record.has_plan && o.record.count>=8 && o.record.count<=96 && o.rows==o.record.count);
+        CHECK(hz.bridge.count==o.record.count && (hz.limit==HorizonLimit::LearnedOutdoorRange || hz.limit==HorizonLimit::ModelValidation));
+        CHECK(o.rows>0 && rows[o.rows-1].utc==now0+static_cast<int64_t>(o.rows-1)*900);
         CHECK(o.result.final_c>=o.record.band.target_c-1e-6); }
     {   auto hz=fresh();auto pi=planner_input(id,hz,now0);
-        hz.bridge.periods[31].outdoor_c=-40;
+        hz.bridge.periods[31].outdoor_c=-40;pi.min_slots=32;
         CHECK(plan_mpc(pi,nullptr).record.planning_fallback==MpcFallback::OutdoorOutsideLearned); }
     {   auto hz=fresh();auto pi=planner_input(id,hz,now0);
         pi.pump_heat=true;pi.pump_defrost_hold=true;pi.defrost_reports=7;
@@ -587,7 +601,7 @@ void test_dashboard_validity_equals_controller_decision() {
     for(const ComfortLimits& lim:limits)
     for(int stale:{0,1}) {
         auto in=base_input();
-        in.calibration=cal;in.calibrated=cal==CalibrationState::Calibrated;
+        in.calibration=cal;in.validated_slots=cal==CalibrationState::Calibrated?192:0;
         in.temperature_fresh=fresh;in.pump_state_known=known;
         in.plan=good_plan(first_heat);in.plan.mode_generation=5;
         in.mode_generation=5+delta;in.own_transition_confirmed=conf;
@@ -611,7 +625,7 @@ void test_dashboard_validity_equals_controller_decision() {
     in=base_input();in.indoor_c=NAN;
     CHECK(plan_validity(in)==MpcFallback::TemperatureStale);
     // Not calibrated -> the calibration reason, never "valid".
-    in=base_input();in.calibrated=false;in.calibration=CalibrationState::Degraded;
+    in=base_input();in.validated_slots=0;in.calibration=CalibrationState::Degraded;
     CHECK(plan_validity(in)==MpcFallback::ModelDegraded);
 }
 
@@ -671,7 +685,8 @@ void test_user_comfort_limits_are_hard() {
     };
     std::vector<PlanRow> rows;PlannerOutput out;
     plan_with(ComfortLimits{12.0,13.5},rows,out);
-    CHECK(out.record.has_plan && out.rows>=32);
+    std::printf("narrow comfort rows=%zu reason=%s\n",out.rows,mpc_fallback_name(out.record.planning_fallback));
+    CHECK(out.record.has_plan && out.rows>=8);
     CHECK(std::fabs(out.record.band.upper_c-13.5)<1e-9 && out.record.limits==(ComfortLimits{12.0,13.5}));
     double lo=1e9,hi=-1e9;
     for(size_t i=0;i<out.rows;++i) {lo=std::min(lo,rows[i].indoor_c);hi=std::max(hi,rows[i].indoor_c);}

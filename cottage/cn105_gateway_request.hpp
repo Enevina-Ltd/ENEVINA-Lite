@@ -125,7 +125,7 @@ public:
     // invalid endpoints are not eligible. Fraction is relative to the actual
     // two boundary observations, not a claim of UART timing.
     bool single_mode_transition(const PumpRoomState& begin,const PumpRoomState& end,
-                                double& fraction_before) const {
+                                double& fraction_before,double* uncertainty=nullptr) const {
         if(!matches_current(end) || !transition_valid_ ||
            begin.source!=PumpStateSource::Gateway || end.source!=PumpStateSource::Gateway ||
            begin.protocol!=PumpRoomProtocol::Cn105EspHome || end.protocol!=PumpRoomProtocol::Cn105EspHome ||
@@ -148,6 +148,7 @@ public:
         // the second-resolution midpoint is accurate to within one second.
         fraction_before=(double(transition_before_utc_-start)+
             0.5*double(transition_after_utc_-transition_before_utc_))/double(finish-start);
+        if(uncertainty)*uncertainty=(0.5*double(transition_after_utc_-transition_before_utc_)+1)/double(finish-start);
         return fraction_before>0 && fraction_before<1;
     }
     // A Lite-originated transition is just as useful as an external one,
@@ -156,7 +157,7 @@ public:
     // A request with uncertain outcome or extra setpoint/ mode commands
     // must not be treated as observed heating input.
     bool confirmed_mode_transition(const PumpRoomState& begin,const PumpRoomState& end,
-            const CN105SlotCommands& cmd,double& fraction_before) const {
+            const CN105SlotCommands& cmd,double& fraction_before,double* uncertainty=nullptr) const {
         if(cmd.sent!=1 || cmd.confirmed!=1 || cmd.failed!=0)return false;
         if(end.mode==PumpRoomMode::Heat) {
             if(cmd.step!=ControlStep::SetHeat || !std::isfinite(cmd.target_c) ||
@@ -176,6 +177,7 @@ public:
         // a fabricated physical compressor timestamp.
         const int64_t lower=std::max(transition_before_utc_,cmd.sent_utc);
         fraction_before=(double(lower-start)+0.5*double(transition_after_utc_-lower))/double(finish-start);
+        if(uncertainty)*uncertainty=(0.5*double(transition_after_utc_-lower)+1)/double(finish-start);
         return fraction_before>0 && fraction_before<1;
     }
     // Called only at the actual successful local command acknowledgement,
@@ -234,7 +236,7 @@ public:
             if(at<=previous || at>=span)return {};
             if(mode==PumpRoomMode::Heat){heat_seconds+=at-previous;++out.stops;}
             else ++out.starts;
-            uncertainty+=0.5*double(e.after_utc-lower);
+            uncertainty+=0.5*double(e.after_utc-lower)+1;
             previous=at;mode=e.to;
         }
         // Every locally dispatched mode command must be paired with its
@@ -298,9 +300,14 @@ inline CN105LearningRequest cn105_learning_request(const CN105GatewayRequestHist
     if(quiet && end.request_minutes>=14 && same_cn105_gateway_request(begin,end))return {true,-1.0};
     if(end.request_generation-begin.request_generation>1)
         return history.multiple_mode_transitions(begin,end,commands);
-    double fraction=0;
-    const bool transition=quiet?history.single_mode_transition(begin,end,fraction):
-        history.confirmed_mode_transition(begin,end,commands,fraction);
-    return transition?CN105LearningRequest{true,fraction}:CN105LearningRequest{};
+    double fraction=0,uncertainty=0;
+    const bool transition=quiet?history.single_mode_transition(begin,end,fraction,&uncertainty):
+        history.confirmed_mode_transition(begin,end,commands,fraction,&uncertainty);
+    CN105LearningRequest out{};
+    if(transition) {
+        out.valid=true;out.before_fraction=fraction;
+        out.timing_uncertainty_fraction=uncertainty;
+    }
+    return out;
 }
 } // namespace enevina::cottage

@@ -15,7 +15,7 @@
 
 namespace enevina::cottage {
 
-constexpr size_t mpc_min_horizon_slots=32;   // 8 h; shorter data -> fallback
+constexpr size_t mpc_min_horizon_slots=4; // bridge needs at least one hour; planner checks dwell/validation
 
 struct PlannerInput {
     int64_t now_utc=0;
@@ -42,7 +42,7 @@ struct PlannerInput {
     // Mutable: the identified constant gain is written into its periods in
     // place (no 6-KiB copy on the 16-KiB optimizer task stack).
     HorizonResult* horizon=nullptr;
-    size_t min_slots=mpc_min_horizon_slots;
+    size_t min_slots=0; // optional additional caller minimum; physical dwell sets the minimum
     uint32_t mode_generation=0, config_generation=0, settings_generation=0;
     MpcRunControls controls{};
     size_t memory_budget_bytes=3*1024*1024;
@@ -67,6 +67,7 @@ struct PlannerOutput {
     bool energy_incremental=false;
     double energy_kwh=0;     // NaN unless energy_in_kwh
     double cost=0;           // NaN unless energy_in_kwh
+    double uncertainty_c=0; // largest directional endpoint margin actually applied
     size_t rows=0;
 };
 

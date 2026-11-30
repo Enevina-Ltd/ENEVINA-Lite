@@ -80,7 +80,8 @@ class MpcControlWiring(unittest.TestCase):
 
     def test_plan_bound_to_its_slot_and_calibration(self):
         self.assertIn("record.first_utc+900", MAIN)
-        self.assertIn("calibration_snapshot.state==CalibrationState::Calibrated", MAIN)
+        self.assertIn("in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;", MAIN)
+        self.assertIn("p.count>in.validated_slots || p.model_revision!=in.model_revision", ARB)
         self.assertIn("in.now_utc>=p.first_utc+900", ARB)
         self.assertIn("pi.controls.runtime_budget_ms=1800;", WORKER)
         self.assertIn("pi.controls.cancel_requested=cottage_cancel;", WORKER)
@@ -269,7 +270,7 @@ class MpcControlWiring(unittest.TestCase):
 
     def test_learning_is_read_only_and_persisted_hourly(self):
         self.assertIn('nvs_open("cottage_mdl",NVS_READWRITE,&handle)', MAIN)
-        self.assertIn("checkpoint.due(learned.samples,revision!=saved_revision)", WORKER)
+        self.assertIn("checkpoint.due(learned.samples,revision!=saved_revision || learned.last_sample_utc!=saved_sample)", WORKER)
         self.assertIn("learning_room_boundary(slot_start,ts.captured_utc,now)", WORKER)
         self.assertIn("learning_interval_span(slot.observed_utc,now,slot.observed_ms,observation_ms)", WORKER)
         self.assertIn("slot.site_generation==optimizer_site_generation", WORKER)

@@ -32,6 +32,14 @@ struct Parameters {
     double stop_afterheat_kwh = 0;
     bool variable_setpoints=false;
     double thermostat_band_c=0.5;
+    // Exact identified, normalized one-slot transition response. Preserve
+    // the RLS model rather than translating its coefficients into an
+    // invented temperature-dependent COP and clipped delay.
+    bool identified_response=false,identified_electric=false;
+    double start_effect_c=0,stop_effect_c=0;
+    double electric_on_kw=0,electric_outdoor_kw_per_c=0;
+    double electric_start_delta_kw=0,electric_intercept_kw=0;
+
 };
 struct State {
     double indoor_c = 0;
@@ -43,6 +51,7 @@ struct Period {
     double total_price_eur_per_kwh = 0;
     double internal_gain_kw = 0;
     double defrost_capacity_factor = 1; // Forecast uncertainty must be handled separately.
+    double lower_margin_c=0,upper_margin_c=0; // prediction error envelope at slot end
 };
 struct Step {
     State next{};

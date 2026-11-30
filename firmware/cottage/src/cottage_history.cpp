@@ -124,6 +124,9 @@ EventLog events;
 LfsFile records_file(kRecordsPath),events_file(kEventsPath);
 constexpr char kFixedModelPath[]="/model1.bin",kVariableModelPath[]="/model2.bin";
 LfsFile fixed_model_file(kFixedModelPath),variable_model_file(kVariableModelPath);
+constexpr const char* kValidationPaths[2][2]={{"/valid1a.bin","/valid1b.bin"},{"/valid2a.bin","/valid2b.bin"}};
+LfsFile validation_files[2][2]={{LfsFile(kValidationPaths[0][0]),LfsFile(kValidationPaths[0][1])},
+    {LfsFile(kValidationPaths[1][0]),LfsFile(kValidationPaths[1][1])}};
 constexpr char kMaintenancePath[]="/maint1.bin";
 LfsFile maintenance_file(kMaintenancePath);
 LfsFile open_slot_file("/histopen1.bin"),baseload_file("/base1.bin");
@@ -213,6 +216,7 @@ void history_initialize() {
     records_file.remove_stale_temp();
     events_file.remove_stale_temp();
     maintenance_file.remove_stale_temp();
+    for(auto& domain:validation_files)for(auto& file:domain)file.remove_stale_temp();
     open_slot_file.remove_stale_temp();
     baseload_file.remove_stale_temp();
     persistence=new(std::nothrow) HistoryPersistence(records_file,events_file);
@@ -390,6 +394,20 @@ bool history_model_write(bool variable,const uint8_t* data,size_t used) {
     const bool ok=write_model_checkpoint(file,data,used);
     xSemaphoreGive(guard);return ok;
 }
+CheckpointRead history_validation_read(bool variable,unsigned slot,uint8_t* data,size_t cap,size_t& used) {
+    used=0;
+    if(slot>=2 || !persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)
+        return CheckpointRead::Error;
+    auto& file=validation_files[variable?1:0][slot];
+    const auto result=read_model_checkpoint(file,data,cap,used,BuildingIdentifier::validation_blob_capacity);
+    xSemaphoreGive(guard);return result;
+}
+bool history_validation_write(bool variable,unsigned slot,const uint8_t* data,size_t used) {
+    if(slot>=2 || !persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)return false;
+    auto& file=validation_files[variable?1:0][slot];
+    const bool ok=write_model_checkpoint(file,data,used,BuildingIdentifier::validation_blob_capacity);
+    xSemaphoreGive(guard);return ok;
+}
 bool history_model_erase(bool variable) {
     if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)return false;
     auto& file=variable?variable_model_file:fixed_model_file;
@@ -397,6 +415,12 @@ bool history_model_erase(bool variable) {
     // A leftover temp is never loaded, but clean it before future writes.
     file.remove_stale_temp();
     bool ok=(!file.exists() || LittleFS.remove(path)) && !file.exists();
+    for(unsigned i=0;i<2;++i) {
+        auto& val=validation_files[variable?1:0][i];
+        val.remove_stale_temp();
+        const bool erased=(!val.exists() || LittleFS.remove(kValidationPaths[variable?1:0][i])) && !val.exists();
+        ok=ok && erased;
+    }
     if(!variable) {
         maintenance_file.remove_stale_temp();
         const bool cycle_erased=(!maintenance_file.exists() || LittleFS.remove(kMaintenancePath)) &&
