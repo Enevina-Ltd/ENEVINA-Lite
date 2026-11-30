@@ -2451,14 +2451,14 @@ static std::atomic<bool> identifier_reset_requested{false};
 // generation paired with the currently durable primary model. Writing the
 // other generation first preserves the old matched pair through power loss.
 static int identifier_validation_slot[2]={-1,-1};
-static void identifier_load_validation(BuildingIdentifier& id,uint32_t identity,uint32_t crc) {
+static void identifier_load_validation(BuildingIdentifier& id,uint32_t identity,uint64_t fingerprint) {
     constexpr size_t cap=BuildingIdentifier::validation_blob_capacity;
     auto* v=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!v)return;
     for(unsigned i=0;i<2;++i) {
         size_t used=0;
         if(enevina_firmware::history_validation_read(id.variable_setpoints(),i,v,cap,used)==CheckpointRead::Read &&
-           id.load_validation(identity,crc,v,used)) {
+           id.load_validation(identity,fingerprint,v,used)) {
             identifier_validation_slot[id.variable_setpoints()?1:0]=static_cast<int>(i);break;
         }
     }
@@ -2473,12 +2473,12 @@ static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
     size_t used=0;
     const auto file=enevina_firmware::history_model_read(id.variable_setpoints(),file_buf,cap,used);
     const bool restored=file==CheckpointRead::Read && id.load(identity,file_buf,used);
-    const uint32_t model_crc=restored?BuildingIdentifier::checkpoint_crc(file_buf,used):0;
+    const uint64_t model_fingerprint=restored?BuildingIdentifier::checkpoint_fingerprint(file_buf,used):0;
     heap_caps_free(file_buf);
     if(restored) {
         // Missing/mismatched/corrupt validation must not erase the valid
         // legacy RLS image. Requalify horizons instead of inventing evidence.
-        identifier_load_validation(id,identity,model_crc);
+        identifier_load_validation(id,identity,model_fingerprint);
         identifier_checkpoint_backend.store(2);return true;
     }
     // A present-but-invalid or unreadable authoritative file is not an
@@ -2494,7 +2494,7 @@ static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
         auto* buf=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         if(buf) {
             ok=prefs.getBytes(key,buf,n)==n && id.load(identity,buf,n);
-            if(ok)identifier_load_validation(id,identity,BuildingIdentifier::checkpoint_crc(buf,n));
+            if(ok)identifier_load_validation(id,identity,BuildingIdentifier::checkpoint_fingerprint(buf,n));
             heap_caps_free(buf);
         }
     }
@@ -2524,7 +2524,7 @@ static ModelStore identifier_store(const BuildingIdentifier& id,uint32_t identit
     int& durable_slot=identifier_validation_slot[id.variable_setpoints()?1:0];
     const unsigned next_slot=durable_slot==0?1u:0u;
     const bool validation_saved=validation &&
-        id.save_validation(identity,BuildingIdentifier::checkpoint_crc(buf,used),validation,vcap,vused) &&
+        id.save_validation(identity,BuildingIdentifier::checkpoint_fingerprint(buf,used),validation,vcap,vused) &&
         enevina_firmware::history_validation_write(id.variable_setpoints(),next_slot,validation,vused);
     heap_caps_free(validation);
     if(!validation_saved && enevina_firmware::history_model_present(id.variable_setpoints())) {

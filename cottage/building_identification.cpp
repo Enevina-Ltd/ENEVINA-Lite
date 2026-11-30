@@ -910,17 +910,27 @@ bool BuildingIdentifier::save(uint32_t identity,uint8_t* out,size_t capacity,siz
 
 namespace {
 struct HorizonCheckpointHeader {
-    uint32_t magic=0x45564831u,version=2,identity=0,model_crc=0,revision=0,count=0;
+    uint32_t magic=0x45564831u,version=3,identity=0,revision=0;
+    uint64_t model_fingerprint=0;
+    uint32_t count=0,reserved=0;
 };
 struct HorizonCheckpointEntry {
     int64_t last_end_utc=0;
     uint32_t completed=0,aborted=0,count=0,head=0;
 };
 }
-uint32_t BuildingIdentifier::checkpoint_crc(const uint8_t* data,size_t n) {
-    return id_crc32(data,n);
+uint64_t BuildingIdentifier::checkpoint_fingerprint(const uint8_t* data,size_t n) {
+    // Primary images have NESTED CRCs. CRC32 over any complete CRC-protected
+    // prefix collapses to a constant residue, even if the outer CRC alone
+    // is excluded. Use a separate 64-bit FNV-1a fingerprint of exact bytes.
+    // The existing CRC checks remain authoritative for storage integrity;
+    // this is a checkpoint-pairing key, not an authentication mechanism.
+    if(!data || !n)return 0;
+    uint64_t h=14695981039346656037ull;
+    for(size_t i=0;i<n;++i){h^=data[i];h*=1099511628211ull;}
+    return h;
 }
-bool BuildingIdentifier::save_validation(uint32_t identity,uint32_t model_crc,
+bool BuildingIdentifier::save_validation(uint32_t identity,uint64_t model_fingerprint,
         uint8_t* out,size_t cap,size_t& used) const {
     constexpr size_t size=sizeof(HorizonCheckpointHeader)+
         validation_horizon_slots.size()*(sizeof(HorizonCheckpointEntry)+horizon_ring*17)+4;
@@ -928,7 +938,7 @@ bool BuildingIdentifier::save_validation(uint32_t identity,uint32_t model_crc,
     used=0;
     if(!out || cap<size)return false;
     HorizonCheckpointHeader header{};
-    header.identity=identity;header.model_crc=model_crc;header.revision=revision_;
+    header.identity=identity;header.model_fingerprint=model_fingerprint;header.revision=revision_;
     header.count=validation_horizon_slots.size();
     size_t off=0;
     const auto put=[&](const void* p,size_t n) {std::memcpy(out+off,p,n);off+=n;};
@@ -943,7 +953,7 @@ bool BuildingIdentifier::save_validation(uint32_t identity,uint32_t model_crc,
     put(&crc,4);used=off;
     return used==size;
 }
-bool BuildingIdentifier::load_validation(uint32_t identity,uint32_t model_crc,
+bool BuildingIdentifier::load_validation(uint32_t identity,uint64_t model_fingerprint,
         const uint8_t* in,size_t size) {
     constexpr size_t expected=sizeof(HorizonCheckpointHeader)+
         validation_horizon_slots.size()*(sizeof(HorizonCheckpointEntry)+horizon_ring*17)+4;
@@ -952,8 +962,8 @@ bool BuildingIdentifier::load_validation(uint32_t identity,uint32_t model_crc,
     if(crc!=id_crc32(in,size-4))return false;
     HorizonCheckpointHeader header{};
     std::memcpy(&header,in,sizeof(header));
-    if(header.magic!=0x45564831u || header.version!=2 ||
-       header.identity!=identity || header.model_crc!=model_crc ||
+    if(header.magic!=0x45564831u || header.version!=3 ||
+       header.identity!=identity || header.model_fingerprint!=model_fingerprint || header.reserved!=0 ||
        header.revision!=revision_ || header.count!=horizons_.size())return false;
     // Two passes: validate the entire image before changing any live evidence.
     for(bool restore:{false,true}) {

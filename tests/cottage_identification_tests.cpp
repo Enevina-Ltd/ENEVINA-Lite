@@ -143,7 +143,7 @@ void test_independent_horizon_validation() {
     CHECK(r.samples==short_run.samples && r.revision==short_run.revision);
     for(const auto& h:r.horizons)CHECK(h.completed==0);
     std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
-    const auto crc=BuildingIdentifier::checkpoint_crc(blob.data(),used);
+    const auto crc=BuildingIdentifier::checkpoint_fingerprint(blob.data(),used);
     size_t vused=0;
     CHECK(id.save_validation(1234,crc,validation.data(),validation.size(),vused));
     CHECK(!restored.load_validation(1234,crc^1,validation.data(),vused));
@@ -159,6 +159,39 @@ void test_independent_horizon_validation() {
     validation[vused/2]^=1;
     CHECK(!restored.load_validation(1234,crc,validation.data(),vused));
     CHECK(restored.report(sim.utc).horizons[0].completed==saved.horizons[0].completed);
+}
+
+void test_validation_pairing_after_rejected_observation() {
+    // A rejected measurement can change sample time/validation state
+    // without advancing the model parameter revision. Do not revive the
+    // old validation sidecar from the alternate checkpoint slot.
+    Sim sim;
+    BuildingIdentifier id;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    const auto before=id.report(sim.utc);
+    CHECK(qualify_horizon(before,sim.utc).slots>0);
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> first{},second{};
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> old_evidence{},new_evidence{};
+    size_t n=0,m=0,v=0,w=0;
+    CHECK(id.save(42,first.data(),first.size(),n));
+    const auto f1=BuildingIdentifier::checkpoint_fingerprint(first.data(),n);
+    CHECK(id.save_validation(42,f1,old_evidence.data(),old_evidence.size(),v));
+    auto rejected=sim.step();
+    rejected.indoor_end_c=rejected.indoor_start_c+2.9;
+    CHECK(!id.add(rejected));
+    CHECK(id.revision()==before.revision);
+    CHECK(qualify_horizon(id.report(sim.utc),sim.utc).slots==0);
+    CHECK(id.save(42,second.data(),second.size(),m) && m==n);
+    const auto f2=BuildingIdentifier::checkpoint_fingerprint(second.data(),m);
+    CHECK(f1!=f2);
+    CHECK(id.save_validation(42,f2,new_evidence.data(),new_evidence.size(),w));
+    BuildingIdentifier restored;
+    CHECK(restored.load(42,second.data(),m));
+    CHECK(!restored.load_validation(42,f2,old_evidence.data(),v));
+    CHECK(qualify_horizon(restored.report(sim.utc),sim.utc).slots==0);
+    CHECK(restored.load_validation(42,f2,new_evidence.data(),w));
+    CHECK(restored.report(sim.utc).horizons[0].completed==id.report(sim.utc).horizons[0].completed);
+    CHECK(qualify_horizon(restored.report(sim.utc),sim.utc).slots==0);
 }
 
 void test_native_thermostat_outage_not_trained() {
@@ -537,7 +570,7 @@ void test_residential_identification_and_planning() {
     BuildingIdentifier restored(true),legacy;
     CHECK(restored.load(42,blob,used) && restored.calibrated(sim.utc));
     std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
-    const auto model_crc=BuildingIdentifier::checkpoint_crc(blob,used);
+    const auto model_crc=BuildingIdentifier::checkpoint_fingerprint(blob,used);
     size_t vused=0;
     CHECK(id.save_validation(42,model_crc,validation.data(),validation.size(),vused));
     CHECK(restored.load_validation(42,model_crc,validation.data(),vused));
@@ -1018,6 +1051,7 @@ int main() {
     test_last_observation_reason();
     test_multiple_request_transitions();
     test_independent_horizon_validation();
+    test_validation_pairing_after_rejected_observation();
     test_native_thermostat_outage_not_trained();
     test_defrost_slots_not_trained();
     test_comfort_band();

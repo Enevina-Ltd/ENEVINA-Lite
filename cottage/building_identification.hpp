@@ -272,9 +272,9 @@ public:
     // older firmware on OTA rollback. New evidence is a separate checkpoint
     // bound to the exact persisted model, not just its pump identity.
     static constexpr size_t validation_blob_capacity=8192;
-    bool save_validation(uint32_t identity,uint32_t model_crc,uint8_t* out,size_t cap,size_t& used) const;
-    bool load_validation(uint32_t identity,uint32_t model_crc,const uint8_t* in,size_t size);
-    static uint32_t checkpoint_crc(const uint8_t* data,size_t n);
+    bool save_validation(uint32_t identity,uint64_t model_fingerprint,uint8_t* out,size_t cap,size_t& used) const;
+    bool load_validation(uint32_t identity,uint64_t model_fingerprint,const uint8_t* in,size_t size);
+    static uint64_t checkpoint_fingerprint(const uint8_t* data,size_t n);
     bool save(uint32_t identity, uint8_t* out, size_t capacity, size_t& used) const;
     bool load(uint32_t identity, const uint8_t* in, size_t size);
 
