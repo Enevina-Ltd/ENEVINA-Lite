@@ -270,7 +270,7 @@ class MpcControlWiring(unittest.TestCase):
 
     def test_learning_is_read_only_and_persisted_hourly(self):
         self.assertIn('nvs_open("cottage_mdl",NVS_READWRITE,&handle)', MAIN)
-        self.assertIn("checkpoint.due(learned.samples,revision!=saved_revision || learned.last_sample_utc!=saved_sample)", WORKER)
+        self.assertIn("checkpoint.due(learned_samples,revision!=saved_revision || learned_utc!=saved_sample)", WORKER)
         self.assertIn("learning_room_boundary(slot_start,ts.captured_utc,now)", WORKER)
         self.assertIn("learning_interval_span(slot.observed_utc,now,slot.observed_ms,observation_ms)", WORKER)
         self.assertIn("slot.site_generation==optimizer_site_generation", WORKER)

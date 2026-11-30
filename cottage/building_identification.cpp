@@ -266,7 +266,7 @@ void BuildingIdentifier::abort_horizons() {
 }
 void BuildingIdentifier::clear_horizons() {
     // No full object temporary on the ESP task stack.
-    for(auto& h:horizons_)h=HorizonState{};
+    for(auto& h:horizons_)new(&h) HorizonState{};
 }
 void BuildingIdentifier::horizon_step(const SlotObservation& o,unsigned starts,unsigned stops) {
     if(!learning_ok_) {abort_horizons();return;}
@@ -602,6 +602,11 @@ void BuildingIdentifier::refresh_state() {
 
 CalibrationReport BuildingIdentifier::report(int64_t now_utc) const {
     CalibrationReport r{};
+    report_into(r,now_utc);
+    return r;
+}
+void BuildingIdentifier::report_into(CalibrationReport& r,int64_t now_utc) const {
+    new(&r) CalibrationReport{};
     r.state=state_;r.block=block_;
     r.samples=samples_;r.heating_slots=heating_;r.off_slots=off_;
     r.starts=starts_;r.stops=stops_;r.skipped=skipped_;
@@ -656,7 +661,6 @@ CalibrationReport BuildingIdentifier::report(int64_t now_utc) const {
         r.state=CalibrationState::Validating;
         r.block=CalibrationBlock::ValidationStale;
     }
-    return r;
 }
 
 unsigned horizon_windows_needed(unsigned slots) {
@@ -708,9 +712,17 @@ HorizonQualification qualify_horizon(const CalibrationReport& r,int64_t now,size
 ModelBuildError BuildingIdentifier::build_parameters(int64_t now_utc,
     const ComfortBand& band,bool meter_pump_only,double currency_scale,
     Parameters& out,bool& energy_in_kwh,bool meter_incremental,size_t requested_slots) const {
+    CalibrationReport scratch{};
+    return build_parameters_into(now_utc,band,meter_pump_only,currency_scale,
+        out,energy_in_kwh,meter_incremental,requested_slots,scratch);
+}
+ModelBuildError BuildingIdentifier::build_parameters_into(int64_t now_utc,
+    const ComfortBand& band,bool meter_pump_only,double currency_scale,
+    Parameters& out,bool& energy_in_kwh,bool meter_incremental,size_t requested_slots,
+    CalibrationReport& r) const {
     out=Parameters{};
     energy_in_kwh=false;
-    const CalibrationReport r=report(now_utc);
+    report_into(r,now_utc);
     const auto qualified=qualify_horizon(r,now_utc,requested_slots?requested_slots:192);
     if(!qualified.slots || (requested_slots && qualified.slots<requested_slots))
         return ModelBuildError::NotCalibrated;
@@ -957,7 +969,7 @@ bool BuildingIdentifier::load_validation(uint32_t identity,uint32_t model_crc,
                     e.last_end_utc>last_sample_utc_+900)) ||
                (!e.count && (e.completed || e.last_end_utc)))return false;
             if(restore) {
-                h=HorizonState{};h.last_end_utc=e.last_end_utc;
+                new(&h) HorizonState{};h.last_end_utc=e.last_end_utc;
                 h.completed=e.completed;h.aborted=e.aborted;h.count=e.count;h.head=e.head;
             }
             std::array<int64_t,horizon_ring> ends{};

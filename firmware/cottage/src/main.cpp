@@ -2695,7 +2695,14 @@ static void optimizer_worker(void*) {
     if(aligned) for(size_t i=0;i<200;++i) new(aligned+i) Spot15();
     if(hz) new(hz) HorizonResult();
     if(rows) for(size_t i=0;i<max_horizon_slots;++i) new(rows+i) PlanRow();
-    if(!prices || !weather || !aligned || !hz || !rows || !trend || !id)
+    struct OptimizerReportScratch {
+        CalibrationReport learned{};
+        PlannerOutput output{};
+        Health health{};
+    };
+    void* report_mem=heap_caps_malloc(sizeof(OptimizerReportScratch),scratch_caps);
+    auto* report_scratch=report_mem?new(report_mem) OptimizerReportScratch{}:nullptr;
+    if(!prices || !weather || !aligned || !hz || !rows || !trend || !id || !report_scratch)
         Serial.println("OPTIMIZER_WARN: PSRAM scratch unavailable; planning disabled");
     uint32_t identity=identifier_identity();
     // The stored model is bound to site identity AND the persistent reset
@@ -2715,7 +2722,7 @@ static void optimizer_worker(void*) {
     if(id) {
         xSemaphoreTake(lock_data,portMAX_DELAY);
         identifier=id;mpc_rows=rows;mpc_trend=trend;identifier_restored=restored;
-        calibration_snapshot=id->report(time(nullptr));
+        id->report_into(calibration_snapshot,time(nullptr));
         identifier_last_saved_sample_utc=restored?calibration_snapshot.last_sample_utc:0;
         xSemaphoreGive(lock_data);
     }
@@ -2748,8 +2755,8 @@ static void optimizer_worker(void*) {
     uint32_t preheat_site=0,preheat_config=0;
     uint32_t baseload_building_identity=identity;
     int64_t last_boundary=0;
-    uint32_t saved_revision=id?id->report(0).revision:0;
-    int64_t saved_sample=id?id->report(0).last_sample_utc:0;
+    uint32_t saved_revision=id?id->revision():0;
+    int64_t saved_sample=id?id->last_sample_utc():0;
     LearningCheckpoint checkpoint;
     checkpoint.reset(restored);
     for(;;) {
@@ -2795,16 +2802,16 @@ static void optimizer_worker(void*) {
                 id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site),shared!=0);
                 reset_unpersisted=false;reset_by_owner=false;
                 slot=LearningSlot{};
-                saved_revision=id->report(now).revision;
-                saved_sample=id->report(now).last_sample_utc;
+                saved_revision=id->revision();
+                saved_sample=id->last_sample_utc();
                 checkpoint.reset(domain_restored);
                 xSemaphoreTake(lock_data,portMAX_DELAY);
                 identifier_restored=domain_restored;
-                identifier_last_saved_sample_utc=domain_restored?id->report(now).last_sample_utc:0;
+                identifier_last_saved_sample_utc=domain_restored?id->last_sample_utc():0;
                 mpc_plan=MpcPlanRecord{};
                 plan_count=0;
                 last_plan.status=MpcStatus::InvalidInput;
-                calibration_snapshot=id->report(now);
+                id->report_into(calibration_snapshot,now);
                 xSemaphoreGive(lock_data);
             }
             if(owner_reset || (variable==id->variable_setpoints() && current_identity!=identity)) {
@@ -2829,7 +2836,7 @@ static void optimizer_worker(void*) {
                 mpc_plan=MpcPlanRecord{};
                 plan_count=0;
                 last_plan.status=MpcStatus::InvalidInput;
-                calibration_snapshot=id->report(now);
+                id->report_into(calibration_snapshot,now);
                 xSemaphoreGive(lock_data);
             } else if(reset_unpersisted &&
                       static_cast<uint32_t>(millis()-last_reset_retry_ms)>=60000u) {
@@ -2851,7 +2858,7 @@ static void optimizer_worker(void*) {
             baseload_building_identity=identity;
         }
         if(wifi_ok.load() && clock_ok() && prices && weather && aligned && hz && rows &&
-           trend && id && id->variable_setpoints()==variable_setpoint_model_selected()) {
+           trend && id && report_scratch && id->variable_setpoints()==variable_setpoint_model_selected()) {
             // A fresh indoor measurement is not a forecast for an entire
             // unfinished quarter-hour: learn and plan only at the boundary.
             boundary=(now-slot_start)<=60 && slot_start!=last_boundary;
@@ -2906,7 +2913,7 @@ static void optimizer_worker(void*) {
             mpc_plan=MpcPlanRecord{};plan_count=0;
             last_plan.status=MpcStatus::InvalidInput;
             mpc_energy_in_kwh=false;mpc_energy_incremental=false;
-            if(id)calibration_snapshot=id->report(now);
+            if(id)id->report_into(calibration_snapshot,now);
         }
         xSemaphoreGive(lock_data);
         ts=selected_room_sample(now);
@@ -3325,20 +3332,21 @@ static void optimizer_worker(void*) {
             slot.open=false;
             // (2) Checkpoint the first learned sample and then at most hourly
             // when the model changed. Keep the NVS space reserve unchanged.
-            const auto learned=id->report(now);
-            const uint32_t revision=learned.revision;
-            if(checkpoint.due(learned.samples,revision!=saved_revision || learned.last_sample_utc!=saved_sample)) {
+            const auto learned_samples=id->samples();
+            const auto learned_utc=id->last_sample_utc();
+            const uint32_t revision=id->revision();
+            if(checkpoint.due(learned_samples,revision!=saved_revision || learned_utc!=saved_sample)) {
                 if(!epoch_known) epoch_known=load_model_epoch(model_store,model_epoch);
                 const ModelStore stored=epoch_known?
                     identifier_store(*id,model_store_identity(identity,model_epoch)):
                     ModelStore::Failed;
                 if(stored==ModelStore::Stored || stored==ModelStore::StoredFile)
-                    {saved_revision=revision;saved_sample=learned.last_sample_utc;}
+                    {saved_revision=revision;saved_sample=learned_utc;}
                 xSemaphoreTake(lock_data,portMAX_DELAY);
                 if(stored==ModelStore::Stored || stored==ModelStore::StoredFile) {
                     if(stored==ModelStore::StoredFile)identifier_file_saves++;
                     else identifier_nvs_saves++;
-                    identifier_last_saved_sample_utc=learned.last_sample_utc;
+                    identifier_last_saved_sample_utc=learned_utc;
                 } else if(stored==ModelStore::FileFailed)identifier_file_failures++;
                 else if(stored==ModelStore::SkippedLowSpace) identifier_nvs_skipped++;
                 else identifier_nvs_failures++;
@@ -3388,11 +3396,13 @@ static void optimizer_worker(void*) {
             pi.controls.runtime_budget_ms=1800;
             pi.controls.monotonic_now_ms=cottage_now_ms;
             pi.controls.cancel_requested=cottage_cancel;
-            const bool attempt=qualify_horizon(id->report(now),now).slots>=mpc_min_horizon_slots;
+            id->report_into(report_scratch->learned,now);
+            const bool attempt=qualify_horizon(report_scratch->learned,now).slots>=mpc_min_horizon_slots;
             const uint32_t begun=millis();
-            const PlannerOutput po=plan_mpc(pi,rows);
+            plan_mpc_into(pi,rows,report_scratch->learned,report_scratch->output);
             const uint32_t elapsed=millis()-begun;
-            const MpcResult result=po.result;
+            const auto& po=report_scratch->output;
+            const auto& result=po.result;
             const auto after=optimizer_pump_state(time(nullptr),midea);
             xSemaphoreTake(lock_data,portMAX_DELAY);
             // The optimization ran without holding lock_data. A pump mode
@@ -3421,7 +3431,7 @@ static void optimizer_worker(void*) {
             horizon_price_slots=hz->price_slots;horizon_weather_slots=hz->weather_slots;
             horizon_slots=hz->bridge.count;horizon_limit=hz->limit;
             bridge_status=hz->bridge.status;
-            calibration_snapshot=id->report(now);
+            id->report_into(calibration_snapshot,now);
             mpc_trend_count=trend?id->trend(trend,BuildingIdentifier::trend_slots):0;
             if(attempt && record.status!=MpcStatus::InvalidInput) {
                 mpc_solves++;mpc_solve_ms=elapsed;
@@ -3447,7 +3457,8 @@ static void optimizer_worker(void*) {
                     mpc_fallback_name(record.planning_fallback),sizeof(reason_text));
             xSemaphoreGive(lock_data);
             // Diagnostic supervisor (never authorises writes).
-            Health health;
+            auto& health=report_scratch->health;
+            new(&health) Health{};
             health.now_utc=now;
             health.pump=cp;health.independent_temperature=c23_temperature_sample();
             health.watchdog_ok=(millis()-web_loop_heartbeat_ms.load()<5000);
@@ -3515,13 +3526,14 @@ static void optimizer_worker(void*) {
                 site_settings_generation()==optimizer_site_generation &&
                 c23_config_generation()==optimizer_config_generation;
             if(id && saved) {
-                const auto learned=id->report(now);
-                if(learned.samples && (learned.revision!=saved_revision || learned.last_sample_utc!=saved_sample)) {
+                const auto learned_revision=id->revision();
+                const auto learned_utc=id->last_sample_utc();
+                if(id->samples() && (learned_revision!=saved_revision || learned_utc!=saved_sample)) {
                     if(!epoch_known)epoch_known=load_model_epoch(model_store,model_epoch);
                     const auto stored=epoch_known?identifier_store(*id,
                         model_store_identity(identity,model_epoch)):ModelStore::Failed;
                     saved=stored==ModelStore::Stored || stored==ModelStore::StoredFile;
-                    if(saved){saved_revision=learned.revision;saved_sample=learned.last_sample_utc;}
+                    if(saved){saved_revision=learned_revision;saved_sample=learned_utc;}
                 }
             }
             if(saved && maintenance_cycles && maintenance_cycles->checkpoint_dirty()) {

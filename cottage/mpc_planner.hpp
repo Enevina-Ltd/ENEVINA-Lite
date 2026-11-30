@@ -73,4 +73,8 @@ struct PlannerOutput {
 
 // `rows` may be null; otherwise it must hold max_horizon_slots entries.
 PlannerOutput plan_mpc(const PlannerInput& in, PlanRow* rows);
+// Caller owns the scratch and result for the entire call. Firmware keeps
+// them in PSRAM, while the host convenience wrapper uses ordinary locals.
+void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
+                   CalibrationReport& calibration,PlannerOutput& out);
 } // namespace enevina::cottage

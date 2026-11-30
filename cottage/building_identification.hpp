@@ -239,6 +239,12 @@ public:
     bool add(const SlotObservation& o);
     // Current report; `now_utc` lets a long-unvalidated model fall back.
     CalibrationReport report(int64_t now_utc) const;
+    // Embedded callers supply owner-task PSRAM storage, avoiding multiple
+    // multi-KiB report return temporaries on the FreeRTOS stack.
+    void report_into(CalibrationReport& out,int64_t now_utc) const;
+    uint32_t revision() const {return revision_;}
+    uint32_t samples() const {return samples_;}
+    int64_t last_sample_utc() const {return last_sample_utc_;}
     bool calibrated(int64_t now_utc) const {
         return report(now_utc).state==CalibrationState::Calibrated;
     }
@@ -250,6 +256,10 @@ public:
         bool meter_pump_only, double currency_scale, Parameters& out,
         bool& energy_in_kwh,bool meter_incremental=false,
         size_t requested_slots=0) const;
+    ModelBuildError build_parameters_into(int64_t now_utc,const ComfortBand& band,
+        bool meter_pump_only,double currency_scale,Parameters& out,
+        bool& energy_in_kwh,bool meter_incremental,size_t requested_slots,
+        CalibrationReport& scratch) const;
     // Room for the UI: measured vs predicted over the last 24 h.
     size_t trend(TrendPoint* out, size_t capacity) const;
 

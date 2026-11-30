@@ -52,7 +52,12 @@ class ShadowSurfaceTests(unittest.TestCase):
         # whose calibration state is CALIBRATED (walk-forward validated).
         self.assertRegex(self.config, r"#define COTTAGE_SYNTHETIC_TEST_MODEL 0")
         self.assertIn("in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;", self.main)
-        self.assertIn("const PlannerOutput po=plan_mpc(pi,rows);", self.main)
+        self.assertIn("plan_mpc_into(pi,rows,report_scratch->learned,report_scratch->output);", self.main)
+        self.assertIn("heap_caps_malloc(sizeof(OptimizerReportScratch),scratch_caps)", self.main)
+        self.assertIn("trend && id && report_scratch",self.main)
+        worker=self.main.split("static void optimizer_worker(void*) {",1)[1].split("\nstatic void status_endpoint()",1)[0]
+        self.assertNotIn("id->report(",worker)
+        self.assertNotIn("const PlannerOutput po=",worker)
         self.assertIn("pi.identifier=id;", self.main)
         worker = self.main.split("static void optimizer_worker(void*) {", 1)[1].split(
             "static void status_endpoint()", 1)[0]

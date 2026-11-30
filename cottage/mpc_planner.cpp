@@ -3,6 +3,7 @@
 #include <cmath>
 #include <chrono>
 #include <limits>
+#include <new>
 
 namespace enevina::cottage {
 namespace {
@@ -27,7 +28,14 @@ bool choose_setpoints(const PumpHeatingLimits& limits,const ComfortBand& band,
 }
 }
 PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
+    CalibrationReport scratch{};
     PlannerOutput out{};
+    plan_mpc_into(in,rows,scratch,out);
+    return out;
+}
+void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
+                   CalibrationReport& cal,PlannerOutput& out) {
+    new(&out) PlannerOutput{};
     constexpr double nan=std::numeric_limits<double>::quiet_NaN();
     out.energy_kwh=out.cost=nan;
     MpcPlanRecord& rec=out.record;
@@ -43,12 +51,12 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     rec.initial_heat=in.pump_heat;
     rec.low_temperature_cycle=in.low_temperature_cycle && low_temperature_room_target(in.target_c);
     rec.maintenance_storage=rec.low_temperature_cycle && in.maintenance_storage;
-    const auto no_plan=[&](MpcFallback why) {rec.has_plan=false;rec.planning_fallback=why;return out;};
+    const auto no_plan=[&](MpcFallback why) {rec.has_plan=false;rec.planning_fallback=why;};
     if(in.pump_defrost_hold && in.pump_heat)return no_plan(MpcFallback::DefrostHold);
     if(!in.identifier) return no_plan(MpcFallback::ModelLearning);
     rec.variable_setpoints=in.identifier->variable_setpoints();
     if(rec.variable_setpoints)rec.initial_setpoint_c=in.pump_setpoint_c;
-    const CalibrationReport cal=in.identifier->report(in.now_utc);
+    in.identifier->report_into(cal,in.now_utc);
     rec.model_revision=cal.revision;
     if(!qualify_horizon(cal,in.now_utc).slots)
         return no_plan(cal.state==CalibrationState::Degraded?MpcFallback::ModelDegraded:
@@ -115,8 +123,8 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
         }
     }
     const auto build=[&](size_t slots) {
-        const auto err=in.identifier->build_parameters(in.now_utc,band,in.meter_pump_only,
-            in.currency_scale,p,kwh,in.meter_incremental,slots);
+        const auto err=in.identifier->build_parameters_into(in.now_utc,band,in.meter_pump_only,
+            in.currency_scale,p,kwh,in.meter_incremental,slots,cal);
         if(err!=ModelBuildError::None)return err;
         if(rec.low_temperature_cycle) {
             p.min_heat_minutes=cn105_low_temperature_dwell_minutes;
@@ -254,6 +262,5 @@ PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     }
     out.rows=rows?out.result.count:0;
     if(kwh) {out.energy_kwh=energy;out.cost=cost;}
-    return out;
 }
 } // namespace enevina::cottage
