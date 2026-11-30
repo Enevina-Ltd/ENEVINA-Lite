@@ -33,16 +33,18 @@
 #endif
 
 #if ENEVINA_SIGNED_OTA_AVAILABLE
-// Marker is retained in signed-pull-capable application images. The
-// publisher refuses to sign an app image without this compiled capability.
-// Volatile access prevents the compiler from eliding the ROM evidence.
-static const volatile char signed_pull_marker[] =
+// Keep both capability markers in flash-mapped read-only data. esptool
+// may split a writable DRAM segment to align a following flash segment;
+// a marker that straddles that boundary is not contiguous in the signed
+// binary even though the ELF contains the full string. Reading via a
+// volatile pointer keeps the flash objects live without making them RAM.
+static const char signed_pull_marker[] __attribute__((used,aligned(4),section(".rodata.enevina_ota"))) =
     "ENEVINA_C24_SIGNED_PULL_OTA_CAPABLE_V1";
 #ifndef COTTAGE_OTA_CHANNEL_MARKER
 #error "Signed OTA requires a channel-bound generated cottage_ota_private.hpp"
 #endif
-// Retain the full public trust/endpoint fingerprint in the application image.
-static const volatile char signed_channel_marker[] = COTTAGE_OTA_CHANNEL_MARKER;
+static const char signed_channel_marker[] __attribute__((used,aligned(4),section(".rodata.enevina_ota"))) =
+    COTTAGE_OTA_CHANNEL_MARKER;
 #endif
 
 namespace {
@@ -696,7 +698,10 @@ bool update_app(const Release& release) {
 }
 bool cottage_ota_configured(){
 #if ENEVINA_SIGNED_OTA_AVAILABLE
-    return signed_pull_marker[0]=='E' && signed_channel_marker[0]=='E';
+    const volatile char* pull=signed_pull_marker;
+    const volatile char* channel=signed_channel_marker;
+    return pull[0]=='E' && pull[sizeof(signed_pull_marker)-2]=='1' &&
+        channel[0]=='E' && channel[sizeof(signed_channel_marker)-1]=='\0';
 #else
     return false;
 #endif
