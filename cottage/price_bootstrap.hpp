@@ -45,7 +45,7 @@ enum class BootstrapReason : uint8_t {
     MissingTemperature, MissingPrices, NoHeatingRequested, TemperatureLow, TemperatureHigh,
     CheapWindow, ExpensiveWindow, ThermostatWithoutPrices, NeutralPriceWindow,
     DeadbandHold, LowTargetReached, PumpCapabilitiesUnknown,
-    NaturalCycleHold, ThermostatCycleEnd, ModulationCycleEnd, TrialRoomLimit
+    NaturalCycleHold, ThermostatCycleEnd, ModulationCycleEnd, TrialRoomLimit, NativeThermostatFallback
 };
 // CN105 HEAT cannot request a setpoint below 16 C. A lower room target
 // requires an external room thermostat, not a continuous HEAT request.
@@ -117,6 +117,15 @@ struct BootstrapDecision {
     bool maintenance_storage=false;
     double maintenance_ceiling_c=0;
 };
+// This is an explicit handoff to the pump's own thermostat, NOT a room
+// measurement or a claim that the independent room will remain at 16 C.
+inline bool native_thermostat_fallback(const BootstrapDecision& d) {
+    return d.reason==BootstrapReason::NativeThermostatFallback &&
+        d.action==BootstrapAction::HeatSetpoint &&
+        d.heat_setpoint_c==cn105_minimum_heat_setpoint_c &&
+        d.low_temperature_cycle && low_temperature_room_target(d.requested_room_c) &&
+        !d.price_data_valid && !d.executable;
+}
 inline BootstrapDecision bootstrap_price_decision(const BootstrapInput& in) {
     BootstrapDecision d{};
     if(!in.indoor_fresh || !std::isfinite(in.indoor_c) ||
@@ -350,6 +359,7 @@ inline const char* bootstrap_reason_name(BootstrapReason reason) {
     case BootstrapReason::ThermostatCycleEnd:return "THERMOSTAT_CYCLE_END";
     case BootstrapReason::ModulationCycleEnd:return "MODULATION_CYCLE_END";
     case BootstrapReason::PumpCapabilitiesUnknown:return "PUMP_CAPABILITIES_UNKNOWN";
+    case BootstrapReason::NativeThermostatFallback:return "NATIVE_THERMOSTAT_FALLBACK";
     }
     return "UNKNOWN";
 }

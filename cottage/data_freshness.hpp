@@ -7,7 +7,8 @@
 //  * price decisions need a trusted clock, prices fetched within 36 h and at
 //    least 8 contiguous slots (2 h) ahead; otherwise the room is a plain
 //    thermostat on target +-0.5 C (never a stale-price decision);
-//  * without a fresh indoor measurement no heating proposal is made at all;
+//  * without a fresh indoor measurement no room-temperature proposal is made;
+//    an explicitly authorized native thermostat handoff may be available;
 //  * old forecasts and prices are never presented as current: every source
 //    states its own last good time, expiry and reason.
 // Going offline therefore changes nothing until cached data expires; the report
@@ -43,7 +44,8 @@ enum class ControllerFallback : uint8_t {
     PriceControl=0,   // fresh prices + fresh room sensor
     Thermostat=1,     // room sensor fresh, prices unusable
     Blocked=2,        // no fresh room measurement: no proposal
-    NoHeatingRequested=3 // Cold mode or Drying humidity gate prohibits heat
+    NoHeatingRequested=3, // Cold mode or Drying humidity gate prohibits heat
+    NativeThermostat=4 // approved independent pump thermostat handoff
 };
 inline const char* fallback_name(ControllerFallback f) {
     switch(f) {
@@ -51,6 +53,7 @@ inline const char* fallback_name(ControllerFallback f) {
     case ControllerFallback::Thermostat:return "thermostat";
     case ControllerFallback::Blocked:return "blocked";
     case ControllerFallback::NoHeatingRequested:return "no_heating_requested";
+    case ControllerFallback::NativeThermostat:return "native_thermostat";
     }
     return "blocked";
 }
@@ -77,6 +80,7 @@ struct FreshnessInputs {
     bool pump_configured=false,pump_fresh=false;
     int64_t pump_age_s=-1;
     bool control_armed=false;
+    bool native_thermostat_requested=false; // actual arbiter proposal, not physical proof
 };
 struct SourceStatus {
     SourceState state=SourceState::Missing;
@@ -136,7 +140,8 @@ inline Freshness assess_freshness(const FreshnessInputs& in) {
     // ---- what the controller does (same conditions as main.cpp) ----
     const bool prices_usable=p.state==SourceState::Ok && in.price_decision_valid;
     if(in.no_heating_requested) f.fallback=ControllerFallback::NoHeatingRequested;
-    else if(s.state!=SourceState::Ok) f.fallback=ControllerFallback::Blocked;
+    else if(s.state!=SourceState::Ok) f.fallback=in.control_armed && in.native_thermostat_requested?
+        ControllerFallback::NativeThermostat:ControllerFallback::Blocked;
     else if(prices_usable) f.fallback=ControllerFallback::PriceControl;
     else f.fallback=ControllerFallback::Thermostat;
     f.last_contact_utc=std::max(in.price_last_fetch,in.weather_fetched);

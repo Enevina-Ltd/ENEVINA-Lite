@@ -13,6 +13,17 @@ int main() {
     assert(control_intent_restorable(on,settings,image_a));
     assert(!control_intent_restorable(on,settings,image_b));
     assert(!control_intent_restorable(on,settings,nullptr));
+    assert(!control_intent_native_fallback(on,settings,image_a));
+    auto legacy=on;legacy.native_fallback_marker=0xA6;
+    assert(!control_intent_native_fallback(legacy,settings,image_a));
+    const auto native=control_intent_for(settings,true,image_a,true);
+    assert(control_intent_restorable(native,settings,image_a));
+    assert(control_intent_native_fallback(native,settings,image_a));
+    assert(!control_intent_native_fallback(native,settings,image_b));
+    auto bad_native=native;bad_native.native_fallback_marker=0;
+    assert(!control_intent_restorable(bad_native,settings,image_a));
+    const auto denied=control_intent_for(settings,false,image_a,true);
+    assert(!control_intent_native_fallback(denied,settings,image_a));
     auto off=control_intent_for(settings,false,image_a);
     assert(!control_intent_restorable(off,settings,image_a));
     auto wrong=settings;

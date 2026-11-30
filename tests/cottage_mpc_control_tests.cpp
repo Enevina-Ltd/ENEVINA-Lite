@@ -195,6 +195,34 @@ void test_defrost_overrides_price_and_mpc_and_revokes_old_plan() {
     ctrl.current_heat=true;ctrl.current_setpoint_c=16;ctrl.ms_since_mode_change=600000;
     CHECK(choose_mitsubishi_control(ctrl).gate==ControlBlock::ModeDwell);
 }
+void test_native_thermostat_fallback() {
+    auto in=base_input();
+    in.temperature_fresh=false;in.bootstrap={};
+    in.pump_gateway_request=true;
+    in.native_fallback_target_c=12;
+    CHECK(arbitrate(in).source==ProposalSource::None);
+    in.native_fallback_allowed=true;
+    const auto native=arbitrate(in);
+    CHECK(native.source==ProposalSource::NativeThermostat);
+    CHECK(native.fallback==MpcFallback::TemperatureStale);
+    CHECK(native_thermostat_fallback(native.proposal));
+    CHECK(!native.proposal.price_data_valid && !native.proposal.executable);
+    CHECK(plan_validity(in)==MpcFallback::TemperatureStale);
+    auto bad=in;bad.pump_state_known=false;
+    CHECK(arbitrate(bad).source==ProposalSource::None);
+    bad=in;bad.pump_gateway_request=false;
+    CHECK(arbitrate(bad).source==ProposalSource::None);
+    bad=in;bad.limits.max_c=16.0;
+    CHECK(arbitrate(bad).source==ProposalSource::None);
+    bad=in;bad.pump_defrost_hold=true;bad.pump_heat=true;
+    CHECK(arbitrate(bad).fallback==MpcFallback::DefrostHold);
+    CHECK(arbitrate(bad).source==ProposalSource::None);
+    bad=in;bad.bootstrap.reason=BootstrapReason::NoHeatingRequested;
+    bad.bootstrap.action=BootstrapAction::Off;
+    CHECK(arbitrate(bad).proposal.action==BootstrapAction::Off);
+    in.temperature_fresh=true;in.bootstrap=price_decision(BootstrapAction::Off);
+    CHECK(arbitrate(in).source!=ProposalSource::NativeThermostat);
+}
 void test_arbiter_order_and_fallbacks() {
     {   auto in=base_input();
         const auto o=arbitrate(in);
@@ -781,6 +809,7 @@ int main() {
     test_horizon_stale_and_clock();
     test_horizon_negative_and_dst();
     test_defrost_overrides_price_and_mpc_and_revokes_old_plan();
+    test_native_thermostat_fallback();
     test_arbiter_order_and_fallbacks();
     test_arbiter_feeds_existing_policy();
     test_planner();

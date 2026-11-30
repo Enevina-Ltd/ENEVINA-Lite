@@ -440,9 +440,15 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     const bool electrical_source=electric_incremental_?
         (o.meter_incremental && !o.meter_pump_only && baseload_reference_w_>=0):
         (o.meter_pump_only && !o.meter_incremental);
+    // A fixed HEAT 16 request is only a proxy for delivered heating while
+    // both room observations prove the below-thermostat domain. In a native
+    // thermostat fallback the pump may throttle with no independent room
+    // reading; do not train that unknown regime as full-request power.
+    const bool electrical_domain=variable_setpoints_?slot_ok:
+        (!contains_heat || (room_ok && o.indoor_start_c<=15.3 && o.indoor_end_c<=15.3));
     if(!o.defrost_observed && electrical_source && o.electric_valid && contiguous && o.heat_valid &&
        timing_ok && valid_fraction && transition_contiguous && (!transition || slot_ok) &&
-       (!variable_setpoints_ || slot_ok) &&
+       electrical_domain &&
        o.outdoor_valid && o.in_model_domain && id_finite(o.electric_kwh) &&
        o.electric_kwh>=0 && o.electric_kwh<=5.0 && id_finite(o.outdoor_c)) {
         const double to=o.outdoor_c,u=requested_heat_fraction(o,o.indoor_start_c);

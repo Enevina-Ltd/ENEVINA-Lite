@@ -161,6 +161,26 @@ void test_independent_horizon_validation() {
     CHECK(restored.report(sim.utc).horizons[0].completed==saved.horizons[0].completed);
 }
 
+void test_native_thermostat_outage_not_trained() {
+    BuildingIdentifier id;id.select_electric_meter(17,false);
+    Sim sim;sim.pump_meter=true;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    const auto before=id.report(sim.utc);
+    CHECK(before.model.electric_samples>100);
+    auto o=sim.step();
+    o.heat_requested=true;o.setpoint_c=16;o.indoor_valid=false;
+    o.electric_kwh=.4;
+    CHECK(!id.add(o));
+    CHECK(id.report(sim.utc).model.electric_samples==before.model.electric_samples);
+    o.slot_utc+=900;o.indoor_valid=true;
+    o.indoor_start_c=15.6;o.indoor_end_c=15.7;
+    CHECK(!id.add(o));o.slot_utc+=900;CHECK(!id.add(o));
+    CHECK(id.report(o.slot_utc).model.electric_samples==before.model.electric_samples);
+    o.slot_utc+=900;o.indoor_start_c=12;o.indoor_end_c=12.2;
+    CHECK(!id.add(o));o.slot_utc+=900;id.add(o);
+    CHECK(id.report(o.slot_utc).model.electric_samples>before.model.electric_samples);
+}
+
 void test_defrost_slots_not_trained() {
     BuildingIdentifier id;
     SlotObservation o{};
@@ -998,6 +1018,7 @@ int main() {
     test_last_observation_reason();
     test_multiple_request_transitions();
     test_independent_horizon_validation();
+    test_native_thermostat_outage_not_trained();
     test_defrost_slots_not_trained();
     test_comfort_band();
     test_recovers_truth_and_calibrates();

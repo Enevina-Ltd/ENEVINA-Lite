@@ -328,7 +328,7 @@ button,input{font:inherit}button{cursor:pointer}a{color:inherit;text-decoration:
     <div class="heading"><div><div class="eyebrow">Olosuhteet ja laite</div><h1>Asetukset</h1><p>Paikallinen huonetavoite ja valitun lämpöpumpun erikseen käyttöönotettava lämmitysohjaus.</p></div></div>
     <div class="grid">
       <article class="card span7"><h2>Lämmityksen toimintatila</h2><p class="tiny muted">Ylläpitolämpö ja Asuttu käyttävät omia, toisistaan riippumattomia huonetavoitteitaan. Hintaohjaus voi säätää valitun lämpöpumpun pyyntilämpötilaa.</p><div class="mode" role="group" aria-label="Laskennallinen tila"><button type="button" data-mode="0">Kylmillään</button><button type="button" data-mode="1">Kuivanapito</button><button type="button" data-mode="2">Ylläpitolämpö</button><button type="button" data-mode="3">Asuttu</button></div><div class="fieldrow" style="margin-top:17px"><label class="field">Ylläpitotavoite °C<input id="setting-hold" type="number" min="5" max="24" step=".5" inputmode="decimal"></label><label class="field">Asuttu °C<input id="setting-occupied" type="number" min="16" max="26" step=".5" inputmode="decimal"></label><label class="field">Kuivanapito Δ°C<input id="setting-delta" type="number" min="3" max="5" step=".5" inputmode="decimal"></label><button class="primary" id="save-mode" type="button" disabled>Tallenna asetukset</button></div><div id="feedback" role="status"></div><p class="tiny muted">Valitse Ylläpitolämpö tai Asuttu ja sen huonetavoite. Pyyntilämpötilan rajat ja tarkkuus riippuvat valitusta lämpöpumpusta; komennot sallitaan vain erillisellä käyttöönotolla.</p></article>
-      <article class="card span12"><h2>Lämpöpumpun automaattiohjaus</h2><p class="tiny muted">Lite ohjaa valittua pumppua valitun huonelämpötilalähteen ja sähkön kokonaishinnan perusteella. Lämpötilapyyntö tarkistetaan takaisinluvulla. Automaattiohjaus valitaan käyttöönotossa tai tässä näkymässä.</p><div class="flex"><span class="chip" id="control-state">Ohjaus ei käytössä</span><span id="control-last">Ei komentoja</span><button type="button" id="control-enable" class="primary">Ota automaattiohjaus käyttöön</button><button type="button" id="control-disable">Poista automaattiohjaus käytöstä</button></div><p id="control-feedback" role="status"></p></article>
+      <article class="card span12"><h2>Lämpöpumpun automaattiohjaus</h2><p class="tiny muted">Lite ohjaa valittua pumppua valitun huonelämpötilalähteen ja sähkön kokonaishinnan perusteella. Lämpötilapyyntö tarkistetaan takaisinluvulla. Automaattiohjaus valitaan käyttöönotossa tai tässä näkymässä.</p><div class="flex"><span class="chip" id="control-state">Ohjaus ei käytössä</span><span id="control-last">Ei komentoja</span><button type="button" id="control-enable" class="primary">Ota automaattiohjaus käyttöön</button><button type="button" id="control-disable">Poista automaattiohjaus käytöstä</button></div><label id="control-native-fallback-label" class="field" hidden><span id="control-native-fallback-caption">RuuviTagin mittauskatkossa pumpun oma 16 °C:n termostaatti</span><input id="control-native-fallback" type="checkbox"></label><p class="tiny muted" id="control-native-fallback-note" hidden></p><p id="control-feedback" role="status"></p></article>
       <article class="card span12" id="site-card"><h2>Sähkösopimus ja siirto</h2><p class="tiny muted">Kokonaishinta = spot + marginaali + siirto + sähkövero, arvonlisävero lisätään kerran. Kuukausimaksut eivät vaikuta 15 minuutin ohjaukseen eikä niitä lasketa mukaan.</p><div class="fieldrow"><label class="field">Marginaali snt/kWh<input id="site-margin" inputmode="decimal"></label><label class="field">Siirto päivä snt/kWh<input id="site-tday" inputmode="decimal"></label><label class="field">Siirto yö / muu aika snt/kWh<input id="site-tnight" inputmode="decimal"></label><label class="field">Sähkövero snt/kWh<input id="site-tax" inputmode="decimal"></label><label class="field">ALV %<input id="site-vat" inputmode="decimal"></label></div><div class="fieldrow"><label class="field">Siirtotuote<select id="site-kind"><option value="general">Yleissiirto</option><option value="time_of_day">Aikasiirto (päivä/yö)</option><option value="seasonal">Kausisiirto (talviarkipäivä)</option></select></label><label class="field">Päivä alkaa klo<input id="site-dstart" type="number" min="0" max="23" step="1"></label><label class="field">Yö alkaa klo<input id="site-nstart" type="number" min="0" max="23" step="1"></label><label class="field">Hinnat sisältävät ALV:n<select id="site-incl"><option value="true">Kyllä (marginaali, siirto, vero)</option><option value="false">Ei, alv lisätään</option></select></label><label class="field">Esilämmityksen hintaetu %<input id="site-adv" inputmode="decimal"></label></div><p class="tiny muted">Spot-hinta on aina ilman arvonlisäveroa. Esilämmitys tehdään vain, kun hinta on vähintään annetun prosentin verran halvempi kuin seuraavien kahden tunnin mediaani.</p></article>
       <article class="card span12" id="wizard-card"><h2>Ohjattu käyttöönotto</h2><p class="tiny muted">Vaihda maa, sijainti, sähkömarkkina-alue tai lämpöpumppu vaihe vaiheelta. Nykyiset asetukset säilyvät, kunnes tallennat uuden valinnan.</p><button type="button" class="primary" id="wz-reopen">Avaa käyttöönotto uudelleen</button></article>
       <article class="card span12" id="devices-card"><h2>Lämpöpumppu ja yhteydet</h2><div class="fieldrow"><label class="field">Lämpöpumppu ja yhteys<select id="site-adapter"></select></label><label class="field" id="site-cn105-field" hidden>CN105-sillan /events-osoite<input id="site-cn105" autocomplete="off" autocapitalize="none" spellcheck="false"></label><label class="field">Shelly-mittarin osoite<input id="site-shelly" autocomplete="off" autocapitalize="none" spellcheck="false"></label><label class="field">Sääpaikka (leveysaste,pituusaste)<input id="site-fmi" autocomplete="off" placeholder="61.40,24.10"></label></div><div class="tablewrap"><table><thead><tr><th>Valmistaja / malli</th><th>Yhteys</th><th>Tila</th><th>Mittaukset</th><th>Komennot</th></tr></thead><tbody id="adapter-rows"><tr><td colspan="5">Ladataan…</td></tr></tbody></table></div><p class="tiny muted">Valitse käytettävä lämpöpumppu luettelosta. Yhteyden ominaisuudet ja ohjaukset näkyvät vasta valinnan tallentamisen jälkeen. Sääpaikan muutos tulee voimaan heti tallennuksen jälkeen. Pumpun valinta ei itsessään ota ohjausta käyttöön.</p><div class="flex"><button class="primary" id="site-save" type="button">Tallenna sopimus ja yhteydet</button><a href="/setup" id="wifi-change">Vaihda Wi-Fi-verkko</a></div><p id="site-feedback" role="status"></p></article>
@@ -2572,6 +2572,9 @@ function clExplain(s,timeline){
     DISABLED:clT('Ohjauslupa on tallennettu. Odotetaan seuraavaa ohjauskierrosta.','Permission is saved. Waiting for the next control cycle.')
   };
   if(fixed[gate])return fixed[gate];
+  if(s.control_source==='NATIVE_THERMOSTAT')return s.native_fallback_16_readback===true?
+    clT('RuuviTagin mittaus puuttuu. Sillalta on luettu HEAT 16 °C; pumpun oma termostaatti säätelee lämmitystä.','RuuviTag data is missing. The gateway reports HEAT 16 °C; the native thermostat regulates heating.'):
+    clT('RuuviTagin mittaus puuttuu. Pyydetään pumpun omaa 16 °C:n termostaattia; tilaa ei ole vielä vahvistettu.','RuuviTag data is missing. Native 16 °C thermostat requested; not yet confirmed.');
   if(s.control_source==='MPC')return clT('Rakennuksen lämpömalli sovittaa lämmityksen lämpötilarajoihin ja sähkön hintaan.','The building model plans heating around temperature limits and electricity prices.');
   const reason=s.cycle_strategy==='EXISTING'?s.bootstrap_reason:(s.control_proposal_reason||s.bootstrap_reason);
   const plain={
@@ -2768,6 +2771,9 @@ function frOverall(f,fmt){
   if(f.fallback==='no_heating_requested')return {kind:'warn',
     headline:FT('Lämmitystä ei pyydetä tässä tilassa'),
     detail:[FT('Kylmillään-tila tai kuivaustilan kosteusraja estää lämmitysehdotuksen. Tämä ei todista, että lämpöpumppu on jo pysähtynyt.'),...out].join(' ')};
+  if(f.fallback==='native_thermostat')return {kind:'warn',
+    headline:uiLanguage==='en'?'Native 16 °C thermostat fallback':'Pumpun oma 16 °C:n varatila',
+    detail:[uiLanguage==='en'?'Room measurement missing. The approved native thermostat is requested; see command readback for confirmation.':'Huonemittaus puuttuu. Hyväksyttyä pumpun omaa termostaattia pyydetään; tarkista komennon takaisinluku.',...out].join(' ')};
   if(f.fallback==='blocked')return {kind:'bad',headline:FT('Lämmitysehdotusta ei tehdä'),
     detail:[FT('Tuoretta huonelämpötilamittausta ei ole. Lämpöpumppu toimii omalla säätimellään; Lite ei lähetä komentoja.')].concat(out).join(' ')};
   // Fallback describes the controller's *proposal*. It is not proof that
@@ -3181,7 +3187,7 @@ function showStatus(){
   const isPanasonic=state.site?.pump_adapter==='panasonic_uart';
   const isWfRac=state.site?.pump_adapter==='mhi_wf_rac_lan';
   const sourceLabels={MPC:'Automaattinen MPC',PRICE_CONTROL:'Automaattinen hintaohjaus',
-    THERMOSTAT:'Automaattinen termostaattiohjaus'};
+    THERMOSTAT:'Automaattinen termostaattiohjaus',NATIVE_THERMOSTAT:clT('Pumpun oma 16 °C:n varatila','Native 16 °C fallback')};
   text('pilot-state-heading',s.control_armed===true?
     (sourceLabels[s.control_source]||(isMidea?'Midea-automaattiohjaus':isGree?'Gree-automaattiohjaus':isDaikin?'Daikin-automaattiohjaus':isEchonet?'ECHONET-automaattiohjaus':isWfRac?'WF-RAC-automaattiohjaus':isCn105Direct?'Suora CN105 -automaattiohjaus':isDaikinS21?'Daikin S21 -automaattiohjaus':isHaier?'Haier-automaattiohjaus':isPanasonic?'Panasonic-automaattiohjaus':isCn105Bridge?'CN105-OHJAUS SALLITTU':'AUTOMAATTIOHJAUS KÄYTÖSSÄ')):'OHJAUS POIS');
   text('pilot-state-text',s.control_armed===true?
@@ -3208,6 +3214,17 @@ function showStatus(){
     (isHaier && haierStatus?.pilot_approved!==true)||
     (isPanasonic && panasonicStatus?.pilot_approved!==true);
   $('control-disable').disabled=s.control_armed!==true || !a.config_token;
+  const nf=$('control-native-fallback'), nfl=$('control-native-fallback-label'), nfn=$('control-native-fallback-note');
+  if(nf&&nfl&&nfn){
+    const show=isCn105Bridge&&s.room_temperature_source==='ruuvi'&&
+      (s.comfort_max_c===null||s.comfort_max_c===0||s.comfort_max_c===undefined);
+    nfl.hidden=nfn.hidden=!show;nf.disabled=!show||s.control_armed===true;
+    if(s.control_armed===true)nf.checked=s.native_fallback_16_approved===true;
+    if(!show)nf.checked=false;
+    const label=$('control-native-fallback-caption');
+    if(label)label.textContent=clT('RuuviTagin mittauskatkossa pumpun oma 16 °C:n termostaatti','Use the native 16 °C thermostat if RuuviTag data is lost');
+    nfn.textContent=clT('Vain ylläpitolämmityksessä, kun erillistä ylärajaa ei ole asetettu. Huone voi lämmetä yli normaalin tavoitteen. Valinta vahvistetaan seuraavalla käyttöönotolla.','Hold mode only, without an explicit upper room limit. The room may warm above its normal target. Confirmed when automatic control is enabled.');
+  }
   text('device-version',s.firmware_version||'—');text('device-wifi',number(s.wifi_rssi_dbm)!==null?fmt(s.wifi_rssi_dbm,0)+' dBm':'Ei Wi-Fiä');
   const hasSse=s.cn105_sse_climate_received===true;
   const climateAge=number(s.cn105_sse_climate_age_s);
@@ -3632,10 +3649,11 @@ async function reloadHistory(){
   state.history=snapshot;state.airHistoryReadFailed=failed;
   showHistory();
 }
-async function requestControlPermission(enabled,token,basis){
+async function requestControlPermission(enabled,token,basis,nativeFallback=false){
   if(!token)throw Error(translateFi('Laite ei vastaa tai vahvistustunniste puuttuu.'));
   const body=new URLSearchParams({token,enabled:String(enabled)});
   if(basis)body.set('connection',basis);
+  if(enabled&&nativeFallback)body.set('native_fallback_16','true');
   const r=await fetch('/api/control/arm',{method:'POST',
     headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
   const j=await r.json().catch(()=>({}));
@@ -3657,6 +3675,8 @@ async function requestControlPermission(enabled,token,basis){
        'ECHONET-ohjaus tarvitsee tuoreen tilan ja mallikohtaisen hyväksynnän.':
     j.error==='DAIKIN_NOT_READY'?
        'Daikinin automaattiohjaus edellyttää mallikohtaista hyväksyntää ja tuoretta tilanlukua.':
+    j.error==='NATIVE_FALLBACK_NOT_ELIGIBLE'?
+      clT('16 °C:n varatila edellyttää CN105-yhteyttä, RuuviTagia ja asettamatonta ylärajaa.','The 16 °C fallback requires CN105, RuuviTag and no explicit upper room limit.'):
     j.error==='CONNECTION_CHANGED'?
       'Pumpun yhteysasetukset ovat muuttuneet. Tarkista yhteys ja valitse ohjaustapa uudelleen.':
       'Asetuksen tallennus epäonnistui'));
@@ -3671,7 +3691,8 @@ async function setControlArmed(enabled) {
   $('control-disable').disabled=true;
   text('control-feedback','Tallennetaan ohjauksen käyttöönottoa…');
   try {
-    await requestControlPermission(enabled,a.config_token);
+    const native=enabled&&$('control-native-fallback')?.checked===true;
+    await requestControlPermission(enabled,a.config_token,native?state.status?.control_connection:undefined,native);
     text('control-feedback',enabled?
       'Automaattiohjaus sallittu. Ensimmäinen ohjaus odottaa toimintatilan edellyttämiä tietoja.':
       'Automaattiohjaus poistettu käytöstä.');
@@ -5222,7 +5243,7 @@ setInterval(periodicRefresh,15000);
 (function(){
 const MT={
 fi:{title:'Ennakoiva säätö (MPC)',active:'Käytössä',calibrating:'Kalibroidaan',fallback:'Varatila',
- source:'Ohjauksen lähde nyt',MPC:'MPC-suunnitelma',PRICE_CONTROL:'Hintaohjaus',THERMOSTAT:'Termostaatti',NONE:'Ei ehdotusta',
+ source:'Ohjauksen lähde nyt',MPC:'MPC-suunnitelma',PRICE_CONTROL:'Hintaohjaus',THERMOSTAT:'Termostaatti',NATIVE_THERMOSTAT:'Pumpun oma 16 °C:n varatila',NONE:'Ei ehdotusta',
  calib:'Rakennusmallin kalibrointi',samples:'Mittausjaksoja',windows:'Ennustetestit',model:'Tunnistettu malli',
  tau:'Aikavakio',lift:'Lämmityksen nosto',delay:'Käynnistysviive',after:'Jälkilämpö',valid:'Ennustevirhe (testi)',
  bias:'harha',margin:'Turvamarginaali',nomodel:'Mallia ei vielä ole: säätö käyttää hintaohjausta ja termostaattia, ja malli oppii samalla mittauksista.',
@@ -5240,7 +5261,7 @@ fi:{title:'Ennakoiva säätö (MPC)',active:'Käytössä',calibrating:'Kalibroid
  rejected:'Aiempi suunnitelma ei ole käytössä: ',
  unverified:'Pumpulta ei ole tuoretta tilalukemaa. MPC odottaa seuraavaa kelvollista lukemaa.'},
 en:{title:'Predictive control (MPC)',active:'Active',calibrating:'Calibrating',fallback:'Fallback',
- source:'Control source now',MPC:'MPC plan',PRICE_CONTROL:'Price control',THERMOSTAT:'Thermostat',NONE:'No proposal',
+ source:'Control source now',MPC:'MPC plan',PRICE_CONTROL:'Price control',THERMOSTAT:'Thermostat',NATIVE_THERMOSTAT:'Native 16 °C fallback',NONE:'No proposal',
  calib:'Building model calibration',samples:'Measured slots',windows:'Prediction tests',model:'Identified model',
  tau:'Time constant',lift:'Heating lift',delay:'Start delay',after:'After-heat',valid:'Prediction error (test)',
  bias:'bias',margin:'Safety margin',nomodel:'No model yet: control uses price control and the thermostat while the model learns from measurements.',

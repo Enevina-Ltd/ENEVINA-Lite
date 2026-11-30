@@ -74,6 +74,7 @@ struct ControlSnapshot {
     bool current_heat=false;
     bool current_other=false; // verified powered mode, not OFF
     bool explicit_cold=false; // owner-selected Cold only, never inferred from temperature
+    bool native_fallback_authorized=false; // separate authority, never a faked fresh sensor
     double current_setpoint_c=0;
     BootstrapDecision proposal{};
     // Time since the last HEAT<->OFF change that Lite sent OR observed via the
@@ -141,8 +142,13 @@ inline ControlProposal choose_pump_control(const ControlSnapshot& s,
     ControlProposal out{};
     if(!s.armed)return out;
     if(!s.heating_mode) {out.gate=ControlBlock::NotInHeatingMode;return out;}
-    if(!s.temperature_fresh||!s.market_fresh||!s.cn105_link_fresh||
-       !s.bridge_get_ok) {
+    const bool native=allow_low_temperature_cycle && s.native_fallback_authorized &&
+        !s.explicit_cold && !s.current_other && !s.temperature_fresh &&
+        limits.minimum_c==cn105_minimum_heat_setpoint_c &&
+        native_thermostat_fallback(s.proposal);
+    if((!s.temperature_fresh && !native) ||
+       (s.proposal.reason==BootstrapReason::NativeThermostatFallback && !native) ||
+       !s.market_fresh||!s.cn105_link_fresh||!s.bridge_get_ok) {
         out.gate=ControlBlock::InputsUnverified;return out;
     }
     if(s.proposal.action==BootstrapAction::Unavailable ||

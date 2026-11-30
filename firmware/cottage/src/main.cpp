@@ -267,6 +267,7 @@ static void boot_memory_sample(const char* stage) {
 static bool shelly_relay_on=false;
 // Production control is explicitly ARMED via local setting, never by OTA.
 static std::atomic<bool> control_armed{false};
+static std::atomic<bool> control_native_fallback_approved{false};
 // Pump identity (CN105 URL/adapter) the current arming was given for.
 static std::atomic<uint32_t> control_armed_endpoint{0};
 static std::atomic<uint32_t> control_permission_generation{0};
@@ -1212,6 +1213,20 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     in.pump_defrost_hold=in.pump_defrost_hold || verified_interruption;
     in.pump_setpoint_c=state.setpoint_c;
     in.pump_limits=state.heating;
+    const auto hold=c23_mode_config();
+    in.native_fallback_target_c=hold.hold_target_c;
+    // Permission belongs to this image and gateway endpoint. Do not invent
+    // a sensor reading, do not commandeer other modes or other adapters,
+    // and never override a separately approved trial or hard upper limit.
+    in.native_fallback_allowed=control_native_fallback_approved.load() &&
+        control_armed.load() && control_armed_endpoint.load()==site_settings_endpoint_generation() &&
+        wifi_ok.load() && clock_ok() && !cottage_ota_network_maintenance() &&
+        c23_config_storage_verified() && cn105_selected() &&
+        hold.mode==CottageMode::Hold && !trial_active && !verified_fault &&
+        site_room_temperature_config().source==RoomTemperatureSource::Ruuvi && c23_indoor_bound() &&
+        mode_comfort_limits_fit(site_settings_snapshot(),hold) &&
+        in.settings_generation==site_settings_generation() &&
+        in.config_generation==c23_config_generation();
     in.own_transition_confirmed=in.plan.has_plan && (uses_common_pump_state()?
         state.automatic_queued_utc>=in.plan.computed_utc &&
         state.automatic_confirmed_utc>=state.automatic_queued_utc &&
@@ -1672,7 +1687,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
                               uint32_t authorization_generation,uint32_t config_generation,
                               uint32_t site_generation,Cn105LinkIdentity link,
                               ControlStep step,double required_target,
-                              enevina::PumpRoomMode expected_mode,double expected_setpoint) {
+                              enevina::PumpRoomMode expected_mode,double expected_setpoint,bool native_handoff) {
     control_post_stage.store(1);
     control_post_http_code.store(0);
     if(!cn105_selected())return false;
@@ -1693,8 +1708,11 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
     // A direct CN105 HTTP GET is the live device check. An unrelated SSE
     // heartbeat or a proprietary "Verified Snapshot" is not required.
     const CottageMode current_mode=c23_mode_config().mode;
-    if(current_mode!=CottageMode::Cold &&
-       !valid_temperature(current_temp,now))return false;
+    if(native_handoff) {
+        if(current_mode!=CottageMode::Hold || !control_native_fallback_approved.load() ||
+           valid_temperature(current_temp,now) || required_target!=cn105_minimum_heat_setpoint_c ||
+           step==ControlStep::SetOff)return false;
+    } else if(current_mode!=CottageMode::Cold && !valid_temperature(current_temp,now))return false;
     auto bridge_mode=enevina::PumpRoomMode::Unknown;double bridge_setpoint=0;
     if(!cn105_bridge_get(bridge_mode,bridge_setpoint)) {
         control_post_stage.store(-3);return false;
@@ -1725,6 +1743,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
         control_gate.store(static_cast<int>(ControlBlock::DefrostHold));
         control_post_stage.store(-9);return false;
     }
+    if(native_thermostat_fallback(latest)!=native_handoff)return false;
     if((step==ControlStep::Setpoint || step==ControlStep::SetHeat) &&
        (latest.action!=BootstrapAction::HeatSetpoint ||
         std::fabs(latest.heat_setpoint_c-required_target)>0.001))return false;
@@ -1751,6 +1770,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
         control_gate.store(static_cast<int>(ControlBlock::DefrostHold));
         control_post_stage.store(-9);return false;
     }
+    if(native_thermostat_fallback(refreshed)!=native_handoff)return false;
     if((step==ControlStep::Setpoint || step==ControlStep::SetHeat) &&
        (refreshed.action!=BootstrapAction::HeatSetpoint ||
         std::fabs(refreshed.heat_setpoint_c-required_target)>0.001))
@@ -1772,6 +1792,13 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
     req.addHeader("Content-Length","0");
     control_post_stage.store(5);
     // Last cancellation point after all potentially blocking preparation.
+    // Ruuvi recovery cancels a pending handoff; it is not replaced by a
+    // guessed measurement. No lock is held while selecting the sensor.
+    const int64_t final_now=time(nullptr);
+    const bool final_fresh=valid_temperature(selected_room_sample(final_now),final_now);
+    const bool sensor_policy_current=native_handoff?
+        !final_fresh && control_native_fallback_approved.load():
+        current_mode==CottageMode::Cold || final_fresh;
     xSemaphoreTake(lock_data,portMAX_DELAY);
     // SSE can report defrost after the optional preflight GET. The final
     // authorization check uses that same tracker under the existing lock.
@@ -1791,7 +1818,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
          cycle_phase_endpoint==link.endpoint && cycle_phase_link==link.wifi &&
          (cycle_phase==HeatPhase::ThermostatStop ||
           (cycle_phase==HeatPhase::Modulating && refreshed.reason==BootstrapReason::ModulationCycleEnd)));
-    const bool dispatch=!defrost_hold && !proven_interruption && same_trial && still_at_cycle_end &&
+    const bool dispatch=!defrost_hold && !proven_interruption && sensor_policy_current && same_trial && still_at_cycle_end &&
         mode_change_allowed(step,control_ms_since_mode_change(),mitsubishi_min_mode_dwell_ms,refreshed,true) &&
         control_armed.load() && c23_config_storage_verified() &&
         control_permission_generation.load()==authorization_generation &&
@@ -1890,6 +1917,7 @@ static bool control_save_user_arm(const StoredControlIntent& record) {
 // endpoint. The current physical command is stopped first, then the previous
 // device-specific NVS authorization is durably revoked.
 bool cottage_control_revoke_saved_intent() {
+    control_native_fallback_approved.store(false);
     control_armed.store(false);
     control_permission_generation.fetch_add(1);
     uint8_t digest[32]{};
@@ -1942,6 +1970,8 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     const auto sample=selected_room_sample(now);
     ArbiterOutput arbitration{};
     const auto proposal=active_control_proposal(now,sample,&arbitration);
+    const bool native_handoff=native_thermostat_fallback(proposal) &&
+        arbitration.source==ProposalSource::NativeThermostat;
     xSemaphoreTake(lock_data,portMAX_DELAY);
     last_arbiter=arbitration;
     xSemaphoreGive(lock_data);
@@ -1951,7 +1981,7 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     // CN105 direct GET is authoritative enough for this local pilot;
     // optional SSE callbacks do not block physical control.
     if((mode.mode!=CottageMode::Cold &&
-        !control_temperature_fresh(sample,now)) ||
+        !control_temperature_fresh(sample,now) && !native_handoff) ||
        proposal.action==BootstrapAction::Unavailable) {
         control_gate.store(static_cast<int>(ControlBlock::InputsUnverified));
         return;
@@ -1965,6 +1995,7 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
           mode.mode==CottageMode::Occupied);
     candidate.temperature_fresh=mode.mode==CottageMode::Cold ||
                                 control_temperature_fresh(sample,now);
+    candidate.native_fallback_authorized=native_handoff;
     candidate.market_fresh=proposal.action!=BootstrapAction::Unavailable;
     candidate.proposal=proposal;
     if(midea) {
@@ -2050,10 +2081,12 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     }
     // Preflight GET can block: old sensor, mode and user authorization
     // snapshots must never be carried into the physical POST.
+    const auto preflight_now=time(nullptr);
+    const bool preflight_fresh=valid_temperature(selected_room_sample(preflight_now),preflight_now);
     if(!control_armed.load() ||
        config_generation!=c23_config_generation() ||
        site_generation!=site_settings_generation() ||
-       (mode.mode!=CottageMode::Cold && !selected_room_sample(time(nullptr)).received)) {
+       (mode.mode!=CottageMode::Cold && (preflight_fresh==native_handoff))) {
         control_gate.store(static_cast<int>(ControlBlock::InputsUnverified));
         return;
     }
@@ -2094,7 +2127,7 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     cn105_command_readback.requested={decision.step,decision.target_c,now};
     xSemaphoreGive(lock_data);
     const bool sent=cn105_bridge_post(request,authorization_generation,config_generation,
-        site_generation,link,decision.step,decision.target_c,bridge.mode,bridge.setpoint_c);
+        site_generation,link,decision.step,decision.target_c,bridge.mode,bridge.setpoint_c,native_handoff);
     // A protective deferral is not a failed physical command: nothing was sent.
     // A cancelled/preflight-failed request was not a physical write.
     const int post_stage=control_post_stage.load();
@@ -2163,6 +2196,7 @@ static void cottage_control_registration() {
     // A new OTA image (including pending validation) does NOT inherit it.
     // The pump identity AND the full running firmware image must match.
     control_armed.store(false);
+    control_native_fallback_approved.store(false);
     uint8_t running_image_sha256[32]{};
     const bool valid_image=control_current_image_sha256(
         running_image_sha256);
@@ -2176,6 +2210,7 @@ static void cottage_control_registration() {
 
     Preferences prefs;
     bool restore=false;
+    bool restore_native=false;
     bool must_revoke=false;
     if(prefs.begin("cottage_ctl",true)) {
         StoredControlIntent saved{};
@@ -2185,6 +2220,8 @@ static void cottage_control_registration() {
             restore=cn105_selected() && valid_image && !activating_ota &&
                 control_intent_restorable(saved,site_settings_snapshot(),
                                           running_image_sha256);
+            restore_native=restore && control_intent_native_fallback(saved,
+                site_settings_snapshot(),running_image_sha256);
             must_revoke=saved.enabled!=0 && !restore;
         } else if(stored_size!=0) {
             // An older / incompatible authorization is never inherited.
@@ -2199,6 +2236,7 @@ static void cottage_control_registration() {
     if(restore)control_mode_history.reset(millis());
     if(must_revoke && !cottage_control_revoke_saved_intent())
         Serial.println("CONTROL_WARN: stale authorization revoke failed");
+    control_native_fallback_approved.store(restore_native && !must_revoke);
     control_armed.store(restore && !must_revoke);
     web.on("/api/control/arm",HTTP_POST,[]() {
         if(!cottage_wifi_require_home_lan(web))return;
@@ -2213,6 +2251,17 @@ static void cottage_control_registration() {
             return;
         }
         const bool requested=web.arg("enabled")=="true";
+        if(web.hasArg("native_fallback_16") &&
+           web.arg("native_fallback_16")!="true" && web.arg("native_fallback_16")!="false") {
+            web.send(400,"application/json","{\"saved\":false}");return;
+        }
+        const bool native=requested && web.arg("native_fallback_16")=="true";
+        if(native && (!cn105_selected() || !web.hasArg("connection") ||
+           site_room_temperature_config().source!=RoomTemperatureSource::Ruuvi ||
+           !c23_indoor_bound() || owner_comfort_limits().max_c!=0)) {
+            web.send(409,"application/json","{\"saved\":false,\"error\":\"NATIVE_FALLBACK_NOT_ELIGIBLE\"}");
+            return;
+        }
         const bool midea=cottage_midea_selected();
         if(web.hasArg("connection") && web.arg("connection")!=control_connection_key(midea)) {
             web.send(409,"application/json","{\"saved\":false,\"error\":\"CONNECTION_CHANGED\"}");
@@ -2295,17 +2344,19 @@ static void cottage_control_registration() {
                 control_armed_panasonic_revision.store(cottage_panasonic_configuration_generation());
                 control_armed_panasonic_bus.store(cottage_panasonic_bus_generation());
             }
+            control_native_fallback_approved.store(false);
             control_armed.store(requested);
             web.send(200,"application/json","{\"saved\":true}");
             return;
         }
         // Honor a stop immediately, even if NVS cannot save it for reboot.
         if(!requested) {
+            control_native_fallback_approved.store(false);
             control_armed.store(false);
             control_permission_generation.fetch_add(1);
         }
         const auto record=control_intent_for(
-            site_settings_snapshot(),requested && allowed,digest);
+            site_settings_snapshot(),requested && allowed,digest,native);
         // Exact pump/adapter AND signed/USB image identity together.
         // Reclaim only re-fetchable forecast/price caches on an explicitly
         // authorized user request when durable NVS authorization cannot fit.
@@ -2313,6 +2364,7 @@ static void cottage_control_registration() {
         if(stored && requested) {
             control_armed_endpoint.store(site_settings_endpoint_generation());
             control_permission_generation.fetch_add(1);
+            control_native_fallback_approved.store(native);
             control_armed.store(true);
         }
         web.send(stored?200:500,"application/json",
@@ -2861,6 +2913,18 @@ static void optimizer_worker(void*) {
         if(site_settings_generation()!=optimizer_site_generation ||
            c23_config_generation()!=optimizer_config_generation ||
            (id && identifier_identity()!=identity))ts={};
+        // An outage interrupts learning and revokes an old plan even
+        // inside its first slot. Never resume a pre-outage forecast on
+        // sensor recovery; the existing bootstrap controls until replan.
+        if(!valid_temperature(ts,now)) {
+            if(slot.open)slot.indoor_ok=false;
+            xSemaphoreTake(lock_data,portMAX_DELAY);
+            mpc_plan.has_plan=false;
+            mpc_plan.planning_fallback=MpcFallback::TemperatureStale;
+            mpc_row_count=0;plan_count=0;
+            last_plan.status=MpcStatus::InvalidInput;
+            xSemaphoreGive(lock_data);
+        }
         const auto ms=enevina_firmware::market_status();
         const auto ws=enevina_firmware::weather_status();
         // Compare complete measured cycles while calibrated monetary MPC
@@ -3928,6 +3992,11 @@ static void status_endpoint() {
         cJSON_AddStringToObject(root,"calibration_state",calibration_state_name(cal_state));
         cJSON_AddStringToObject(root,"calibration_block",calibration_block_name(cal_block));
         cJSON_AddStringToObject(root,"control_source",proposal_source_name(arb.source));
+        cJSON_AddBoolToObject(root,"native_fallback_16_approved",control_native_fallback_approved.load());
+        cJSON_AddBoolToObject(root,"native_fallback_16_requested",arb.source==ProposalSource::NativeThermostat);
+        cJSON_AddBoolToObject(root,"native_fallback_16_readback",
+            arb.source==ProposalSource::NativeThermostat && inputs.pump_state_known &&
+            inputs.pump_heat && inputs.pump_setpoint_c==cn105_minimum_heat_setpoint_c);
         cJSON_AddStringToObject(root,"control_proposal_reason",bootstrap_reason_name(arb.proposal.reason));
         // Presentation only: this is a fresh observed request, NOT proof
         // that the compressor is running. Covers all common adapters.
@@ -4665,6 +4734,7 @@ static void freshness_endpoint() {
                                         sse_fresh,climate_time);
     }
     in.control_armed=active_control_armed(midea);
+    in.native_thermostat_requested=arbitrate(build_arbiter_input(now,te)).source==ProposalSource::NativeThermostat;
     const Freshness f=assess_freshness(in);
     web.sendHeader("Cache-Control","no-store");
     web.setContentLength(CONTENT_LENGTH_UNKNOWN);

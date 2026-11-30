@@ -14,7 +14,7 @@
 
 namespace enevina::cottage {
 
-enum class ProposalSource : uint8_t { None, Mpc, PriceControl, Thermostat };
+enum class ProposalSource : uint8_t { None, Mpc, PriceControl, Thermostat, NativeThermostat };
 enum class MpcRunState : uint8_t { Calibrating, Active, Fallback };
 enum class MpcFallback : uint8_t {
     None, ModelLearning, ModelValidating, ModelDegraded, NoHeatingMode,
@@ -75,6 +75,8 @@ struct ArbiterInput {
     // (set by the control path only after a matching readback).
     bool own_transition_confirmed=false;
     BootstrapDecision bootstrap{};  // the existing price/thermostat decision
+    bool native_fallback_allowed=false; // owner-approved, scoped CN105 Hold policy
+    double native_fallback_target_c=0;
 };
 
 struct ArbiterOutput {
@@ -215,6 +217,28 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     return MpcFallback::None;
 }
 
+inline BootstrapDecision native_fallback_proposal(const ArbiterInput& in) {
+    BootstrapDecision d{};
+    // No implicit substitute sensor, and no use of price, forecast or RLS
+    // when the selected room sensor is missing. Without its measurement,
+    // a separately configured hard maximum cannot be enforced.
+    if(!in.native_fallback_allowed || in.temperature_fresh ||
+       !in.pump_gateway_request || !in.pump_state_known || in.pump_defrost_hold ||
+       in.bootstrap.reason==BootstrapReason::NoHeatingRequested ||
+       !valid_comfort_limits_for_mpc(in.limits) || in.limits.max_c!=0 ||
+       (in.limits.min_c>0 && in.limits.min_c>in.native_fallback_target_c-0.5) ||
+       !low_temperature_room_target(in.native_fallback_target_c) ||
+       in.pump_limits.minimum_c!=cn105_minimum_heat_setpoint_c ||
+       !in.pump_limits.accepts(cn105_minimum_heat_setpoint_c))return d;
+    d.action=BootstrapAction::HeatSetpoint;
+    d.reason=BootstrapReason::NativeThermostatFallback;
+    d.heat_setpoint_c=cn105_minimum_heat_setpoint_c;
+    d.requested_room_c=in.native_fallback_target_c;
+    d.low_temperature_cycle=true;
+    d.below_native_minimum_cycle=true;
+    return d;
+}
+
 inline ArbiterOutput arbitrate(const ArbiterInput& in) {
     ArbiterOutput out{};
     out.proposal=in.bootstrap;
@@ -228,6 +252,16 @@ inline ArbiterOutput arbitrate(const ArbiterInput& in) {
         out.mpc_state=MpcRunState::Fallback;
         out.fallback=invalid;
         return out;
+    }
+    if(invalid==MpcFallback::TemperatureStale) {
+        const auto native=native_fallback_proposal(in);
+        if(native_thermostat_fallback(native)) {
+            out.proposal=native;
+            out.source=ProposalSource::NativeThermostat;
+            out.mpc_state=MpcRunState::Fallback;
+            out.fallback=invalid;
+            return out;
+        }
     }
     if(invalid!=MpcFallback::None) {
         out.fallback=invalid;
@@ -265,6 +299,7 @@ inline const char* proposal_source_name(ProposalSource s) {
     case ProposalSource::Mpc:return "MPC";
     case ProposalSource::PriceControl:return "PRICE_CONTROL";
     case ProposalSource::Thermostat:return "THERMOSTAT";
+    case ProposalSource::NativeThermostat:return "NATIVE_THERMOSTAT";
     }
     return "NONE";
 }
