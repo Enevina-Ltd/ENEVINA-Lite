@@ -374,6 +374,14 @@ inline MaintenanceTariffAdvice maintenance_tariff_decision(const MaintenanceTari
     }
     if(first_ok && second_ok && nominal_start>0 && robust_start>0)
         out.next_start_utc=std::min(nominal_start,robust_start);
+    // The independently computed conservative cooling deadline must
+    // also be respected by the event solver's proposed OFF interval.
+    // A later start is not a reachable cheaper slot, even if the
+    // nominal model or the looser full-cycle solver can reach it.
+    if(candidate==MaintenanceTariffAction::Coast &&
+       (out.next_start_utc<=in.now || out.next_start_utc>deadline)) {
+        out.next_start_utc=0;return out;
+    }
     if(first_ok && second_ok && nominal==candidate && robust==candidate) {
         out.action=candidate;out.avoid_exploration=true;
         out.alternative_utc=alternative;out.alternative_price=alternative_price;

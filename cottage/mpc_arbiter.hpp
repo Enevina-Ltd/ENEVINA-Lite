@@ -25,6 +25,18 @@ enum class MpcFallback : uint8_t {
     LowTargetReached, LowTemperatureBand, MaintenanceElectricLearning
 };
 
+// Exact revisions of the forecast inputs used for this decision.
+// Host callers without a cache can leave the identity unbound; the live
+// firmware always binds it. Identical weather refreshes keep the revision.
+struct PlanForecastIdentity {
+    bool bound=false;
+    uint32_t price_revision=0,price_region=0,weather_revision=0;
+    bool operator==(const PlanForecastIdentity& b)const {
+        return bound==b.bound && price_revision==b.price_revision &&
+            price_region==b.price_region && weather_revision==b.weather_revision;
+    }
+};
+
 // Everything the planner fixed when it computed the plan. A plan is only
 // usable inside its own first slot and with unchanged inputs.
 struct MpcPlanRecord {
@@ -35,6 +47,7 @@ struct MpcPlanRecord {
     int64_t computed_utc=0;
     uint32_t mode_generation=0, config_generation=0, settings_generation=0;
     uint32_t model_revision=0;
+    PlanForecastIdentity forecast{};
     uint32_t defrost_reports=0;
     bool initial_heat=false;  // pump state the plan started from
     bool first_heat=false;    // plan decision for first_utc
@@ -58,6 +71,8 @@ struct ArbiterInput {
     uint32_t model_revision=0;
     CalibrationState calibration=CalibrationState::NoData;
     MpcPlanRecord plan{};
+    PlanForecastIdentity forecast{};
+    bool forecast_current=true;
     uint32_t mode_generation=0, config_generation=0, settings_generation=0;
     // The owner's CURRENT hard comfort limits (0 = unset). A plan built from
     // other limits is revoked; limits that cannot hold the target are refused.
@@ -145,6 +160,8 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(p.config_generation!=in.config_generation ||
        p.settings_generation!=in.settings_generation ||
        p.defrost_reports!=in.defrost_reports)
+        return MpcFallback::PlanInputsChanged;
+    if(p.forecast.bound && (!in.forecast_current || !(p.forecast==in.forecast)))
         return MpcFallback::PlanInputsChanged;
     if(!in.pump_state_known) return MpcFallback::PumpStateUnknown;
     if(in.bootstrap.reason==BootstrapReason::PumpCapabilitiesUnknown ||

@@ -1,6 +1,7 @@
 // History ring, recorder, range queries and flash persistence (torn writes,
 // corruption, compaction, wear bounds). Memory-backed files stand in for LittleFS.
 #include "cottage/history_persist.hpp"
+#include "cottage/learning_trace.hpp"
 #include "cottage/ota_history_policy.hpp"
 #include "cottage/history_query.hpp"
 #include "forecast/met_norway.hpp"      // strict JSON validator for the output
@@ -908,7 +909,48 @@ static void ota_open_slot_restores_samples_without_bridging_reboot() {
     CHECK(!bad.restore_open(state,empty));
 }
 
+static void exact_learning_trace_is_bounded_and_repairs_torn_tail() {
+    MemFile file;LearningTraceRecord record{};
+    SlotObservation o{};
+    o.slot_utc=1800000000;o.indoor_start_c=12.123456789;o.indoor_end_c=11.987654321;
+    o.indoor_valid=o.outdoor_valid=o.heat_valid=o.request_initial_stable=true;
+    o.outdoor_c=-2.345678901;o.request_initial_heat=false;o.heat_requested=true;
+    o.transition_before_fraction=.00054321;o.request_timing_uncertainty_fraction=.003;
+    o.electric_valid=o.meter_incremental=true;o.electric_kwh=.07890123456;o.setpoint_c=16;
+    record.set_observation(o);record.identity=42;record.revision_before=10;record.revision_after=11;
+    record.reason=static_cast<uint32_t>(LearningObservation::Accepted);
+    record.set_previous_mode(0);record.thermal_before[0]=.987654321;record.seal();
+    CHECK(record.valid());
+    const auto decoded=record.observation();
+    CHECK(decoded.indoor_start_c==o.indoor_start_c && decoded.electric_kwh==o.electric_kwh &&
+          decoded.transition_before_fraction==o.transition_before_fraction &&
+          decoded.request_initial_stable && decoded.heat_requested && decoded.meter_incremental);
+    CHECK(append_learning_trace(file,record));
+    file.torn_append=true;record.slot_utc+=900;record.seal();
+    CHECK(!append_learning_trace(file,record));
+    file.torn_append=false;file.fail_replace=true;
+    const auto torn=file.data;CHECK(!append_learning_trace(file,record)&&file.data==torn);
+    file.fail_replace=false;CHECK(append_learning_trace(file,record));
+    for(unsigned i=0;i<learning_trace_capacity+20;++i) {
+        record.slot_utc+=900;record.seal();
+        CHECK(append_learning_trace(file,record));
+        CHECK(file.size()<=learning_trace_bytes);
+    }
+    std::vector<LearningTraceRecord> recovered(learning_trace_capacity);
+    size_t n=0;CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
+    CHECK(n>learning_trace_capacity-16 && n<=learning_trace_capacity);
+    CHECK(recovered[n-1].slot_utc==record.slot_utc && recovered[n-1].thermal_before[0]==record.thermal_before[0]);
+    file.data.back()^=1;
+    CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
+    CHECK(recovered[n-1].slot_utc==record.slot_utc-900);
+    // A corrupted interior record must not hide newer intact evidence.
+    const auto before=n;
+    file.data[sizeof(record)+sizeof(record)/2]^=1;
+    CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
+    CHECK(n+1==before && recovered[n-1].slot_utc==record.slot_utc-900);
+}
 int main() {
+    exact_learning_trace_is_bounded_and_repairs_torn_tail();
     ota_open_slot_restores_samples_without_bridging_reboot();
     room_temperature_history_preserves_the_source_change();
     legacy_event_log_migration_preserves_old_entries();

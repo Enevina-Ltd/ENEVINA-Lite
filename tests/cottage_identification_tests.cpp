@@ -85,6 +85,32 @@ void test_last_observation_reason() {
     CHECK(id.report(o.slot_utc).last_observation==LearningObservation::OutsideDomain);
 }
 
+void test_stable_request_recovers_without_invented_transition() {
+    BuildingIdentifier id;
+    SlotObservation o{};
+    o.slot_utc=t_start;
+    o.indoor_start_c=12;o.indoor_end_c=11.95;o.outdoor_c=-2;
+    o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+    o.request_initial_stable=true;o.request_initial_heat=false;
+    CHECK(id.add(o)); // verified already-stable OFF, no prior RLS sample needed
+    CHECK(id.report(o.slot_utc).starts==0 && id.report(o.slot_utc).stops==0);
+    o.slot_utc+=1800; // missing slot: next observed interval is sufficient
+    CHECK(id.add(o));
+    o.slot_utc+=1800;
+    o.heat_requested=true;o.transition_before_fraction=0.25;
+    o.indoor_end_c=12.4;o.setpoint_c=16;
+    CHECK(id.add(o)); // stable OFF + independently bracketed HEAT
+    auto r=id.report(o.slot_utc);
+    CHECK(r.samples==3 && r.starts==1 && r.stops==0);
+    o.slot_utc+=900;o.transition_before_fraction=-1;
+    o.request_initial_heat=false; // inconsistent with quiet HEAT
+    CHECK(!id.add(o));
+    CHECK(id.report(o.slot_utc).last_observation==LearningObservation::InvalidTransition);
+    o.slot_utc+=1800;o.request_initial_stable=false;
+    CHECK(!id.add(o)); // unverified gap still rejected
+    CHECK(id.report(o.slot_utc).last_observation==LearningObservation::NeedPrevious);
+}
+
 void test_multiple_request_transitions() {
     BuildingIdentifier id;
     SlotObservation o{};
@@ -483,6 +509,7 @@ void test_recovers_truth_and_calibrates() {
     Parameters p{};bool kwh=true;
     CHECK(id.build_parameters(sim.utc,band,false,1.0,p,kwh)==ModelBuildError::None);
     CHECK(!kwh && valid(p));
+    CHECK(p.switching_penalty_eur==0);
     State a{12.0,false,120},b=a;
     double worst=0;
     for(int k=0;k<32;++k) {
@@ -726,6 +753,7 @@ void test_meter_scope_rule() {
         Parameters p{};bool kwh=false;
         CHECK(id.build_parameters(sim.utc,band,true,1.0,p,kwh)==ModelBuildError::None);
         CHECK(kwh);
+        CHECK(p.switching_penalty_eur==0);
         // Meter confirmation withdrawn -> back to normalised units.
         CHECK(id.build_parameters(sim.utc,band,false,1.0,p,kwh)==ModelBuildError::None);
         CHECK(!kwh);
@@ -1099,6 +1127,7 @@ int main() {
     test_no_data_is_honest();
     test_last_observation_reason();
     test_multiple_request_transitions();
+    test_stable_request_recovers_without_invented_transition();
     test_independent_horizon_validation();
     test_validation_pairing_after_rejected_observation();
     test_native_thermostat_outage_not_trained();

@@ -43,6 +43,7 @@ int main(){
     a=maintenance_tariff_decision(in);
     assert(a.action==MaintenanceTariffAction::Coast && a.ceiling_c>=12 && a.ceiling_c<=14);
     assert(a.avoid_exploration);
+    assert(a.next_start_utc>now && a.next_start_utc<=a.deadline_utc);
     in.natural_cycle_start_only=true;
     assert(maintenance_tariff_decision(in).action==MaintenanceTariffAction::None);
     in.heating=false;in.room_c=13.5;

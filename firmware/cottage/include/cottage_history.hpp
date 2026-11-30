@@ -4,6 +4,7 @@
 // flushes, GET /api/history. See cottage/history_store.hpp for the rules.
 #include "cottage/history_store.hpp"
 #include "cottage/model_checkpoint.hpp"
+#include "cottage/learning_trace.hpp"
 #include "cottage/ota_image_staging.hpp"
 class CottageWebServer;
 
@@ -25,6 +26,10 @@ void history_ota_spool_discard();
 // Every ~15 s from one worker task.
 void history_observe(const enevina::cottage::HistoryInputs& inputs);
 void history_http(CottageWebServer& web);
+// Optional bounded exact training evidence; storage failure never prevents
+// learning, ordinary history, heat control or an authorized OTA.
+bool history_learning_trace_append(const enevina::cottage::LearningTraceRecord& record);
+void history_learning_trace_http(CottageWebServer& web);
 // Newest event of a kind (persisted across reboots): utc and its 32-bit arg.
 // Nonblocking optional lookup: false also means the history store is busy.
 bool history_last_event(uint8_t kind,uint32_t& utc,uint32_t& arg);

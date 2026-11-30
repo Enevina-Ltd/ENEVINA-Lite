@@ -91,6 +91,7 @@ struct MitsubishiCommandPhase {
     ControlStep step=ControlStep::None;
     double target_c=0;
     int64_t utc=0;
+    uint64_t monotonic_ms=0; // local dispatch only, not UART provenance
 };
 // Only an accepted UART snapshot reaches observe(). The oldest source
 // timestamp must follow the HTTP dispatch, so a buffered or same-second

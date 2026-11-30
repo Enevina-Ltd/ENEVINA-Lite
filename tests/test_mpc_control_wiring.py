@@ -85,6 +85,10 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("in.now_utc>=p.first_utc+900", ARB)
         self.assertIn("pi.controls.runtime_budget_ms=1800;", WORKER)
         self.assertIn("pi.controls.cancel_requested=cottage_cancel;", WORKER)
+        self.assertIn("pi.forecast=plan_forecast_identity(ms,ws);",WORKER)
+        self.assertIn("future_weather(weather,64,&ws)",WORKER)
+        self.assertIn("record.has_plan && forecast_changed",WORKER)
+        self.assertIn("!in.forecast_current || !(p.forecast==in.forecast)",ARB)
 
     def test_no_nan_or_untrusted_energy_in_json(self):
         plan = MAIN.split("static void plan_endpoint() {", 1)[1].split("static void mpc_endpoint() {", 1)[0]
@@ -110,7 +114,12 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("cn105-gateway-request-v2", MAIN)
         self.assertIn("cn105_gateway_requests.note_mode(observed_mode,target,utc,ms,link.endpoint,link.wifi)", MAIN)
         self.assertIn("cn105_gateway_requests.invalidate()", MAIN)
-        self.assertIn("slot.pump_start=optimizer_pump_state(time(nullptr),false)", WORKER)
+        self.assertIn("slot.pump_start=view;", WORKER)
+        self.assertIn("commands.sent_ms=cn105_command_readback.sent.monotonic_ms",WORKER)
+        self.assertLess(WORKER.index("if(gateway_boundary)open_learning_slot();"),
+                        WORKER.index("cottage_control_tick(bridge);"))
+        self.assertIn("slot.pump_start.request_minutes>=slot_minutes",WORKER)
+        self.assertIn("if(boundary && !gateway_boundary)open_learning_slot();",WORKER)
         self.assertLess(WORKER.index("cn105_room_state()"),WORKER.index("const auto request=optimizer_pump_state(now,midea)"))
         self.assertLess(WORKER.index("const auto request=optimizer_pump_state(now,midea)"),WORKER.index("cottage_control_tick(bridge);"))
         self.assertIn("if(midea)return cottage_midea_room_state();", view)

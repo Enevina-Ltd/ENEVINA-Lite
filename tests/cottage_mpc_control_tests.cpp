@@ -223,6 +223,21 @@ void test_native_thermostat_fallback() {
     in.temperature_fresh=true;in.bootstrap=price_decision(BootstrapAction::Off);
     CHECK(arbitrate(in).source!=ProposalSource::NativeThermostat);
 }
+void test_forecast_revision_revokes_only_changed_or_expired_inputs() {
+    auto in=base_input();
+    in.plan.forecast={true,3,7,9};in.forecast=in.plan.forecast;
+    CHECK(plan_validity(in)==MpcFallback::None);
+    auto changed=in;changed.forecast.price_revision++;
+    CHECK(plan_validity(changed)==MpcFallback::PlanInputsChanged);
+    changed=in;changed.forecast.price_region++;
+    CHECK(plan_validity(changed)==MpcFallback::PlanInputsChanged);
+    changed=in;changed.forecast.weather_revision++;
+    CHECK(plan_validity(changed)==MpcFallback::PlanInputsChanged);
+    changed=in;changed.forecast_current=false;
+    CHECK(plan_validity(changed)==MpcFallback::PlanInputsChanged);
+    changed=in;changed.forecast={};
+    CHECK(arbitrate(changed).source==ProposalSource::PriceControl);
+}
 void test_arbiter_order_and_fallbacks() {
     {   auto in=base_input();
         const auto o=arbitrate(in);
@@ -558,6 +573,42 @@ void test_terminal_stock_value_is_bounded_and_not_billed() {
     controls.terminal_value_cap_c=-1;
     CHECK(optimize(p,initial,periods.data(),periods.size(),3*1024*1024,controls).status==MpcStatus::InvalidInput);
 }
+// Independent exhaustive reference for a short physically constrained
+// horizon. Compare the same terminal stock, margins, dwell and real bill.
+void test_short_horizon_economic_reference() {
+    Parameters p=closed_loop::true_cottage();
+    p.planning_min_c=11.0;p.maximum_indoor_c=14.0;
+    p.min_heat_minutes=30;p.min_off_minutes=30;p.switching_penalty_eur=0;
+    const State initial{12.0,false,120};
+    std::array<Period,12> periods{};
+    for(size_t i=0;i<periods.size();++i)
+        periods[i]={-2.0,i>=4 && i<8?0.48:0.09,0,1,0.10,0.10};
+    MpcRunControls controls{};
+    controls.terminal_min_c=12.0;
+    double best=1e9;
+    unsigned feasible=0;
+    for(unsigned mask=0;mask<(1u<<periods.size());++mask) {
+        State state=initial;double bill=0;bool ok=true;
+        for(size_t i=0;i<periods.size();++i) {
+            const bool heat=(mask>>i)&1u;
+            if(heat!=state.heat_requested &&
+               state.minutes_in_mode<(state.heat_requested?p.min_heat_minutes:p.min_off_minutes)){
+                ok=false;break;
+            }
+            const auto step=advance(p,state,periods[i],heat);
+            state=step.next;bill+=step.cost_eur;
+            if(state.indoor_c<p.planning_min_c+p.planning_uncertainty_c+periods[i].lower_margin_c-1e-8 ||
+               state.indoor_c>p.maximum_indoor_c-periods[i].upper_margin_c+1e-8){ok=false;break;}
+        }
+        if(ok && state.indoor_c>=controls.terminal_min_c-1e-8){++feasible;best=std::min(best,bill);}
+    }
+    const auto r=optimize(p,initial,periods.data(),periods.size(),3*1024*1024,controls);
+    CHECK(feasible>0 && r.status==MpcStatus::Ok);
+    CHECK(r.final_c>=controls.terminal_min_c-1e-8);
+    CHECK(std::fabs(r.cost_eur-best)<1e-8);
+    std::printf("Economic reference: %u feasible trajectories, optimum %.6f, MPC %.6f EUR\n",
+                feasible,best,r.cost_eur);
+}
 void test_afterheat_is_consistent() {
     // MPC search and exact replay use the same after-heat term.
     Parameters p=closed_loop::true_cottage();
@@ -811,9 +862,11 @@ int main() {
     test_defrost_overrides_price_and_mpc_and_revokes_old_plan();
     test_native_thermostat_fallback();
     test_arbiter_order_and_fallbacks();
+    test_forecast_revision_revokes_only_changed_or_expired_inputs();
     test_arbiter_feeds_existing_policy();
     test_planner();
     test_terminal_stock_value_is_bounded_and_not_billed();
+    test_short_horizon_economic_reference();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}
     std::puts("cottage_mpc_control_tests: all passed");

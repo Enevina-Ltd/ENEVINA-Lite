@@ -132,6 +132,7 @@ LfsFile maintenance_file(kMaintenancePath);
 constexpr char kMaintenanceTrialsPath[]="/mtrial1.bin";
 LfsFile maintenance_trials_file(kMaintenanceTrialsPath);
 LfsFile open_slot_file("/histopen1.bin"),baseload_file("/base1.bin");
+LfsFile learning_trace_file("/mpcobs1.bin");
 struct OpenSlotFile {HistoryOpenSlot slot;uint16_t crc;};
 bool ota_history_frozen=false; // protected by guard
 HistoryPersistence* persistence=nullptr;
@@ -222,6 +223,7 @@ void history_initialize() {
     for(auto& domain:validation_files)for(auto& file:domain)file.remove_stale_temp();
     open_slot_file.remove_stale_temp();
     baseload_file.remove_stale_temp();
+    learning_trace_file.remove_stale_temp();
     persistence=new(std::nothrow) HistoryPersistence(records_file,events_file);
     if(!persistence) {persistent=false;return;}
     const LoadResult r=persistence->load(*store,events);
@@ -484,6 +486,40 @@ bool history_maintenance_present() {
     if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)return true;
     const bool present=maintenance_file.exists();
     xSemaphoreGive(guard);return present;
+}
+
+bool history_learning_trace_append(const LearningTraceRecord& record) {
+    if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(100))!=pdTRUE)return false;
+    // Leave the existing history/OTA space reserve, including room for
+    // a worst-case atomic trace compaction. No history or spool eviction.
+    bool ok=false;
+    if(!ota_history_frozen && spool_has_space(learning_trace_bytes+sizeof(record))) {
+        const LearningTraceRecord internal=record; // flash writes from internal stack
+        ok=append_learning_trace(learning_trace_file,internal);
+    }
+    xSemaphoreGive(guard);return ok;
+}
+void history_learning_trace_http(CottageWebServer& web) {
+    web.sendHeader("Cache-Control","no-store");
+    if(!persistent || !guard || cottage_ota_network_maintenance()) {
+        web.send(503,"text/plain","Learning replay unavailable");return;
+    }
+    auto* out=static_cast<LearningTraceRecord*>(heap_caps_malloc(learning_trace_bytes,
+        MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    if(!out) {web.send(503,"text/plain","Learning replay busy");return;}
+    for(size_t i=0;i<learning_trace_capacity;++i)new(&out[i]) LearningTraceRecord{};
+    size_t used=0;bool ok=false;
+    if(xSemaphoreTake(guard,pdMS_TO_TICKS(100))==pdTRUE) {
+        ok=read_learning_trace(learning_trace_file,out,learning_trace_capacity,used);
+        xSemaphoreGive(guard);
+    }
+    if(!ok || !used) {
+        heap_caps_free(out);
+        web.send(ok?204:503,"text/plain",ok?"":"Learning replay busy");return;
+    }
+    web.sendHeader("X-Enevina-Replay-Schema","1");
+    auto* bytes=reinterpret_cast<uint8_t*>(out);
+    web.deferAsset("application/octet-stream",bytes,used*sizeof(*out),bytes);
 }
 
 void history_http(CottageWebServer& web) {

@@ -20,6 +20,7 @@ struct CN105SlotCommands {
     ControlStep step=ControlStep::None;
     int64_t sent_utc=0,ack_utc=0;
     double target_c=0;
+    uint64_t sent_ms=0;
 };
 struct CN105LearningRequest {
     bool valid=false;
@@ -116,6 +117,7 @@ public:
         s.mode_minutes=static_cast<unsigned>(std::min<uint64_t>((received_ms_-mode_since_ms_)/60000,600));
         s.request_minutes=static_cast<unsigned>(std::min<uint64_t>((received_ms_-request_since_ms_)/60000,600));
         s.evidence={received_utc_,0,false};
+        s.request_observed_ms=received_ms_;
         return s;
     }
     bool matches_current(const PumpRoomState& end) const {
@@ -123,7 +125,7 @@ public:
             end.protocol==PumpRoomProtocol::Cn105EspHome &&
             end.endpoint_generation==endpoint_ && end.link_generation==link_ &&
             end.request_generation==generation_ && end.evidence.received_utc==received_utc_ &&
-            end.mode==mode_ &&
+            end.request_observed_ms==received_ms_ && end.mode==mode_ &&
             std::isfinite(end.setpoint_c) && std::fabs(end.setpoint_c-target_)<=0.001;
     }
     // Approximate the transition time by the midpoint of its observed GET
@@ -145,16 +147,19 @@ public:
            end.mode!=mode_ ||
            end.evidence.received_utc!=received_utc_)return false;
         const int64_t start=begin.evidence.received_utc,finish=end.evidence.received_utc;
-        if(start<=0 || finish-start<840 || finish-start>960 ||
+        const auto begin_ms=begin.request_observed_ms,end_ms=end.request_observed_ms;
+        if(!interval_valid(begin,end) ||
            transition_before_utc_<start || transition_after_utc_>finish ||
            transition_after_utc_<transition_before_utc_ ||
+           transition_before_ms_<begin_ms || transition_after_ms_>end_ms ||
            transition_after_ms_<=transition_before_ms_)return false;
-        // Rapid local GET acknowledgement may land in the same UTC second.
-        // A strictly ordered monotonic bracket proves distinct observations;
-        // the second-resolution midpoint is accurate to within one second.
-        fraction_before=(double(transition_before_utc_-start)+
-            0.5*double(transition_after_utc_-transition_before_utc_))/double(finish-start);
-        if(uncertainty)*uncertainty=(0.5*double(transition_after_utc_-transition_before_utc_)+1)/double(finish-start);
+        // A local dispatch and its observed transition can be in the first
+        // UTC second of the slot. Use the actual monotonic GET bracket so
+        // that this is a measured nonzero fraction, not a lost transition.
+        const double span=double(end_ms-begin_ms);
+        fraction_before=(double(transition_before_ms_-begin_ms)+
+            0.5*double(transition_after_ms_-transition_before_ms_))/span;
+        if(uncertainty)*uncertainty=(0.5*double(transition_after_ms_-transition_before_ms_)+1000)/span;
         return fraction_before>0 && fraction_before<1;
     }
     // A Lite-originated transition is just as useful as an external one,
@@ -181,23 +186,30 @@ public:
         // processing it. The actual change cannot be inferred before either
         // that observation or dispatch. Still use an estimated midpoint, not
         // a fabricated physical compressor timestamp.
-        const int64_t lower=std::max(transition_before_utc_,cmd.sent_utc);
-        fraction_before=(double(lower-start)+0.5*double(transition_after_utc_-lower))/double(finish-start);
-        if(uncertainty)*uncertainty=(0.5*double(transition_after_utc_-lower)+1)/double(finish-start);
+        const auto begin_ms=begin.request_observed_ms;
+        const double span=double(end.request_observed_ms-begin_ms);
+        // A real local monotonic dispatch narrows the GET bracket.
+        // Old wall-only receipts may confirm a transition, but do not
+        // narrow the bracket based on a guessed clock conversion.
+        if(cmd.sent_ms && (cmd.sent_ms<begin_ms || cmd.sent_ms>transition_after_ms_))return false;
+        const auto lower=std::max(transition_before_ms_,cmd.sent_ms);
+        fraction_before=(double(lower-begin_ms)+0.5*double(transition_after_ms_-lower))/span;
+        if(uncertainty)*uncertainty=(0.5*double(transition_after_ms_-lower)+1000)/span;
         return fraction_before>0 && fraction_before<1;
     }
     // Called only at the actual successful local command acknowledgement,
     // under the same lock as note_mode(). A failed or uncertain dispatch
     // never becomes timing evidence.
-    void note_confirmed_command(ControlStep step,double target,int64_t sent,int64_t ack) {
+    void note_confirmed_command(ControlStep step,double target,int64_t sent,int64_t ack,
+                                uint64_t sent_ms=0) {
         auto& e=transitions_[generation_%transitions_.size()];
         if(e.generation!=generation_ || !e.valid || e.confirmed ||
            (e.to==PumpRoomMode::Heat?(step!=ControlStep::SetHeat ||
                !std::isfinite(target) || std::fabs(target-e.to_target)>0.001):
                step!=ControlStep::SetOff) ||
            sent<=0 || sent>e.after_utc || ack<e.after_utc ||
-           ack<sent || ack-e.after_utc>180)return;
-        e.sent_utc=sent;e.ack_utc=ack;e.confirmed=true;
+           ack<sent || ack-e.after_utc>180 || (sent_ms && sent_ms>e.after_ms))return;
+        e.sent_utc=sent;e.ack_utc=ack;e.sent_ms=sent_ms;e.confirmed=true;
     }
     CN105LearningRequest multiple_mode_transitions(const PumpRoomState& begin,
             const PumpRoomState& end,const CN105SlotCommands& commands) const {
@@ -211,8 +223,9 @@ public:
            commands.failed || commands.sent!=commands.confirmed ||
            commands.sent>count)return {};
         const int64_t start=begin.evidence.received_utc,finish=end.evidence.received_utc;
-        const double span=double(finish-start);
-        if(start<=0 || span<840 || span>960)return {};
+        const auto begin_ms=begin.request_observed_ms,end_ms=end.request_observed_ms;
+        if(!interval_valid(begin,end))return {};
+        const double span=double(end_ms-begin_ms);
         CN105LearningRequest out{};
         out.initial_heat=begin.mode==PumpRoomMode::Heat;
         auto mode=begin.mode;
@@ -230,19 +243,21 @@ public:
             if(e.generation!=g || !e.valid || e.from!=mode ||
                (e.to!=PumpRoomMode::Heat && e.to!=PumpRoomMode::Off) ||
                e.to==mode || e.before_utc<start || e.after_utc>finish ||
-               e.after_utc<e.before_utc || e.after_ms<=e.before_ms)return {};
+               e.after_utc<e.before_utc || e.before_ms<begin_ms ||
+               e.after_ms>end_ms || e.after_ms<=e.before_ms)return {};
             if(mode==PumpRoomMode::Heat && !accept_target(e.from_target))return {};
             if(e.to==PumpRoomMode::Heat && !accept_target(e.to_target))return {};
-            int64_t lower=e.before_utc;
+            auto lower=e.before_ms;
             if(e.confirmed) {
                 if(e.sent_utc<start || e.ack_utc>finish)return {};
-                lower=std::max(lower,e.sent_utc);++confirmed;
+                if(e.sent_ms && (e.sent_ms<begin_ms || e.sent_ms>e.after_ms))return {};
+                lower=std::max(lower,e.sent_ms);++confirmed;
             }
-            const double at=double(lower-start)+0.5*double(e.after_utc-lower);
+            const double at=double(lower-begin_ms)+0.5*double(e.after_ms-lower);
             if(at<=previous || at>=span)return {};
             if(mode==PumpRoomMode::Heat){heat_seconds+=at-previous;++out.stops;}
             else ++out.starts;
-            uncertainty+=0.5*double(e.after_utc-lower)+1;
+            uncertainty+=0.5*double(e.after_ms-lower)+1000;
             previous=at;mode=e.to;
         }
         // Every locally dispatched mode command must be paired with its
@@ -259,6 +274,15 @@ public:
         out.valid=out.heat_fraction>0 && out.heat_fraction<1;
         return out;
     }
+    static bool interval_valid(const PumpRoomState& begin,const PumpRoomState& end) {
+        const auto a=begin.evidence.received_utc,b=end.evidence.received_utc;
+        if(a<=0 || b-a<840 || b-a>960 ||
+           end.request_observed_ms<=begin.request_observed_ms)return false;
+        const auto elapsed=end.request_observed_ms-begin.request_observed_ms;
+        if(elapsed<840000 || elapsed>960000)return false;
+        const auto difference=(b-a)*1000-static_cast<int64_t>(elapsed);
+        return difference>=-5000 && difference<=5000;
+    }
 private:
     bool continuous_at(int64_t utc,uint64_t ms,uint32_t endpoint,uint32_t link) const {
         return valid_ && endpoint==endpoint_ && link==link_ &&
@@ -274,6 +298,7 @@ private:
         uint64_t before_ms=0,after_ms=0;
         int64_t sent_utc=0,ack_utc=0;
         bool confirmed=false;
+        uint64_t sent_ms=0;
     };
     std::array<Transition,12> transitions_{};
     bool transition_valid_=false;
@@ -305,8 +330,7 @@ inline CN105LearningRequest cn105_learning_request(const CN105GatewayRequestHist
         const PumpRoomState& begin,const PumpRoomState& end,const CN105SlotCommands& commands) {
     if(begin.command_unconfirmed || end.command_unconfirmed ||
        begin.evidence.received_utc<=0 || !history.matches_current(end))return {};
-    const int64_t span=end.evidence.received_utc-begin.evidence.received_utc;
-    if(span<840 || span>960)return {};
+    if(!history.interval_valid(begin,end))return {};
     const bool quiet=commands.sent==0 && commands.confirmed==0 && commands.failed==0;
     if(quiet && end.request_minutes>=14 && same_cn105_gateway_request(begin,end))return {true,-1.0};
     if(end.request_generation-begin.request_generation>1)

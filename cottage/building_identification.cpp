@@ -362,12 +362,18 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     const bool valid_fraction=multi?valid_multi:
         (o.request_heat_fraction==-1.0 && (f==-1.0 || single) &&
          !o.request_starts && !o.request_stops);
-    const bool transition_contiguous=!transition ||
-        (contiguous && prev_heat_==(multi?int(o.request_initial_heat):(heat?0:1)));
+    const bool initial_known=contiguous || o.request_initial_stable;
+    const int initial=contiguous?prev_heat_:int(o.request_initial_heat);
+    const int expected=multi?int(o.request_initial_heat):single?int(!heat):int(heat);
+    const bool initial_consistent=!o.request_initial_stable ||
+        (int(o.request_initial_heat)==expected &&
+         (!contiguous || initial==int(o.request_initial_heat)));
+    const bool transition_contiguous=initial_consistent && (!transition ||
+        (initial_known && initial==expected));
     const unsigned starts=multi?o.request_starts:
-        unsigned(contiguous && o.heat_valid && heat && prev_heat_==0);
+        unsigned(initial_known && o.heat_valid && heat && initial==0);
     const unsigned stops=multi?o.request_stops:
-        unsigned(contiguous && o.heat_valid && !heat && prev_heat_==1);
+        unsigned(initial_known && o.heat_valid && !heat && initial==1);
     const bool contains_heat=heat || transition;
     const bool known_setpoint=!variable_setpoints_ || !contains_heat ||
         (id_finite(o.setpoint_c) && o.setpoint_c>=5.0 && o.setpoint_c<=35.0);
@@ -384,7 +390,7 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     const bool timing_ok=id_finite(o.request_timing_uncertainty_fraction) &&
         o.request_timing_uncertainty_fraction>=0 && o.request_timing_uncertainty_fraction<=1;
     const bool slot_ok=timing_ok && !o.defrost_observed && valid_fraction && o.heat_valid && room_ok && outdoor_ok && domain_ok;
-    const bool thermal_ok=contiguous && slot_ok && transition_contiguous;
+    const bool thermal_ok=initial_known && slot_ok && transition_contiguous;
     if(o.defrost_observed)++defrost_skipped_this_boot_;
     last_observation_=o.defrost_observed?LearningObservation::DefrostObserved:
         !room_ok?LearningObservation::RoomInvalid:
@@ -392,7 +398,7 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
         !o.heat_valid?LearningObservation::RequestInvalid:
         !domain_ok?LearningObservation::OutsideDomain:
         (!valid_fraction || !timing_ok)?LearningObservation::InvalidTransition:
-        !contiguous?LearningObservation::NeedPrevious:
+        !initial_known?LearningObservation::NeedPrevious:
         !transition_contiguous?LearningObservation::InvalidTransition:
         LearningObservation::NumericalReject;
     last_sample_utc_=o.slot_utc;
@@ -446,7 +452,7 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     // reading; do not train that unknown regime as full-request power.
     const bool electrical_domain=variable_setpoints_?slot_ok:
         (!contains_heat || (room_ok && o.indoor_start_c<=15.3 && o.indoor_end_c<=15.3));
-    if(!o.defrost_observed && electrical_source && o.electric_valid && contiguous && o.heat_valid &&
+    if(!o.defrost_observed && electrical_source && o.electric_valid && initial_known && o.heat_valid &&
        timing_ok && valid_fraction && transition_contiguous && (!transition || slot_ok) &&
        electrical_domain &&
        o.outdoor_valid && o.in_model_domain && id_finite(o.electric_kwh) &&
@@ -813,7 +819,10 @@ ModelBuildError BuildingIdentifier::build_parameters_into(int64_t now_utc,
     out.variable_setpoints=variable_setpoints_;
     if(variable_setpoints_)out.thermostat_band_c=residential_thermostat_band_c;
     out.currency_limit_scale=currency_scale;
-    out.switching_penalty_eur=0.02*currency_scale;
+    // Electrical startup energy/delay is already in the identified
+    // response. Physical dwell remains enforced by the solver and writer.
+    // No invented monetary charge for a HEAT/OFF or setpoint change.
+    out.switching_penalty_eur=0;
     // Owner decision 18.11.2026: >= 30 min between HEAT<->OFF changes; the
     // plan uses the same dwell as the control layer enforces.
     out.min_heat_minutes=30;

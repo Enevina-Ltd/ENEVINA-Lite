@@ -82,6 +82,9 @@ struct SlotObservation {
     // Negative fraction retains the legacy constant/single-switch input.
     double request_heat_fraction=-1.0;
     bool request_initial_heat=false;
+    // A real start GET showed the request stable for >= one full slot.
+    // Allows learning after a gap without inventing a previous transition.
+    bool request_initial_stable=false;
     uint8_t request_starts=0,request_stops=0;
     double request_timing_uncertainty_fraction=0; // bounded half-width of request timing evidence
 };
@@ -243,6 +246,15 @@ public:
     // multi-KiB report return temporaries on the FreeRTOS stack.
     void report_into(CalibrationReport& out,int64_t now_utc) const;
     uint32_t revision() const {return revision_;}
+    LearningObservation last_observation() const {return last_observation_;}
+    // Owner task only: exact pre-fit coefficients and previous-mode state
+    // for the local read-only replay journal.
+    void replay_coefficients(double (&thermal)[thermal_n],double (&electric)[electric_n],
+                             int64_t& previous_slot,int& previous_heat) const {
+        for(size_t i=0;i<thermal_n;++i)thermal[i]=thermal_.theta[i];
+        for(size_t i=0;i<electric_n;++i)electric[i]=electric_.theta[i];
+        previous_slot=prev_slot_utc_;previous_heat=prev_heat_;
+    }
     uint32_t samples() const {return samples_;}
     int64_t last_sample_utc() const {return last_sample_utc_;}
     bool calibrated(int64_t now_utc) const {

@@ -45,6 +45,7 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
     rec.defrost_reports=in.defrost_reports;
     rec.config_generation=in.config_generation;
     rec.settings_generation=in.settings_generation;
+    rec.forecast=in.forecast;
     rec.target_c=in.target_c;
     rec.limits=in.limits;
     rec.profile=in.profile;

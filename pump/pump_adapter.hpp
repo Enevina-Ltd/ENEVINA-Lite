@@ -78,6 +78,9 @@ struct PumpRoomState {
     std::optional<double> compressor_hz;
     std::optional<bool> defrosting;
     std::optional<bool> fault;
+    // Monotonic receipt time of a standard CN105 gateway GET. Not a
+    // pump-origin timestamp; used only to integrate request intervals.
+    uint64_t request_observed_ms=0;
 };
 
 struct PumpDescriptor {

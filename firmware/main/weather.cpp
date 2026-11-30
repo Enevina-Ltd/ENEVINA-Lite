@@ -41,7 +41,7 @@ int64_t last_saved_utc=0;
 SemaphoreHandle_t mutex=nullptr;
 bool configured=false;
 double latitude=0,longitude=0;
-uint32_t location_generation=0;
+uint32_t location_generation=0,cache_revision=0;
 TaskHandle_t weather_task=nullptr;
 
 bool parse_location(const char* text,double& lat,double& lon) {
@@ -70,7 +70,7 @@ void load_cache(uint32_t expected_generation,
            valid_weather_cache(*saved,expected_location,time(nullptr))) {
             xSemaphoreTake(mutex,portMAX_DELAY);
             if(expected_generation==location_generation) {
-                cache=*saved;
+                cache=*saved;++cache_revision;
                 last_saved_utc=cache.fetched_utc;
             }
             xSemaphoreGive(mutex);
@@ -280,6 +280,7 @@ void poll_weather(void*) {
                     if(still_current) {
                         const bool changed=!same_weather_points(cache,*next);
                         cache=*next;
+                        if(changed)++cache_revision;
                         must_save=changed || last_saved_utc<=0 ||
                                   now-last_saved_utc>=6*3600;
                         updated=true;
@@ -361,7 +362,7 @@ bool weather_update_location(const char* selected) {
         current_location=enabled?
             normalized_location(new_lat,new_lon):WeatherLocation{};
         configured=enabled;
-        ++location_generation;
+        ++location_generation;++cache_revision;
         cache=WeatherCache{}; // Wrong-location forecast must never be shown.
         last_saved_utc=0;
     }
@@ -394,7 +395,7 @@ WeatherStatus weather_status() {
     const time_t now=time(nullptr);
     if(!mutex || now<=1700000000) return result;
     xSemaphoreTake(mutex,portMAX_DELAY);
-    result.configured=configured;
+    result.configured=configured;result.cache_revision=cache_revision;
     if(configured && valid_weather_cache(cache,current_location,now)) {
         result.points=cache.count;
         result.fetched_utc=cache.fetched_utc;
@@ -414,13 +415,15 @@ WeatherStatus weather_status() {
 }
 
 namespace enevina_firmware {
-size_t future_weather(enevina::OutdoorPoint* output,size_t capacity) {
+size_t future_weather(enevina::OutdoorPoint* output,size_t capacity,
+                      const WeatherStatus* expected) {
     if(!output || !mutex || !capacity) return 0;
     const time_t now=time(nullptr);
     if(now<=1700000000) return 0;
     size_t n=0;
     xSemaphoreTake(mutex,portMAX_DELAY);
-    if(configured && valid_weather_cache(cache,current_location,now) &&
+    if((!expected || expected->cache_revision==cache_revision) &&
+       configured && valid_weather_cache(cache,current_location,now) &&
        cache.fetched_utc>0 && now>=cache.fetched_utc &&
        now-cache.fetched_utc<=6*3600)
         for(size_t i=0;i<cache.count && n<capacity;++i)

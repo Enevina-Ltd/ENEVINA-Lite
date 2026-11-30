@@ -44,6 +44,7 @@ struct PlannerInput {
     HorizonResult* horizon=nullptr;
     size_t min_slots=0; // optional additional caller minimum; physical dwell sets the minimum
     uint32_t mode_generation=0, config_generation=0, settings_generation=0;
+    PlanForecastIdentity forecast{};
     MpcRunControls controls{};
     size_t memory_budget_bytes=3*1024*1024;
 };
