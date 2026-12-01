@@ -40,4 +40,11 @@ class ShortC0ControlTests(unittest.TestCase):
   self.assertIn("const bool fast_read_retry=same_identity",retry)
   self.assertIn("within_window && (unconfirmed_off || poll_missed);",retry)
   self.assertNotIn("control_pending.store(true)",retry)
+ def test_network_budget_deferral_preserves_precommand_learning_receipt(self):
+  worker=SERVICE.split("void cottage_midea_service_worker(void*) {",1)[1]
+  deferred=worker.split("deferred_for_budget=repeat;",1)[1].split("xSemaphoreGive(mutex);",1)[0]
+  self.assertIn("if((action || attempted) && !deferred_for_budget) {",deferred)
+  self.assertIn("last_success.store(0);",deferred)
+  self.assertNotIn("last_success.store(sampled_utc);",deferred.split(
+      "if((action || attempted) && !deferred_for_budget) {",1)[0])
 if __name__=="__main__":unittest.main()

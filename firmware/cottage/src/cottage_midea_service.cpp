@@ -1547,7 +1547,10 @@ void cottage_midea_service_worker(void*) {
             deferred_for_budget=repeat;
         }
         if(connected && selected && ready && within_window && same_identity) {
-            if(action || attempted) {
+            // A requeued action that never acquired the network budget made
+            // no transport observation. Keep the existing timestamp and
+            // bracket until the same pending action is actually tried.
+            if((action || attempted) && !deferred_for_budget) {
                 last_result.store(static_cast<int>(result));
                 if(result==enevina::midea::ReadStatus::Ok) {
                     const auto sample_link=action?expected_link:read_link;
