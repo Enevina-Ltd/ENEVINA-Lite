@@ -1,6 +1,8 @@
 #pragma once
 // Bounded, read-only replay evidence for the actual identifier input.
-// Little-endian binary schema; never used to restore/authorize control.
+// Little-endian binary schema. The owner task may reconstruct short
+// validation only from the local journal with matching checkpoint anchors.
+// The HTTP export remains read-only; there is no remote import path.
 // Exact doubles and pre-update coefficients, not rounded dashboard means.
 #include "cottage/building_identification.hpp"
 #include "cottage/history_persist.hpp"
@@ -112,14 +114,15 @@ inline bool append_learning_trace(FileBackend& file,const LearningTraceRecord& r
 }
 // Export only complete integrity-checked records. No interpolation or replay
 // across gaps. Caller owns the bounded PSRAM output.
-inline bool read_learning_trace(FileBackend& file,LearningTraceRecord* out,size_t cap,size_t& used) {
+inline bool read_learning_trace(FileBackend& file,LearningTraceRecord* out,size_t cap,size_t& used,bool strict=false) {
     used=0;
     if(!file.exists())return true;
     const size_t bytes=file.size(),count=bytes/sizeof(LearningTraceRecord);
-    if(!out || bytes>learning_trace_bytes || count>cap)return false;
+    if(!out || bytes>learning_trace_bytes || count>cap ||
+       (strict && bytes%sizeof(LearningTraceRecord)))return false;
     if(count && !file.read(0,out,count*sizeof(LearningTraceRecord)))return false;
     for(size_t i=0;i<count;++i) {
-        if(!out[i].valid())continue;
+        if(!out[i].valid()) {if(strict){used=0;return false;}continue;}
         if(used!=i)out[used]=out[i];
         ++used;
     }

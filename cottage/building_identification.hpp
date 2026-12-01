@@ -150,6 +150,14 @@ struct HorizonValidationReport {
     int64_t last_end_utc=0;
     HorizonError recent{},heating{},cooling{},mixed{}; // recent 48 endpoints per horizon
 };
+// The selected journal lane is an alternative independent evidence set,
+// not additional independent samples. All original and overlapping replay
+// errors remain guards; their counts never contribute to qualification.
+struct ShortTraceGuard {
+    bool selected=false;
+    unsigned phase=0;
+    HorizonError primary{},all_replay{};
+};
 struct CalibrationReport {
     CalibrationState state=CalibrationState::NoData;
     CalibrationBlock block=CalibrationBlock::TooFewSamples;
@@ -166,6 +174,7 @@ struct CalibrationReport {
     // this boot only, since old images did not retain individual causes.
     std::array<uint32_t,10> observation_counts_this_boot{};
     std::array<HorizonValidationReport,validation_horizon_slots.size()> horizons{};
+    std::array<ShortTraceGuard,2> short_trace{};
     ModelEstimate model{};
 };
 
@@ -217,6 +226,8 @@ struct TrendPoint {
     float open_loop_c=0;      // walk-forward window prediction, NaN if none
 };
 
+struct LearningTraceRecord;
+
 class BuildingIdentifier {
 public:
     static constexpr size_t thermal_n=6, electric_n=4;
@@ -256,6 +267,13 @@ public:
         for(size_t i=0;i<electric_n;++i)electric[i]=electric_.theta[i];
         previous_slot=prev_slot_utc_;previous_heat=prev_heat_;
     }
+    // Reconstruct independent short-window evidence from the controller's
+    // own integrity-checked journal, anchored to the current validation
+    // checkpoint. No external import, model update or accumulated count.
+    // Recompute after a closed slot/restore; missing evidence is harmless.
+    bool refresh_short_trace(uint32_t identity,const LearningTraceRecord* records,
+                             size_t count,int64_t now_utc);
+    void clear_short_trace();
     uint32_t samples() const {return samples_;}
     int64_t last_sample_utc() const {return last_sample_utc_;}
     bool calibrated(int64_t now_utc) const {
@@ -321,6 +339,14 @@ private:
     // heating regimes; selection must not depend on prediction error.
     static void retain_horizon_sample(HorizonState& h,const HorizonSample& sample);
     std::array<HorizonState,validation_horizon_slots.size()> horizons_{};
+    struct ShortTraceLane {
+        HorizonValidationReport evidence{};
+        HorizonError all_replay{};
+        unsigned phase=0;
+    };
+    std::array<ShortTraceLane,2> short_trace_{};
+    uint32_t short_trace_revision_=0;
+    int64_t short_trace_sample_utc_=0;
     double heat_demand(const SlotObservation& o,double indoor_c) const;
     double requested_heat_fraction(const SlotObservation& o,double indoor_c) const;
     void push_trend(int64_t utc, double measured, double one_step, double open_loop);

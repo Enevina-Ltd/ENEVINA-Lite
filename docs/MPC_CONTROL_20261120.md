@@ -466,3 +466,39 @@ vertailuvartissa. Alkuperäisen 16 °C:n ylläpitomallin regressiot ajetaan
 edelleen `cottage_tests`- ja `cottage_closed_loop_tests`-testeissä sen
 omalla käyttöalueella. Asuinlämmön ajot ovat host-simulaatioita.
 Fyysisen pumpun kalibrointi ja mallikohtainen automaattikoe ovat erillisiä.
+
+
+### Sparse-heating short-horizon validation (local pre-fit journal)
+
+The existing thermal model, minimum independent window counts, freshness,
+request provenance, error limits and controller authority are unchanged.
+If the primary short-horizon validation has insufficient HEAT or OFF
+coverage, the optimizer may reconstruct a separate independent evidence set
+from its own bounded local ELR1 journal. The journal's identity, reset epoch,
+revision chain and original frozen-origin coefficients must agree with the
+current model and retained quarter-hour validation endpoints. The maximum
+number of calendar quarters since validation reset bounds which records can
+be reused. Corrupt or mismatched records never enable this path. The HTTP
+replay endpoint remains read-only and there is no remote import path.
+
+The quarter-hour lane retains rare HEAT/OFF observations by recency and
+regime. For one-hour validation, four fixed UTC phases are considered.
+Only one non-overlapping phase is selected by regime coverage and count,
+never by its prediction errors. Two adjacent windows can cover distinct
+quarters of one cycle; they are not reported as distinct heating cycles.
+All overlapping candidate errors and the original primary errors still
+contribute to conservative error gates and directional margins, but their
+counts are not added to independent sample counts. The existing required
+minimum of four heating-containing windows and twelve independent windows
+is unchanged. The alternative is reconstructed at quarter boundaries,
+expires under the existing freshness checks and is revoked on model
+invalidation or a mismatched journal. The ordinary horizon checkpoints and
+learned thermal/electric parameters are not rewritten by reconstruction.
+The API labels the alternative source, UTC phase and diagnostic guard counts.
+
+This is conditional validation using actual recorded request and outdoor
+inputs, not proof of operational weather forecasts, compressor behaviour,
+or measured energy savings. Longer horizons retain their independent
+qualification requirements. If the bounded journal no longer contains
+sufficient evidence, ordinary retained validation or the existing price
+controller is used; evidence is never manufactured to keep MPC active.

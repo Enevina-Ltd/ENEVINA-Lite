@@ -499,6 +499,14 @@ bool history_learning_trace_append(const LearningTraceRecord& record) {
     }
     xSemaphoreGive(guard);return ok;
 }
+bool history_learning_trace_snapshot(LearningTraceRecord* out,size_t cap,size_t& used) {
+    used=0;
+    if(!persistent || !guard || !out || cottage_ota_network_maintenance() ||
+       xSemaphoreTake(guard,pdMS_TO_TICKS(100))!=pdTRUE)return false;
+    const bool ok=!ota_history_frozen && read_learning_trace(learning_trace_file,out,cap,used,true);
+    xSemaphoreGive(guard);
+    return ok;
+}
 void history_learning_trace_http(CottageWebServer& web) {
     web.sendHeader("Cache-Control","no-store");
     if(!persistent || !guard || cottage_ota_network_maintenance()) {

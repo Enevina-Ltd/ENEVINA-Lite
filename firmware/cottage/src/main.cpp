@@ -3484,6 +3484,22 @@ static void optimizer_worker(void*) {
                 else identifier_nvs_failures++;
                 xSemaphoreGive(lock_data);
             }
+            // Restore sparse short-horizon evidence from the same local
+            // pre-fit journal. Bounded PSRAM, read-only, before the actual
+            // planner. Any missing/corrupt/unpaired journal leaves the
+            // original validation path and authority unchanged.
+            if(epoch_known && !ota_installing && id->samples()>=CalibrationLimits::min_samples) {
+                auto* trace=static_cast<LearningTraceRecord*>(heap_caps_malloc(
+                    learning_trace_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+                size_t used=0;
+                if(trace)for(size_t i=0;i<learning_trace_capacity;++i)
+                    new(&trace[i]) LearningTraceRecord{};
+                if(trace && enevina_firmware::history_learning_trace_snapshot(
+                       trace,learning_trace_capacity,used))
+                    id->refresh_short_trace(model_store_identity(identity,model_epoch),trace,used,now);
+                else id->clear_short_trace();
+                if(trace)heap_caps_free(trace);
+            } else id->clear_short_trace();
             // (3) Verified receding horizon: longest priced + forecast run.
             for(size_t i=0;i<pc;i++) aligned[i]={prices[i].start_utc,prices[i].spot_eur_per_kwh};
             if(pc && wc)
@@ -4606,6 +4622,13 @@ static void mpc_endpoint() {
             i?",":"",h.slots*15,h.completed,h.aborted,static_cast<long long>(h.last_end_utc),
             eligible?"true":"false",horizon_windows_needed(h.slots),h.overlapping_this_boot);
         web.streamContent(buf);
+        if(i<cal.short_trace.size() && cal.short_trace[i].selected) {
+            const auto& guard=cal.short_trace[i];
+            snprintf(buf,buf_capacity,",\"evidence_source\":\"LOCAL_PREFIT_JOURNAL\",\"utc_phase\":%u,"
+                "\"primary_windows\":%u,\"all_replay_windows_diagnostic\":%u",
+                guard.phase,guard.primary.count,guard.all_replay.count);
+            web.streamContent(buf);
+        }
         const char* names[]={"recent","heat_request","off_request","mixed"};
         const HorizonError* groups[]={&h.recent,&h.heating,&h.cooling,&h.mixed};
         for(size_t j=0;j<4;++j) {

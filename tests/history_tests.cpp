@@ -940,7 +940,12 @@ static void exact_learning_trace_is_bounded_and_repairs_torn_tail() {
     size_t n=0;CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
     CHECK(n>learning_trace_capacity-16 && n<=learning_trace_capacity);
     CHECK(recovered[n-1].slot_utc==record.slot_utc && recovered[n-1].thermal_before[0]==record.thermal_before[0]);
+    CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n,true));
+    file.data.push_back(0);
+    CHECK(!read_learning_trace(file,recovered.data(),recovered.size(),n,true) && n==0);
+    file.data.pop_back();
     file.data.back()^=1;
+    CHECK(!read_learning_trace(file,recovered.data(),recovered.size(),n,true) && n==0);
     CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
     CHECK(recovered[n-1].slot_utc==record.slot_utc-900);
     // A corrupted interior record must not hide newer intact evidence.

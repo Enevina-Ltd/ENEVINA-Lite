@@ -30,6 +30,8 @@ void history_http(CottageWebServer& web);
 // learning, ordinary history, heat control or an authorized OTA.
 bool history_learning_trace_append(const enevina::cottage::LearningTraceRecord& record);
 void history_learning_trace_http(CottageWebServer& web);
+bool history_learning_trace_snapshot(enevina::cottage::LearningTraceRecord* out,
+                                     size_t cap,size_t& used);
 // Newest event of a kind (persisted across reboots): utc and its 32-bit arg.
 // Nonblocking optional lookup: false also means the history store is busy.
 bool history_last_event(uint8_t kind,uint32_t& utc,uint32_t& arg);

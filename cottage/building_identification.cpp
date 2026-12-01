@@ -1,4 +1,5 @@
 #include "cottage/building_identification.hpp"
+#include "cottage/learning_trace.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -270,6 +271,7 @@ void BuildingIdentifier::abort_horizons() {
 void BuildingIdentifier::clear_horizons() {
     // No full object temporary on the ESP task stack.
     for(auto& h:horizons_)new(&h) HorizonState{};
+    clear_short_trace();
 }
 void BuildingIdentifier::retain_horizon_sample(HorizonState& h,const HorizonSample& sample) {
     // At most a quarter of the existing storage is reserved for each
@@ -307,6 +309,222 @@ void BuildingIdentifier::retain_horizon_sample(HorizonState& h,const HorizonSamp
     h.recent[h.head]=sample;
     h.head=(h.head+1)%horizon_ring;
     h.count=std::min<unsigned>(h.count+1,horizon_ring);
+}
+
+
+namespace identification_detail {
+void accumulate_horizon_error(HorizonError& e,double x,double timing) {
+    ++e.count;e.mae_c+=std::fabs(x);e.rms_c+=x*x;e.bias_c+=x;
+    e.max_abs_c=std::max(e.max_abs_c,std::fabs(x));
+    e.over_c=std::max(e.over_c,x);e.under_c=std::max(e.under_c,-x);
+    e.timing_bound_c=std::max(e.timing_bound_c,timing);
+}
+void finish_horizon_error(HorizonError& e) {
+    if(e.count) {
+        e.mae_c/=e.count;e.rms_c=std::sqrt(e.rms_c/e.count);e.bias_c/=e.count;
+    }
+}
+void finish_horizon_report(HorizonValidationReport& v) {
+    for(auto* e:{&v.recent,&v.heating,&v.cooling,&v.mixed})finish_horizon_error(*e);
+}
+void accumulate_horizon_report(HorizonValidationReport& v,double error,double timing,
+                               uint8_t regime,int64_t end) {
+    ++v.completed;v.last_end_utc=end;
+    accumulate_horizon_error(v.recent,error,timing);
+    auto& group=regime==1?v.heating:regime==2?v.cooling:v.mixed;
+    accumulate_horizon_error(group,error,timing);
+}
+// Prefer sufficient independent samples and coverage of both regimes.
+// Saturate coverage at the existing minimum; never compare residuals.
+unsigned short_coverage(const HorizonValidationReport& v) {
+    const unsigned needed=std::min(4u,horizon_windows_needed(v.slots));
+    return std::min(needed,v.heating.count+v.mixed.count)+
+           std::min(needed,v.cooling.count+v.mixed.count);
+}
+bool better_short_coverage(const HorizonValidationReport& a,const HorizonValidationReport& b) {
+    const auto needed=horizon_windows_needed(a.slots);
+    if(!needed || a.recent.count<needed)return false;
+    return b.recent.count<needed || short_coverage(a)>short_coverage(b) ||
+        (short_coverage(a)==short_coverage(b) && a.recent.count>b.recent.count);
+}
+}
+
+void BuildingIdentifier::clear_short_trace() {
+    for(auto& lane:short_trace_)new(&lane) ShortTraceLane{};
+    short_trace_revision_=0;short_trace_sample_utc_=0;
+}
+
+bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTraceRecord* records,
+                                              size_t count,int64_t now) {
+    clear_short_trace();
+    const auto& anchor=horizons_[0];
+    if(!learning_ok_ || !identity || !records || !count || count>learning_trace_capacity ||
+       !anchor.completed || !anchor.count || anchor.last_end_utc<=0 ||
+       now<anchor.last_end_utc || now-anchor.last_end_utc>2*3600 ||
+       last_sample_utc_<=0 || now<last_sample_utc_ || now-last_sample_utc_>2*3600)
+        return false;
+    // At most one validation endpoint exists per quarter. Thus these
+    // most recent 'completed' calendar quarters cannot predate the last
+    // validation reset, even with missing observations. A revision/identity
+    // break further limits replay. Never resurrect pre-reset evidence.
+    const int64_t earliest=std::max<int64_t>(anchor.last_end_utc-
+        900LL*(static_cast<int64_t>(anchor.completed)-1),
+        now-CalibrationLimits::stale_validation_s);
+    size_t end=count;
+    while(end && records[end-1].slot_utc>last_sample_utc_)--end;
+    if(!end)return false;
+    const auto same_binding=[&](const LearningTraceRecord& r) {
+        return r.valid() && r.identity==identity &&
+            bool(r.flags&(1u<<13))==variable_setpoints_ &&
+            r.revision_after>=r.revision_before &&
+            r.revision_after-r.revision_before==
+                uint32_t(r.reason==static_cast<uint32_t>(LearningObservation::Accepted));
+    };
+    if(!same_binding(records[end-1]) || records[end-1].slot_utc!=last_sample_utc_ ||
+       records[end-1].revision_after!=revision_)return false;
+    size_t begin=end-1;
+    while(begin>0) {
+        const auto& p=records[begin-1];const auto& n=records[begin];
+        if(!same_binding(p) || p.slot_utc+900<earliest ||
+           p.slot_utc>=n.slot_utc || p.revision_after!=n.revision_before)break;
+        --begin;
+    }
+    if(records[begin].slot_utc+900<earliest)return false;
+    const auto replay=[&](size_t i,unsigned length,HorizonSample& sample) {
+        if(i+length>end)return false;
+        const double* t=records[i].thermal_before;
+        for(size_t j=0;j<thermal_n;++j)if(!id_finite(t[j]))return false;
+        if(t[0]<=0 || t[0]>=1)return false;
+        double pred=records[i].indoor_start_c,timing=0;
+        uint8_t regime=0;
+        for(size_t j=i;j<i+length;++j) {
+            const auto& v=records[j];const auto o=v.observation();
+            if(j>i && (v.slot_utc!=records[j-1].slot_utc+900 ||
+                        v.revision_before!=records[j-1].revision_after))return false;
+            if(v.reason!=static_cast<uint32_t>(LearningObservation::Accepted) &&
+               v.reason!=static_cast<uint32_t>(LearningObservation::NumericalReject))return false;
+            if(o.slot_utc+900>anchor.last_end_utc || !o.indoor_valid || !o.outdoor_valid ||
+               !o.heat_valid || !o.in_model_domain || o.defrost_observed ||
+               !id_finite(o.indoor_start_c) || !id_finite(o.indoor_end_c) ||
+               !id_finite(o.outdoor_c) || !id_finite(o.request_timing_uncertainty_fraction) ||
+               o.request_timing_uncertainty_fraction<0 || o.request_timing_uncertainty_fraction>1)
+                return false;
+            const bool multi=o.request_heat_fraction>=0;
+            const double f=o.transition_before_fraction;
+            const bool single=f>0 && f<1;
+            const bool transition=multi || single;
+            const bool contains_heat=o.heat_requested || transition;
+            if(o.indoor_start_c<=-10 || o.indoor_start_c>=40 ||
+               o.indoor_end_c<=-10 || o.indoor_end_c>=40 ||
+               std::fabs(o.indoor_end_c-o.indoor_start_c)>=3 ||
+               o.outdoor_c<-55 || o.outdoor_c>45 ||
+               (!variable_setpoints_ && contains_heat && o.indoor_start_c>15.3))return false;
+            const bool valid_multi=multi && f==-1 && o.request_heat_fraction>0 &&
+                o.request_heat_fraction<1 && o.request_starts+o.request_stops>=2 &&
+                o.request_starts+o.request_stops<=12 &&
+                int(o.request_starts)-int(o.request_stops)==
+                    int(o.heat_requested)-int(o.request_initial_heat);
+            if(multi?!valid_multi:
+                (o.request_heat_fraction!=-1 || (f!=-1 && !single) ||
+                 o.request_starts || o.request_stops))return false;
+            const double frac=multi?o.request_heat_fraction:
+                o.transition_before_fraction<0?(o.heat_requested?1.:0.):
+                (o.heat_requested?1.-o.transition_before_fraction:o.transition_before_fraction);
+            if(!id_finite(frac) || frac<0 || frac>1 ||
+               (variable_setpoints_ && frac>0 &&
+                   (!id_finite(o.setpoint_c) || o.setpoint_c<5 || o.setpoint_c>35)))return false;
+            const bool contiguous=v.previous_slot_utc==v.slot_utc-900 && v.previous_mode()>=0;
+            if(!contiguous && !o.request_initial_stable)return false;
+            const int initial=contiguous?v.previous_mode():int(o.request_initial_heat);
+            const int expected=multi?int(o.request_initial_heat):
+                single?int(!o.heat_requested):int(o.heat_requested);
+            if((o.request_initial_stable && (int(o.request_initial_heat)!=expected ||
+                  (contiguous && initial!=int(o.request_initial_heat)))) ||
+               (transition && initial!=expected))return false;
+            const unsigned starts=multi?o.request_starts:unsigned(o.heat_requested && initial==0);
+            const unsigned stops=multi?o.request_stops:unsigned(!o.heat_requested && initial==1);
+            regime|=frac>0?1:0;regime|=frac<1?2:0;
+            const double to=o.outdoor_c,u=requested_heat_fraction(o,pred);
+            timing=std::fabs(t[0])*timing+std::fabs(t[1]+t[2]*to)*o.request_timing_uncertainty_fraction;
+            pred=to+t[0]*(pred-to)+t[1]*u+t[2]*u*to+
+                t[3]*starts*heat_demand(o,pred)+t[4]*stops+t[5];
+            if(!id_finite(pred) || std::fabs(pred)>1000 || !id_finite(timing) || timing>1000)return false;
+        }
+        const auto& last=records[i+length-1];
+        sample={static_cast<float>(pred-last.indoor_end_c),static_cast<float>(timing),
+                last.slot_utc+900,regime};
+        return id_finite(sample.error);
+    };
+    // A recorded eligible observation must be reproducible; don't
+    // silently drop an inconsistent accepted/rejected-fit observation.
+    for(size_t i=begin;i<end;++i) {
+        const auto& v=records[i];
+        if(v.slot_utc+900>anchor.last_end_utc)continue;
+        if(v.reason==static_cast<uint32_t>(LearningObservation::Accepted) ||
+           v.reason==static_cast<uint32_t>(LearningObservation::NumericalReject)) {
+            HorizonSample x{};if(!replay(i,1,x))return false;
+        }
+    }
+    // Match every primary endpoint covered by this journal suffix. This
+    // also catches changed model semantics, missing/corrupt observations,
+    // fabricated replay or a journal from an unrelated checkpoint.
+    unsigned matched=0;
+    for(unsigned j=0;j<anchor.count;++j) {
+        const auto& a=anchor.recent[j];
+        if(a.end_utc<records[begin].slot_utc+900)continue;
+        bool found=false;
+        for(size_t i=begin;i<end;++i) {
+            if(records[i].slot_utc+900!=a.end_utc)continue;
+            HorizonSample x{};
+            found=replay(i,1,x) && x.regime==a.regime &&
+                std::fabs(x.error-a.error)<=0.00002f &&
+                std::fabs(x.timing_bound-a.timing_bound)<=0.00002f;
+            break;
+        }
+        if(!found)return false;
+        ++matched;
+    }
+    if(matched<std::min(12u,anchor.count))return false;
+    // One-quarter lane: retain up to twelve most recent endpoints of each
+    // regime and fill remaining places by recency, independent of error.
+    std::array<uint8_t,learning_trace_capacity> selected{};
+    unsigned heat=0,off=0,kept=0;
+    for(size_t i=end;i>begin;) {
+        --i;HorizonSample x{};if(!replay(i,1,x))continue;
+        const bool reserve=((x.regime&1) && heat<horizon_ring/4) ||
+                           ((x.regime&2) && off<horizon_ring/4);
+        heat+=unsigned((x.regime&1)!=0);off+=unsigned((x.regime&2)!=0);
+        if(reserve){selected[i]=1;++kept;}
+    }
+    for(size_t i=end;i>begin && kept<horizon_ring;) {
+        --i;HorizonSample x{};
+        if(!selected[i] && replay(i,1,x)){selected[i]=1;++kept;}
+    }
+    auto& quarter=short_trace_[0];quarter.evidence.slots=1;
+    for(size_t i=begin;i<end;++i) {
+        HorizonSample x{};if(!replay(i,1,x))continue;
+        accumulate_horizon_error(quarter.all_replay,x.error,x.timing_bound);
+        if(selected[i])accumulate_horizon_report(quarter.evidence,x.error,x.timing_bound,x.regime,x.end_utc);
+    }
+    finish_horizon_report(quarter.evidence);finish_horizon_error(quarter.all_replay);
+    // Four fixed UTC phases of disjoint one-hour windows. Select by
+    // coverage/count only. Every overlapping candidate contributes to a
+    // separate conservative error guard, not the independent sample count.
+    auto& hour=short_trace_[1];
+    for(unsigned phase=0;phase<4;++phase) {
+        HorizonValidationReport lane{};lane.slots=4;
+        for(size_t i=begin;i+4<=end;++i) {
+            if((records[i].slot_utc/900)%4!=phase)continue;
+            HorizonSample x{};if(!replay(i,4,x))continue;
+            accumulate_horizon_report(lane,x.error,x.timing_bound,x.regime,x.end_utc);
+            accumulate_horizon_error(hour.all_replay,x.error,x.timing_bound);
+        }
+        finish_horizon_report(lane);
+        if(better_short_coverage(lane,hour.evidence)) {hour.evidence=lane;hour.phase=phase;}
+    }
+    finish_horizon_error(hour.all_replay);
+    short_trace_revision_=revision_;short_trace_sample_utc_=last_sample_utc_;
+    return true;
 }
 
 void BuildingIdentifier::horizon_step(const SlotObservation& o,unsigned starts,unsigned stops) {
@@ -686,22 +904,33 @@ void BuildingIdentifier::report_into(CalibrationReport& r,int64_t now_utc) const
         v.slots=validation_horizon_slots[i];
         v.completed=h.completed;v.aborted=h.aborted;v.last_end_utc=h.last_end_utc;
         v.overlapping_this_boot=h.overlapping_this_boot;
-        const auto accumulate=[](HorizonError& e,double x) {
-            ++e.count;e.mae_c+=std::fabs(x);e.rms_c+=x*x;e.bias_c+=x;
-            e.max_abs_c=std::max(e.max_abs_c,std::fabs(x));
-            e.over_c=std::max(e.over_c,x);e.under_c=std::max(e.under_c,-x);
-        };
         for(unsigned j=0;j<h.count;++j) {
             const auto& x=h.recent[j];
             if(now_utc>0 && (now_utc<x.end_utc || now_utc-x.end_utc>CalibrationLimits::stale_validation_s))continue;
-            accumulate(v.recent,x.error);
+            accumulate_horizon_error(v.recent,x.error,x.timing_bound);
             auto& group=x.regime==1?v.heating:x.regime==2?v.cooling:v.mixed;
-            accumulate(group,x.error);
-            v.recent.timing_bound_c=std::max(v.recent.timing_bound_c,double(x.timing_bound));
-            group.timing_bound_c=std::max(group.timing_bound_c,double(x.timing_bound));
+            accumulate_horizon_error(group,x.error,x.timing_bound);
         }
-        for(auto* e:{&v.recent,&v.heating,&v.cooling,&v.mixed})if(e->count) {
-            e->mae_c/=e->count;e->rms_c=std::sqrt(e->rms_c/e->count);e->bias_c/=e->count;
+        finish_horizon_report(v);
+        if(i<short_trace_.size() && short_trace_revision_==revision_ &&
+           short_trace_sample_utc_==last_sample_utc_ && last_sample_utc_>0 &&
+           now_utc>=last_sample_utc_ && now_utc-last_sample_utc_<=2*3600) {
+            const auto& lane=short_trace_[i];
+            // Prefer a complete alternative with more missing-regime
+            // coverage. Never replace a complete primary on error/accuracy.
+            const auto required=std::min(4u,horizon_windows_needed(v.slots));
+            if((v.heating.count+v.mixed.count<required ||
+                v.cooling.count+v.mixed.count<required ||
+                v.recent.count<horizon_windows_needed(v.slots)) &&
+                better_short_coverage(lane.evidence,v) &&
+                lane.evidence.slots==v.slots &&
+                now_utc>=lane.evidence.last_end_utc &&
+                now_utc-lane.evidence.last_end_utc<=(v.slots==1?2*3600:6*3600)) {
+                auto& guard=r.short_trace[i];guard.selected=true;guard.phase=lane.phase;
+                guard.primary=v.recent;guard.all_replay=lane.all_replay;
+                const auto aborted=v.aborted,overlap=v.overlapping_this_boot;
+                v=lane.evidence;v.aborted=aborted;v.overlapping_this_boot=overlap;
+            }
         }
     }
     const uint32_t k=std::min<uint32_t>(ring_count_,CalibrationLimits::windows_needed);
@@ -735,6 +964,25 @@ unsigned horizon_windows_needed(unsigned slots) {
     return slots<=16?12:std::max(3u,(192u+slots-1)/slots);
 }
 
+
+namespace identification_detail {
+bool horizon_error_ok(const HorizonError& e) {
+    return id_finite(e.rms_c) && id_finite(e.bias_c) && id_finite(e.max_abs_c) &&
+        id_finite(e.over_c) && id_finite(e.under_c) && e.over_c>=0 && e.under_c>=0 &&
+        id_finite(e.timing_bound_c) && e.timing_bound_c>=0 &&
+        e.rms_c>=0 && e.max_abs_c>=0 &&
+        e.rms_c<=CalibrationLimits::max_validation_rms_c &&
+        std::fabs(e.bias_c)<=CalibrationLimits::max_validation_bias_c &&
+        e.max_abs_c<=CalibrationLimits::max_validation_abs_c;
+}
+void expand_horizon_margin(const HorizonError& e,double& lower,double& upper) {
+    if(!e.count)return;
+    const double sigma=std::sqrt(std::max(0.,e.rms_c*e.rms_c-e.bias_c*e.bias_c));
+    lower=std::max({lower,e.over_c,e.bias_c+2*sigma,e.timing_bound_c});
+    upper=std::max({upper,e.under_c,-e.bias_c+2*sigma,e.timing_bound_c});
+}
+}
+
 HorizonQualification qualify_horizon(const CalibrationReport& r,int64_t now,size_t requested) {
     HorizonQualification out{};
     if(r.state==CalibrationState::NoData || r.state==CalibrationState::Learning ||
@@ -754,19 +1002,16 @@ HorizonQualification qualify_horizon(const CalibrationReport& r,int64_t now,size
            now-h.last_end_utc>(slots==1?2*3600:std::max<int64_t>(6*3600,2*900LL*slots)) ||
            h.heating.count+h.mixed.count<regimes ||
            h.cooling.count+h.mixed.count<regimes ||
-           !id_finite(e.rms_c) || !id_finite(e.bias_c) || !id_finite(e.max_abs_c) ||
-           !id_finite(e.over_c) || !id_finite(e.under_c) || e.over_c<0 || e.under_c<0 ||
-           !id_finite(e.timing_bound_c) || e.timing_bound_c<0 ||
-           e.rms_c<0 || e.max_abs_c<0 ||
-           e.rms_c>CalibrationLimits::max_validation_rms_c ||
-           std::fabs(e.bias_c)>CalibrationLimits::max_validation_bias_c ||
-           e.max_abs_c>CalibrationLimits::max_validation_abs_c)break;
-        // Preserve the actual sign of observed errors. A positive residual
-        // is a risk at the lower comfort boundary, a negative residual at
-        // the upper boundary. Not a fixed bias correction.
-        const double sigma=std::sqrt(std::max(0.,e.rms_c*e.rms_c-e.bias_c*e.bias_c));
-        lower=std::max({lower,e.over_c,e.bias_c+2*sigma,e.timing_bound_c});
-        upper=std::max({upper,e.under_c,-e.bias_c+2*sigma,e.timing_bound_c});
+           !horizon_error_ok(e))break;
+        if(i<r.short_trace.size() && r.short_trace[i].selected) {
+            const auto& g=r.short_trace[i];
+            if(!g.all_replay.count || !horizon_error_ok(g.all_replay) ||
+               (g.primary.count && !horizon_error_ok(g.primary)))break;
+            expand_horizon_margin(g.primary,lower,upper);
+            expand_horizon_margin(g.all_replay,lower,upper);
+        }
+        // Every preserved error contributes to the robust envelope.
+        expand_horizon_margin(e,lower,upper);
         out={static_cast<unsigned>(std::min<size_t>(requested,slots)),std::max(lower,upper),lower,upper};
         if(slots>=requested)break;
     }
