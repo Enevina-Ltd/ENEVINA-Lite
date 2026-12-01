@@ -518,8 +518,15 @@ void history_learning_trace_http(CottageWebServer& web) {
         web.send(ok?204:503,"text/plain",ok?"":"Learning replay busy");return;
     }
     web.sendHeader("X-Enevina-Replay-Schema","1");
-    auto* bytes=reinterpret_cast<uint8_t*>(out);
-    web.deferAsset("application/octet-stream",bytes,used*sizeof(*out),bytes);
+    // All GET /api/ responses use the bounded API capture path. Moving
+    // the socket to the dashboard asset sender here would transmit the
+    // binary body without its captured HTTP header. Copy the complete
+    // fixed-length response into the existing API slot instead.
+    const size_t bytes=used*sizeof(*out);
+    web.setContentLength(bytes);
+    web.send(200,"application/octet-stream","");
+    web.streamContent(reinterpret_cast<const char*>(out),bytes);
+    heap_caps_free(out);
 }
 
 void history_http(CottageWebServer& web) {
