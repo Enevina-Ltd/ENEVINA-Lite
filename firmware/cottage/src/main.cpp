@@ -3501,6 +3501,7 @@ static void optimizer_worker(void*) {
             PlannerInput pi{};
             pi.now_utc=now;pi.identifier=id;
             pi.meter_pump_only=meter_id!=0;
+            pi.require_pump_energy_model=midea && pi.meter_pump_only;
             pi.meter_incremental=shared_id!=0 && baseload_current(base,shared_id,now);
             pi.currency_scale=currency_limit_scale(ms.currency);
             pi.heating_allowed=heating_allowed;pi.target_valid=heating_allowed;

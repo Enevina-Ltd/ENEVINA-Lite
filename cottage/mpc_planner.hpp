@@ -22,6 +22,7 @@ struct PlannerInput {
     const BuildingIdentifier* identifier=nullptr;
     bool meter_pump_only=false;      // CURRENT owner confirmation
     bool meter_incremental=false;    // CURRENT qualified shared-meter OFF baseline
+    bool require_pump_energy_model=false; // use price control until pump-only kWh are qualified
     double currency_scale=1.0;
     bool heating_allowed=false;      // user mode permits heat
     bool low_temperature_cycle=false; // scoped below-minimum CN105 maintenance

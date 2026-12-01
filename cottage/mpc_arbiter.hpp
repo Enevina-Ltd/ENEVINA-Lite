@@ -22,7 +22,8 @@ enum class MpcFallback : uint8_t {
     HorizonTooShort, PumpStateUnknown, TemperatureStale, SolverFailed,
     SolverTimeout, PlanStale, PlanInputsChanged, BelowComfortFloor,
     AboveComfortCeiling, ResourceLimit, SyntheticModelOnly, ComfortLimitsInvalid, DefrostHold,
-    LowTargetReached, LowTemperatureBand, MaintenanceElectricLearning, TimedActuationUnavailable
+    LowTargetReached, LowTemperatureBand, MaintenanceElectricLearning, TimedActuationUnavailable,
+    PumpElectricLearning
 };
 
 // Exact revisions of the forecast inputs used for this decision.
@@ -334,7 +335,8 @@ inline ArbiterOutput arbitrate(const ArbiterInput& in) {
     if(invalid!=MpcFallback::None) {
         out.fallback=invalid;
         out.mpc_state=(invalid==MpcFallback::ModelLearning ||
-                       invalid==MpcFallback::ModelValidating)?
+                       invalid==MpcFallback::ModelValidating ||
+                       invalid==MpcFallback::PumpElectricLearning)?
             MpcRunState::Calibrating:MpcRunState::Fallback;
         return out;
     }
@@ -415,6 +417,7 @@ inline const char* mpc_fallback_name(MpcFallback f) {
     case MpcFallback::LowTargetReached:return "LOW_TARGET_REACHED";
     case MpcFallback::LowTemperatureBand:return "LOW_TEMPERATURE_BAND";
     case MpcFallback::MaintenanceElectricLearning:return "MAINTENANCE_ELECTRIC_LEARNING";
+    case MpcFallback::PumpElectricLearning:return "PUMP_ELECTRIC_LEARNING";
     case MpcFallback::TimedActuationUnavailable:return "TIMED_ACTUATION_UNAVAILABLE";
     }
     return "UNKNOWN";

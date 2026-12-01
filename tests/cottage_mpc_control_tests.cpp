@@ -533,6 +533,16 @@ void test_planner() {
     {   // Plan bound to its slot: a horizon from another slot is refused.
         auto hz=fresh();auto pi=planner_input(id,hz,now0+900);
         CHECK(!plan_mpc(pi,nullptr).record.has_plan); }
+    {   auto hz=fresh();auto pi=planner_input(id,hz,now0);
+        pi.meter_pump_only=true;pi.require_pump_energy_model=true;
+        const auto unmetered=plan_mpc(pi,nullptr);
+        CHECK(!unmetered.record.has_plan && !unmetered.energy_in_kwh);
+        CHECK(unmetered.record.planning_fallback==MpcFallback::PumpElectricLearning);
+        auto live=base_input();live.plan=unmetered.record;
+        const auto fallback=arbitrate(live);
+        CHECK(fallback.source==ProposalSource::PriceControl);
+        CHECK(fallback.mpc_state==MpcRunState::Calibrating);
+    }
     {   const BuildingIdentifier metered=trained(true);
         auto hz=fresh();auto pi=planner_input(metered,hz,now0);pi.meter_pump_only=true;
         std::vector<PlanRow> rows(max_horizon_slots);
@@ -541,7 +551,11 @@ void test_planner() {
         CHECK(std::isfinite(o.energy_kwh) && o.energy_kwh>0 && std::isfinite(o.cost));
         // Withdrawn confirmation: no kWh/currency claims.
         pi.meter_pump_only=false;auto hz2=fresh();pi.horizon=&hz2;
-        CHECK(!plan_mpc(pi,nullptr).energy_in_kwh); }
+        CHECK(!plan_mpc(pi,nullptr).energy_in_kwh);
+        pi.require_pump_energy_model=true;hz2=fresh();
+        CHECK(plan_mpc(pi,nullptr).record.planning_fallback==MpcFallback::PumpElectricLearning);
+        pi.meter_pump_only=true;hz2=fresh();
+        CHECK(plan_mpc(pi,nullptr).record.has_plan); }
 }
 
 void test_terminal_stock_value_is_bounded_and_not_billed() {

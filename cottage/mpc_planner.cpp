@@ -152,6 +152,8 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
             return no_plan(MpcFallback::SolverFailed);
         if(error==ModelBuildError::None) {
             if(rec.maintenance_storage && !kwh)return no_plan(MpcFallback::MaintenanceElectricLearning);
+            if(in.require_pump_energy_model && (!kwh || !in.meter_pump_only || m.electric_incremental))
+                return no_plan(MpcFallback::PumpElectricLearning);
             controls.evaluate_first_quarter_switches=in.controls.evaluate_first_quarter_switches && kwh;
             const double gain_kw=std::clamp(m.gain_rise_k*p.loss_kw_per_c,-29.0,29.0);
             bool envelope_ok=true;
