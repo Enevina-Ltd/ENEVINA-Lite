@@ -10,14 +10,20 @@ enum class MpcStatus : uint8_t {
     Ok, InvalidInput, UnsafeStart, Infeasible, ResourceLimit, ReplayFailed,
     Timeout, Cancelled
 };
+struct FirstQuarterSwitch {
+    unsigned minute=0; // 0 means the first request lasts the whole quarter
+    double next_setpoint_c=0;
+};
 struct MpcResult {
     MpcStatus status=MpcStatus::InvalidInput;
     size_t count=0;
     double cost_eur=0;
+    double control_penalty=0;
     double electric_kwh=0;
     double minimum_c=0;
     double final_c=0;
     unsigned starts=0;
+    FirstQuarterSwitch within_first_quarter{};
     // Legacy heat flags for callers of the original fixed-setpoint mode.
     std::array<uint8_t,max_horizon_slots> heat_16_c{};
     std::array<uint16_t,max_horizon_slots> setpoint_c100{}; // zero: OFF
@@ -54,7 +60,14 @@ struct MpcRunControls {
     void* (*workspace_alloc)(size_t,void*)=nullptr;
     void (*workspace_free)(void*,void*)=nullptr;
     void* workspace_context=nullptr;
+    // Opt in for a trial with minute-level actuator timing and an
+    // energy model. The regular quarter solver is also the comparator.
+    bool evaluate_first_quarter_switches=false;
 };
+// Exact replay of the selected quarter model, including its optional phase
+// switch. The remaining horizon is replayed with advance_setpoint().
+Step replay_first_quarter(const Parameters& p,const State& initial,const Period& period,
+                         double target,FirstQuarterSwitch timing);
 MpcResult optimize(const Parameters& p, const State& initial,
     const Period* periods, size_t count, size_t memory_budget_bytes=3*1024*1024,
     const MpcRunControls& controls={});

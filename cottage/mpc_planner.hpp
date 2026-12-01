@@ -58,6 +58,7 @@ struct PlanRow {
     double energy_kwh=0;     // NaN unless a qualified direct or incremental electric model calibrated it
     double cost=0;           // NaN likewise
     double setpoint_c=0;     // chosen by the model, zero for OFF
+    FirstQuarterSwitch within_slot{};
 };
 
 struct PlannerOutput {

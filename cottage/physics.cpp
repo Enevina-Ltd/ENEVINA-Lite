@@ -33,10 +33,8 @@ bool valid(const Parameters& p) {
         finite(p.thermostat_band_c) && p.thermostat_band_c>=0.1 &&
         p.thermostat_band_c<=5.0 &&
         finite(p.switching_penalty_eur) && p.switching_penalty_eur >= 0 &&
-        p.min_heat_minutes >= slot_minutes && p.min_off_minutes >= slot_minutes &&
+        p.min_heat_minutes > 0 && p.min_off_minutes > 0 &&
         p.min_heat_minutes <= 480 && p.min_off_minutes <= 480 &&
-        p.min_heat_minutes % slot_minutes == 0 &&
-        p.min_off_minutes % slot_minutes == 0 &&
         finite(p.currency_limit_scale) && p.currency_limit_scale >= 1 &&
         p.currency_limit_scale <= 12 &&
         finite(p.stop_afterheat_kwh) && p.stop_afterheat_kwh >= 0 &&
