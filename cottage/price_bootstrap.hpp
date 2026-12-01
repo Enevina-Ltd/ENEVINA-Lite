@@ -112,6 +112,8 @@ struct BootstrapDecision {
     // Physical commands NEVER originate in this model-free module.
     bool executable=false;
     uint32_t cycle_trial_revision=0;
+    int64_t timed_switch_utc=0; // zero for ordinary proposals
+    int64_t timed_plan_computed_utc=0;
     bool low_temperature_cycle=false; // scoped live room-maintenance policy
     bool below_native_minimum_cycle=false;
     bool maintenance_storage=false;

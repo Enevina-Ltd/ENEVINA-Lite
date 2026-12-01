@@ -63,6 +63,8 @@ struct MpcRunControls {
     // Opt in for a trial with minute-level actuator timing and an
     // energy model. The regular quarter solver is also the comparator.
     bool evaluate_first_quarter_switches=false;
+    // The live schedule holds the measured request until its one timed change.
+    bool hold_initial_first_quarter_request=false;
 };
 // Exact replay of the selected quarter model, including its optional phase
 // switch. The remaining horizon is replayed with advance_setpoint().

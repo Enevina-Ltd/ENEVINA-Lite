@@ -762,7 +762,8 @@ enevina::cottage::ControlBlock cottage_midea_submit_automatic(
         if(control_request_error(observed,patch))return ControlBlock::UnsupportedCommand;
         const AutomaticWriteContext context{authorization_generation,config_generation,
             site_generation,observed.power,observed.mode,observed.setpoint_c,
-            proposed.action,proposed.heat_setpoint_c};
+            proposed.action,proposed.heat_setpoint_c,
+            proposed.timed_switch_utc,proposed.timed_plan_computed_utc};
         queue_locked(patch,now,current.link_generation,current.endpoint_generation,&context);
         return ControlBlock::Ready;
     };

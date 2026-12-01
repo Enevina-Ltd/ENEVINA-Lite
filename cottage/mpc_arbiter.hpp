@@ -62,6 +62,8 @@ struct MpcPlanRecord {
     ComfortLimits limits{};   // owner's hard limits the band was built from
     size_t count=0;
     FirstQuarterSwitch within_first_quarter{};
+    uint64_t computed_monotonic_ms=0;
+    uint32_t pump_endpoint_generation=0,pump_link_generation=0,pump_config_generation=0;
 };
 
 struct ArbiterInput {
@@ -90,6 +92,10 @@ struct ArbiterInput {
     // The pump readback confirmed THIS plan's first decision in its own slot
     // (set by the control path only after a matching readback).
     bool own_transition_confirmed=false;
+    bool timed_actuation_ready=false;
+    uint64_t monotonic_ms=0;
+    uint32_t pump_endpoint_generation=0,pump_link_generation=0,pump_config_generation=0;
+    int64_t automatic_queued_utc=0,automatic_confirmed_utc=0;
     BootstrapDecision bootstrap{};  // the existing price/thermostat decision
     bool native_fallback_allowed=false; // owner-approved, scoped CN105 Hold policy
     double native_fallback_target_c=0;
@@ -134,6 +140,23 @@ inline void apply_mpc_profile(ComfortBand& band,OptimizationProfile profile) {
 // shown as valid (Codex P2, PR #63). Order: calibration, the user's mode,
 // sensor freshness, the plan's own structure/age/inputs, the owner's hard
 // limits and finally the measured room against the band the plan protects.
+constexpr int64_t timed_request_window_s=30;
+inline int64_t planned_switch_utc(const MpcPlanRecord& p) {
+    return p.within_first_quarter.minute?
+        p.first_utc+60*p.within_first_quarter.minute:0;
+}
+inline bool timed_request_confirmed(const ArbiterInput& in) {
+    const auto& p=in.plan;
+    const auto due=planned_switch_utc(p);
+    const auto target=p.within_first_quarter.next_setpoint_c;
+    return due && in.now_utc>=due && in.mode_generation-p.mode_generation==1 &&
+        in.automatic_queued_utc>=due && in.automatic_queued_utc<due+timed_request_window_s &&
+        in.automatic_confirmed_utc>=in.automatic_queued_utc &&
+        in.automatic_confirmed_utc<=in.now_utc &&
+        in.automatic_confirmed_utc<p.first_utc+900 &&
+        in.pump_heat==(target>0) &&
+        (!in.pump_heat || std::fabs(in.pump_setpoint_c-target)<=0.001);
+}
 inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(in.pump_defrost_hold && in.pump_heat)return MpcFallback::DefrostHold;
     if(!in.temperature_fresh || !std::isfinite(in.indoor_c))
@@ -152,8 +175,9 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(!p.has_plan) return p.planning_fallback==MpcFallback::None?
         MpcFallback::SolverFailed:p.planning_fallback;
     if(p.status!=MpcStatus::Ok || p.count==0) return fallback_for_status(p.status);
-    // A timed preview must not be sent as an ordinary full-slot command.
-    if(p.within_first_quarter.minute)return MpcFallback::TimedActuationUnavailable;
+    const auto due=planned_switch_utc(p);
+    const bool timed=due!=0;
+    if(timed && !in.timed_actuation_ready)return MpcFallback::TimedActuationUnavailable;
     if(p.count>in.validated_slots || p.model_revision!=in.model_revision)
         return MpcFallback::ModelValidating;
     // Never use a stale plan: only inside the slot it was computed for.
@@ -167,10 +191,34 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(p.forecast.bound && (!in.forecast_current || !(p.forecast==in.forecast)))
         return MpcFallback::PlanInputsChanged;
     if(!in.pump_state_known) return MpcFallback::PumpStateUnknown;
+    const bool after_switch=timed && in.now_utc>=due;
+    const double next_target=p.within_first_quarter.next_setpoint_c;
+    const bool want_heat=after_switch?next_target>0:p.first_heat;
+    const double target=after_switch?next_target:p.first_setpoint_c;
     if(in.bootstrap.reason==BootstrapReason::PumpCapabilitiesUnknown ||
-       (p.first_heat && !in.pump_limits.accepts(p.first_setpoint_c)) ||
-       (!p.first_heat && !in.pump_limits.off))
+       (want_heat && !in.pump_limits.accepts(target)) ||
+       (!want_heat && !in.pump_limits.off))
         return MpcFallback::PumpStateUnknown;
+    if(timed) {
+        if(p.within_first_quarter.minute>=slot_minutes || p.computed_utc>=due ||
+           !std::isfinite(next_target) || next_target<0 ||
+           p.first_heat!=p.initial_heat || p.first_heat==(next_target>0) ||
+           (p.first_heat && std::fabs(p.first_setpoint_c-p.initial_setpoint_c)>0.001) ||
+           p.pump_endpoint_generation!=in.pump_endpoint_generation ||
+           p.pump_link_generation!=in.pump_link_generation ||
+           p.pump_config_generation!=in.pump_config_generation)
+            return MpcFallback::PlanInputsChanged;
+        if(!p.computed_monotonic_ms || in.monotonic_ms<p.computed_monotonic_ms ||
+           std::fabs(double(in.monotonic_ms-p.computed_monotonic_ms)/1000.0-
+                      double(in.now_utc-p.computed_utc))>3)
+            return MpcFallback::PlanStale;
+        if(!timed_request_confirmed(in)) {
+            if(in.mode_generation!=p.mode_generation || in.pump_heat!=p.initial_heat ||
+               (p.initial_heat && std::fabs(in.pump_setpoint_c-p.initial_setpoint_c)>0.001))
+                return MpcFallback::PlanInputsChanged;
+            if(in.now_utc>=due+timed_request_window_s)return MpcFallback::PlanStale;
+        }
+    }
     if(p.low_temperature_cycle!=
        (in.pump_gateway_request && low_temperature_cycle(in.bootstrap)) ||
        p.maintenance_storage!=(p.low_temperature_cycle && in.bootstrap.maintenance_storage))
@@ -205,8 +253,8 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
         std::fabs(in.pump_setpoint_c-p.first_setpoint_c)<=0.001;
     const bool own_transition=delta==1 && expects_transition &&
         in.own_transition_confirmed && in.pump_heat==p.first_heat && at_first_setpoint;
-    if(delta!=0 && !own_transition) return MpcFallback::PlanInputsChanged;
-    if(p.variable_setpoints && !own_transition && in.pump_heat &&
+    if(!timed && delta!=0 && !own_transition) return MpcFallback::PlanInputsChanged;
+    if(!timed && p.variable_setpoints && !own_transition && in.pump_heat &&
        !(std::fabs(in.pump_setpoint_c-p.initial_setpoint_c)<=0.001))
         return MpcFallback::PlanInputsChanged;
     if(!(in.bootstrap.requested_room_c>0) ||
@@ -214,7 +262,7 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
         return MpcFallback::PlanInputsChanged;
     // A pump state other than the planned start state or the plan's own
     // first decision means an external change (remote, manual): re-plan.
-    if(in.pump_heat!=p.initial_heat && in.pump_heat!=p.first_heat)
+    if(!timed && in.pump_heat!=p.initial_heat && in.pump_heat!=p.first_heat)
         return MpcFallback::PlanInputsChanged;
     // The owner's hard comfort limits. Malformed or contradictory limits: no
     // MPC (the existing controller takes over); changed limits revoke the plan.
@@ -230,9 +278,9 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     // it the model is wrong right now and the existing controller (which
     // heats at/below its lower edge and stops at/above its upper edge) acts.
     // No tolerance beyond the owner's limit.
-    if(!p.first_heat && in.indoor_c<=band.lower_c)
+    if(!want_heat && in.indoor_c<=band.lower_c)
         return MpcFallback::BelowComfortFloor;
-    if(p.first_heat && in.indoor_c>=band.upper_c)
+    if(want_heat && in.indoor_c>=band.upper_c)
         return MpcFallback::AboveComfortCeiling;
     return MpcFallback::None;
 }
@@ -298,9 +346,19 @@ inline ArbiterOutput arbitrate(const ArbiterInput& in) {
     d.maintenance_ceiling_c=p.maintenance_storage?p.band.upper_c:0;
     d.price_data_valid=true;
     d.executable=false;
-    if(p.first_heat) {
+    const auto due=planned_switch_utc(p);
+    const bool switched=due && in.now_utc>=due;
+    if(due) {
+        d.timed_switch_utc=due;
+        d.timed_plan_computed_utc=p.computed_utc;
+    }
+    const double setpoint=switched?p.within_first_quarter.next_setpoint_c:
+        p.first_heat?p.first_setpoint_c:0;
+    if(due && !switched) {
+        d.action=BootstrapAction::Hold;
+    } else if(setpoint>0) {
         d.action=BootstrapAction::HeatSetpoint;
-        d.heat_setpoint_c=p.first_setpoint_c;
+        d.heat_setpoint_c=setpoint;
         d.reason=BootstrapReason::TemperatureLow; // internal; not displayed
     } else {
         d.action=BootstrapAction::Off;

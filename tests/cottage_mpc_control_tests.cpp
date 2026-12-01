@@ -622,6 +622,67 @@ void test_equal_price_tie_keeps_existing_off_request() {
     CHECK(r.status==MpcStatus::Ok && r.starts==0);
     CHECK(r.cost_eur==0 && r.final_c>=controls.terminal_min_c);
 }
+void test_timed_midea_dispatch_phases_and_receipt() {
+    auto in=base_input();
+    in.plan=good_plan(false);
+    in.plan.within_first_quarter={7,16};
+    in.plan.computed_monotonic_ms=100000;
+    in.plan.pump_endpoint_generation=4;
+    in.plan.pump_link_generation=2;
+    in.plan.pump_config_generation=3;
+    in.pump_endpoint_generation=4;
+    in.pump_link_generation=2;
+    in.pump_config_generation=3;
+    in.timed_actuation_ready=true;
+    const auto due=now0+420;
+    const auto tick=[&](int64_t utc) {
+        in.now_utc=utc;
+        in.monotonic_ms=100000+(utc-in.plan.computed_utc)*1000;
+        return arbitrate(in);
+    };
+    CHECK(tick(due-1).proposal.action==BootstrapAction::Hold);
+    const auto dispatched=tick(due);
+    CHECK(dispatched.source==ProposalSource::Mpc);
+    CHECK(dispatched.proposal.action==BootstrapAction::HeatSetpoint);
+    CHECK(dispatched.proposal.heat_setpoint_c==16 && dispatched.proposal.timed_switch_utc==due);
+    CHECK(dispatched.proposal.timed_plan_computed_utc==in.plan.computed_utc);
+    CHECK(tick(due+30).fallback==MpcFallback::PlanStale);
+    in.pump_heat=true;
+    in.pump_setpoint_c=16;
+    ++in.mode_generation;
+    CHECK(tick(due+11).fallback==MpcFallback::PlanInputsChanged);
+    in.automatic_queued_utc=due;
+    in.automatic_confirmed_utc=due+10;
+    CHECK(tick(due+31).source==ProposalSource::Mpc);
+    CHECK(timed_request_confirmed(in));
+    in.pump_link_generation++;
+    CHECK(tick(due+31).fallback==MpcFallback::PlanInputsChanged);
+    in.pump_link_generation--;
+    in.monotonic_ms-=4000;
+    CHECK(plan_validity(in)==MpcFallback::PlanStale);
+    in.timed_actuation_ready=false;
+    CHECK(tick(due).fallback==MpcFallback::TimedActuationUnavailable);
+    in.timed_actuation_ready=true;
+    in.plan=good_plan(true);
+    in.plan.initial_heat=true;
+    in.plan.mode_generation=in.mode_generation;
+    in.plan.within_first_quarter={7,0};
+    in.plan.computed_monotonic_ms=100000;
+    in.plan.pump_endpoint_generation=4;
+    in.plan.pump_link_generation=2;
+    in.plan.pump_config_generation=3;
+    CHECK(tick(due-1).proposal.action==BootstrapAction::Hold);
+    CHECK(tick(due).proposal.action==BootstrapAction::Off);
+    in.pump_heat=false;
+    ++in.mode_generation;
+    in.automatic_queued_utc=due-1;
+    CHECK(tick(due+31).fallback==MpcFallback::PlanInputsChanged);
+    in.automatic_queued_utc=due;
+    in.automatic_confirmed_utc=due+8;
+    CHECK(tick(due+31).source==ProposalSource::Mpc);
+    CHECK(timed_request_confirmed(in));
+}
+
 void test_timed_first_quarter_reference() {
     Parameters p=closed_loop::true_cottage();
     p.thermal_mass_kwh_per_c=1.0;
@@ -977,6 +1038,7 @@ int main() {
     test_short_horizon_economic_reference();
     test_equal_price_tie_keeps_existing_off_request();
     test_timed_first_quarter_reference();
+    test_timed_midea_dispatch_phases_and_receipt();
     test_remaining_dwell_on_nonquarter_boundary();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}

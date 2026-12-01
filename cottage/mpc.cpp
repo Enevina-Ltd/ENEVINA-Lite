@@ -559,6 +559,10 @@ Step replay_first_quarter(const Parameters& p,const State& initial,const Period&
         for(bool heat_first:{false,true}) {
             if(!can_change(initial,heat_first))continue;
             const double first=heat_first?heat:0;
+            if(controls.hold_initial_first_quarter_request &&
+               (heat_first!=initial.heat_requested ||
+                (heat_first && p.variable_setpoints &&
+                 std::fabs(first-controls.initial_setpoint_c)>0.001)))continue;
             const double second=heat_first?0:heat;
             for(unsigned minute:switch_minutes) {
                 if(controls.cancel_requested && controls.cancel_requested(controls.cancel_context))

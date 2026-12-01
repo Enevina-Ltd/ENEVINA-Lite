@@ -1234,6 +1234,14 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     if(!wifi_ok.load() || !clock_ok() || c23_mode_config().mode==CottageMode::Drying)in.plan={};
     in.mode_generation=state.request_generation;
     in.pump_state_known=known_heating_mode(state);
+    in.timed_actuation_ready=midea && state.protocol==enevina::PumpRoomProtocol::MideaV3Ac &&
+        cottage_midea_automatic_enabled() && clock_ok() && !cottage_ota_network_maintenance();
+    in.monotonic_ms=cycle_monotonic_ms();
+    in.pump_endpoint_generation=state.endpoint_generation;
+    in.pump_link_generation=state.link_generation;
+    in.pump_config_generation=state.configuration_generation;
+    in.automatic_queued_utc=state.automatic_queued_utc;
+    in.automatic_confirmed_utc=state.automatic_confirmed_utc;
     in.pump_gateway_request=state.protocol==enevina::PumpRoomProtocol::Cn105EspHome &&
         state.source==enevina::PumpStateSource::Gateway;
     in.pump_heat=state.mode==enevina::PumpRoomMode::Heat;
@@ -1269,6 +1277,7 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     return in;
 }
 static bool mpc_state_read_back(const ArbiterInput& in) {
+    if(in.plan.within_first_quarter.minute)return timed_request_confirmed(in);
     return in.own_transition_confirmed && in.pump_state_known &&
         in.pump_heat==in.plan.first_heat &&
         (!in.plan.first_heat ||
@@ -1675,8 +1684,16 @@ static bool expected_control_proposal_current(BootstrapAction expected,double ta
          std::fabs(current.heat_setpoint_c-target_c)<=0.001));
 }
 
-bool cottage_midea_automatic_proposal_current(BootstrapAction expected,double target_c) {
-    return expected_control_proposal_current(expected,target_c);
+bool cottage_midea_automatic_proposal_current(BootstrapAction expected,double target_c,
+        int64_t timed_switch_utc,int64_t timed_plan_computed_utc) {
+    const auto now=time(nullptr);
+    const auto current=active_control_proposal(now,selected_room_sample(now));
+    return current.timed_switch_utc==timed_switch_utc &&
+        current.timed_plan_computed_utc==timed_plan_computed_utc &&
+        (!timed_switch_utc || (now>=timed_switch_utc && now<timed_switch_utc+timed_request_window_s)) &&
+        current.action==expected && (expected==BootstrapAction::Off ||
+        (expected==BootstrapAction::HeatSetpoint &&
+         std::fabs(current.heat_setpoint_c-target_c)<=0.001));
 }
 static bool queued_proposal_current(uint32_t authorization,uint32_t config,
         uint32_t settings,const BootstrapDecision& proposal,bool enabled) {
@@ -3509,6 +3526,9 @@ static void optimizer_worker(void*) {
             pi.forecast=plan_forecast_identity(ms,ws);
             pi.limits=owner_comfort_limits();
             pi.profile=site_settings_snapshot().profile;
+            pi.controls.evaluate_first_quarter_switches=midea && pi.meter_pump_only &&
+                view.protocol==enevina::PumpRoomProtocol::MideaV3Ac && cottage_midea_automatic_enabled();
+            pi.controls.hold_initial_first_quarter_request=true;
             pi.controls.runtime_budget_ms=1800;
             pi.controls.monotonic_now_ms=cottage_now_ms;
             pi.controls.cancel_requested=cottage_cancel;
@@ -3539,6 +3559,12 @@ static void optimizer_worker(void*) {
                 site_settings_generation()!=optimizer_site_generation ||
                 c23_config_generation()!=optimizer_config_generation;
             MpcPlanRecord record=po.record;
+            if(record.within_first_quarter.minute) {
+                record.computed_monotonic_ms=observation_ms;
+                record.pump_endpoint_generation=view.endpoint_generation;
+                record.pump_link_generation=view.link_generation;
+                record.pump_config_generation=view.configuration_generation;
+            }
             if(mode_changed || (record.has_plan && forecast_changed)) {
                 record.has_plan=false;record.planning_fallback=MpcFallback::PlanInputsChanged;
             }
@@ -3686,6 +3712,11 @@ static void optimizer_worker(void*) {
         const time_t t=time(nullptr);
         int sleep_s=clock_ok()?static_cast<int>(900-(t%900)):60;
         if(sleep_s>60)sleep_s=60; // Allows freshness monitoring during long slots.
+        xSemaphoreTake(lock_data,portMAX_DELAY);
+        const auto due=mpc_plan.has_plan?planned_switch_utc(mpc_plan):0;
+        xSemaphoreGive(lock_data);
+        if(due>t)sleep_s=std::min(sleep_s,static_cast<int>(due-t));
+        else if(due && t<due+timed_request_window_s)sleep_s=5;
         // Bounded read-only recovery of this existing quarter boundary;
         // never retry physical POSTs or extend the allowed observation span.
         if(retry_learning_boundary)sleep_s=5;
@@ -4667,7 +4698,7 @@ static void mpc_endpoint() {
         "\"horizon_limit\":\"%s\",\"price_slots\":%u,\"weather_slots\":%u,"
         "\"target_c\":%.2f,\"lower_c\":%.2f,\"upper_c\":%.2f,\"energy_valid\":%s,"
         "\"energy_kwh\":%s,\"cost\":%s,\"currency\":\"%s\",\"solve_ms\":%u,"
-        "\"solve_worst_ms\":%u,\"solves\":%u,\"solver_failures\":%u,\"slots\":[",
+        "\"solve_worst_ms\":%u,\"solves\":%u,\"solver_failures\":%u,",
         plan_ok?"true":"false",plan.has_plan?"true":"false",
         static_cast<long long>(plan.computed_utc),
         static_cast<long long>(plan.first_utc),plan_ok&&plan.first_heat?"true":"false",
@@ -4677,6 +4708,15 @@ static void mpc_endpoint() {
         static_cast<unsigned>(hw),plan.target_c,plan.band.lower_c,plan.band.upper_c,
         energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures);
     web.streamContent(buf);
+    const auto due=plan_ok?planned_switch_utc(plan):0;
+    if(due) {
+        snprintf(buf,buf_capacity,
+            "\"timed_switch\":{\"utc\":%lld,\"next_setpoint_c\":%.2f,\"confirmed\":%s},",
+            static_cast<long long>(due),plan.within_first_quarter.next_setpoint_c,
+            confirmed?"true":"false");
+        web.streamContent(buf);
+    }
+    web.streamContent("\"slots\":[");
     for(size_t i=0;plan_ok && i<row_count && !web.responseAborted();++i) {
         const PlanRow& r=rows[i];
         json_number_or_null(a,sizeof(a),r.energy_kwh,"%.5f",energy_ok);

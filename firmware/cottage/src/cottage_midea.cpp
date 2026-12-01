@@ -388,7 +388,8 @@ ReadStatus write_model(const char* host,uint64_t id,const Credential* creds,
             (!automatic || (cottage_midea_automatic_write_current(
                 automatic->authorization_generation,automatic->control_config_generation,
                 automatic->site_generation) && cottage_midea_automatic_proposal_current(
-                automatic->proposal_action,automatic->proposal_target_c))) &&
+                automatic->proposal_action,automatic->proposal_target_c,
+                automatic->timed_switch_utc,automatic->timed_plan_computed_utc))) &&
             command_window_open(static_cast<int64_t>(time(nullptr)),command_deadline_utc,
                                 started,static_cast<uint32_t>(millis()),max_prewrite_ms);
     };
