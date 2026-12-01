@@ -93,9 +93,10 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
         return no_plan(MpcFallback::HorizonTooShort);
     if(b.first_utc!=rec.first_utc) return no_plan(MpcFallback::PlanStale);
     const size_t dwell=rec.low_temperature_cycle?cn105_low_temperature_dwell_minutes:30;
-    // At least two complete ON/OFF dwell cycles, not a cheap one-slot
-    // postponement. The terminal condition below also protects heat stock.
-    const size_t minimum=std::max(in.min_slots,4*dwell/slot_minutes);
+    // Include a complete heating/coasting decision at the current dwell
+    // limits. The robust comfort envelope and terminal heat-stock minimum
+    // still apply to every shorter candidate.
+    const size_t minimum=std::max(in.min_slots,2*((dwell+slot_minutes-1)/slot_minutes));
     if(b.count<minimum)return no_plan(MpcFallback::HorizonTooShort);
     const size_t available=b.count;
     const auto qualification=qualify_horizon(cal,in.now_utc,b.count);

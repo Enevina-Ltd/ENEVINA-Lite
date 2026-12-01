@@ -144,6 +144,8 @@ void test_independent_horizon_validation() {
     CHECK(base.state==CalibrationState::Calibrated);
     for(const auto& h:base.horizons) {
         CHECK(h.completed>0 && h.recent.count<=48);
+        CHECK(h.completed<=1152/h.slots);
+        CHECK((h.slots>1)==(h.overlapping_this_boot>0));
         CHECK(h.recent.count==h.heating.count+h.cooling.count+h.mixed.count);
         CHECK(h.recent.rms_c>=h.recent.mae_c-1e-10);
         CHECK(h.recent.max_abs_c>=h.recent.rms_c-1e-10);
@@ -180,6 +182,7 @@ void test_independent_horizon_validation() {
         const auto& a=short_run.horizons[i];const auto& b=saved.horizons[i];
         CHECK(a.completed==b.completed && a.recent.count==b.recent.count);
         CHECK(a.last_end_utc==b.last_end_utc);
+        CHECK(b.overlapping_this_boot==0);
         CHECK(a.recent.rms_c==b.recent.rms_c && a.recent.bias_c==b.recent.bias_c);
     }
     validation[vused/2]^=1;
@@ -362,7 +365,7 @@ void test_gateway_transport_misses_preserve_learning() {
     }
     const auto r=recovered.report(sim.utc);
     const auto old=old_policy.report(sim.utc);
-    std::printf("Bounded missed-poll simulation: eligible=%u vs %u, accepted=%u vs %u, qualified=%zu slots\n",
+    std::printf("Bounded missed-poll simulation: eligible=%u vs %u, accepted=%u vs %u, qualified=%u slots\n",
         eligible,old_eligible,r.samples,old.samples,qualify_horizon(r,sim.utc).slots);
     CHECK(eligible==12*96 && old_eligible==0);
     CHECK(r.samples>1000 && old.samples==0);

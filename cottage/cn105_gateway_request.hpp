@@ -6,6 +6,7 @@
 #include <cstring>
 #include "pump/pump_adapter.hpp"
 #include "cottage/mitsubishi_control_policy.hpp"
+#include "cottage/learning_observation.hpp"
 
 namespace enevina::cottage {
 // The standard ESPHome climate GET reports a REQUESTED operating state,
@@ -22,17 +23,7 @@ struct CN105SlotCommands {
     double target_c=0;
     uint64_t sent_ms=0;
 };
-struct CN105LearningRequest {
-    bool valid=false;
-    double before_fraction=-1.0; // unchanged request if -1, otherwise one switch
-    // Multi-transition input only. These are estimated gateway-request
-    // durations, never measured compressor runtimes.
-    double heat_fraction=-1.0;
-    double heat_target_c=0;
-    bool initial_heat=false;
-    uint8_t starts=0,stops=0;
-    double timing_uncertainty_fraction=0; // sum of half-bracket widths / span
-};
+
 // Only recognized ESPHome climate modes. An unknown/missing response is
 // neither OFF nor evidence of another powered mode.
 inline PumpRoomMode cn105_gateway_mode(const char* mode) {
@@ -211,7 +202,7 @@ public:
            ack<sent || ack-e.after_utc>180 || (sent_ms && sent_ms>e.after_ms))return;
         e.sent_utc=sent;e.ack_utc=ack;e.sent_ms=sent_ms;e.confirmed=true;
     }
-    CN105LearningRequest multiple_mode_transitions(const PumpRoomState& begin,
+    ObservedLearningRequest multiple_mode_transitions(const PumpRoomState& begin,
             const PumpRoomState& end,const CN105SlotCommands& commands) const {
         if(!matches_current(end) || begin.source!=PumpStateSource::Gateway ||
            begin.protocol!=PumpRoomProtocol::Cn105EspHome ||
@@ -226,7 +217,7 @@ public:
         const auto begin_ms=begin.request_observed_ms,end_ms=end.request_observed_ms;
         if(!interval_valid(begin,end))return {};
         const double span=double(end_ms-begin_ms);
-        CN105LearningRequest out{};
+        ObservedLearningRequest out{};
         out.initial_heat=begin.mode==PumpRoomMode::Heat;
         auto mode=begin.mode;
         double previous=0,heat_seconds=0,uncertainty=0,target=0;
@@ -326,7 +317,7 @@ inline bool same_cn105_gateway_request(const PumpRoomState& begin,const PumpRoom
          (end.mode==PumpRoomMode::Heat && std::fabs(begin.setpoint_c-end.setpoint_c)<=0.001));
 }
 // Single shared eligibility rule for host tests and production runtime.
-inline CN105LearningRequest cn105_learning_request(const CN105GatewayRequestHistory& history,
+inline ObservedLearningRequest cn105_learning_request(const CN105GatewayRequestHistory& history,
         const PumpRoomState& begin,const PumpRoomState& end,const CN105SlotCommands& commands) {
     if(begin.command_unconfirmed || end.command_unconfirmed ||
        begin.evidence.received_utc<=0 || !history.matches_current(end))return {};
@@ -338,7 +329,7 @@ inline CN105LearningRequest cn105_learning_request(const CN105GatewayRequestHist
     double fraction=0,uncertainty=0;
     const bool transition=quiet?history.single_mode_transition(begin,end,fraction,&uncertainty):
         history.confirmed_mode_transition(begin,end,commands,fraction,&uncertainty);
-    CN105LearningRequest out{};
+    ObservedLearningRequest out{};
     if(transition) {
         out.valid=true;out.before_fraction=fraction;
         out.timing_uncertainty_fraction=uncertainty;

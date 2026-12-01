@@ -21,6 +21,7 @@ struct Node {
     // Final trajectory still uses double-precision physics::advance().
     float objective=std::numeric_limits<float>::infinity();
     float temperature=0;
+    uint16_t starts=0;
 };
 // Six fixed-size workspaces; no hidden vector growth or throwing new.
 // An allocation failure returns ResourceLimit without producing a plan.
@@ -263,6 +264,7 @@ MpcResult optimize(const Parameters& p, const State& initial,
                 const bool changed=on!=prior_on;
                 if(changed && age<(prior_on?min_on:min_off)) continue;
                 const bool starting=on && !prior_on;
+                const auto starts=static_cast<uint16_t>(node.starts+unsigned(starting));
                 float thermal=on ? thermal_max*(starting&&!p.identified_response?startup_fraction:1.0f) : 0.0f;
                 const float demand=p.identified_response&&!p.variable_setpoints?(on?1.0f:0.0f):std::clamp(
                     (static_cast<float>(setpoints[choice])-node.temperature)/width,0.0f,1.0f);
@@ -297,22 +299,27 @@ MpcResult optimize(const Parameters& p, const State& initial,
                        !next_active.push_back(static_cast<uint16_t>(slot))) {
                         frontier_full=true;return;
                     }
-                    next[slot]={objective,temp};
+                    next[slot]={objective,temp,starts};
                     parent[t*states+slot]=static_cast<uint16_t>(from);
                     any=true;
                 };
-                // The first slot prioritizes cost; temperature breaks ties.
-                if(!std::isfinite(next[to].objective) ||
-                   objective<next[to].objective-1e-6f ||
-                   (std::abs(objective-next[to].objective)<=1e-6f &&
-                    temp>next[to].temperature))
+                const auto lower_cost=[&](const Node& incumbent) {
+                    return objective<incumbent.objective-1e-6f;
+                };
+                const auto tied_cost=[&](const Node& incumbent) {
+                    return std::abs(objective-incumbent.objective)<=1e-6f;
+                };
+                // Preserve both a low-cost path and a warm alternative.
+                // Break monetary ties by observed request starts.
+                const auto& cheap=next[to];
+                if(!std::isfinite(cheap.objective) || lower_cost(cheap) ||
+                   (tied_cost(cheap) && (starts<cheap.starts ||
+                    (starts==cheap.starts && temp>cheap.temperature))))
                     retain(to);
-                // The second slot prioritizes a feasible thermal margin,
-                // breaking equal temperatures by the lower objective.
-                if(!std::isfinite(next[to+1].objective) ||
-                   temp>next[to+1].temperature+1e-5f ||
-                   (std::abs(temp-next[to+1].temperature)<=1e-5f &&
-                    objective<next[to+1].objective-1e-6f))
+                const auto& warm=next[to+1];
+                if(!std::isfinite(warm.objective) || temp>warm.temperature+1e-5f ||
+                   (std::abs(temp-warm.temperature)<=1e-5f &&
+                    (lower_cost(warm) || (tied_cost(warm) && starts<warm.starts))))
                     retain(to+1);
             }
         }
@@ -345,6 +352,7 @@ MpcResult optimize(const Parameters& p, const State& initial,
     std::sort(terminals.begin(),terminals.end(),[&](uint16_t a,uint16_t b) {
         const double a_cost=terminal_objective(a),b_cost=terminal_objective(b);
         if(a_cost!=b_cost)return a_cost<b_cost;
+        if(current[a].starts!=current[b].starts)return current[a].starts<current[b].starts;
         if(current[a].temperature!=current[b].temperature)
             return current[a].temperature>current[b].temperature;
         return a<b;

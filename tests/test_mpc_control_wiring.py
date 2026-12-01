@@ -116,10 +116,9 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("cn105_gateway_requests.invalidate()", MAIN)
         self.assertIn("slot.pump_start=view;", WORKER)
         self.assertIn("commands.sent_ms=cn105_command_readback.sent.monotonic_ms",WORKER)
-        self.assertLess(WORKER.index("if(gateway_boundary)open_learning_slot();"),
+        self.assertLess(WORKER.index("if(boundary)open_learning_slot();"),
                         WORKER.index("cottage_control_tick(bridge);"))
-        self.assertIn("slot.pump_start.request_minutes>=slot_minutes",WORKER)
-        self.assertIn("if(boundary && !gateway_boundary)open_learning_slot();",WORKER)
+        self.assertIn("initial_age>=slot_minutes",WORKER)
         self.assertLess(WORKER.index("cn105_room_state()"),WORKER.index("const auto request=optimizer_pump_state(now,midea)"))
         self.assertLess(WORKER.index("const auto request=optimizer_pump_state(now,midea)"),WORKER.index("cottage_control_tick(bridge);"))
         self.assertIn("if(midea)return cottage_midea_room_state();", view)
@@ -135,7 +134,7 @@ class MpcControlWiring(unittest.TestCase):
         self.assertLess(TICK.index("cottage_panasonic_submit_automatic("), TICK.index("cn105_bridge_post("))
         self.assertNotIn("cn105_bridge_get", view)
         self.assertNotIn("cn105_bridge_get", WORKER)
-        self.assertIn("quiet_common_learning_request(slot.pump_start,view)", WORKER)
+        self.assertIn("common_request_history.interval(slot.pump_start,view)", WORKER)
         self.assertIn("o.heat_requested=view_heat;", WORKER)
         arb = MAIN.split("static ArbiterInput build_arbiter_input(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("const auto state=optimizer_pump_state(now,midea);", arb)

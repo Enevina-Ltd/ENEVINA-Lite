@@ -145,7 +145,8 @@ struct HorizonError {
 };
 struct HorizonValidationReport {
     unsigned slots=0;
-    uint32_t completed=0,aborted=0; // independent windows since last regime reset
+    uint32_t completed=0,aborted=0; // completed counts only independent windows
+    uint32_t overlapping_this_boot=0;
     int64_t last_end_utc=0;
     HorizonError recent{},heating{},cooling{},mixed{}; // recent 48 endpoints per horizon
 };
@@ -302,13 +303,18 @@ private:
         int64_t end_utc=0;
         uint8_t regime=0; // 1 HEAT request, 2 OFF, 3 mixed
     };
-    struct HorizonState {
+    struct HorizonForecast {
         double theta[thermal_n]{};
         double pred=0,timing_bound=0;
-        int64_t next_utc=0,last_end_utc=0;
-        uint32_t progress=0,completed=0,aborted=0;
-        unsigned head=0,count=0;
+        int64_t start_utc=0,next_utc=0;
+        unsigned progress=0;
         uint8_t regime=0;
+    };
+    struct HorizonState {
+        std::array<HorizonForecast,4> active{};
+        int64_t last_start_utc=0,last_end_utc=0;
+        uint32_t completed=0,aborted=0,overlapping_this_boot=0;
+        unsigned head=0,count=0;
         std::array<HorizonSample,horizon_ring> recent{};
     };
     std::array<HorizonState,validation_horizon_slots.size()> horizons_{};

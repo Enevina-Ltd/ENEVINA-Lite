@@ -1,4 +1,5 @@
 #ifndef COTTAGE_BENCH_MODE
+#include "cottage_request_receipt.hpp"
 #include "cottage_wf_rac_service.hpp"
 #include "cottage/automatic_command_reconciliation.hpp"
 #include "cottage_air_service.hpp"
@@ -85,7 +86,7 @@ struct State {
     uint32_t draft_id=0,next_id=0;
     bool busy=false;
     bool write_active=false;
-    uint32_t write_generation=0;
+    uint32_t write_generation=0,confirmed_write_generation=0,request_continuity_generation=0;
     const char* result="not_tested";
     const char* draft_result="not_tested";
     Approval approval{};
@@ -142,6 +143,7 @@ void observe(const Sample& sample) {
         const bool continuous=state.active.received && same_pump(sample,state.active) &&
             sample.link.endpoint==state.active.link.endpoint && sample.link.wifi==state.active.link.wifi &&
             now-state.active.received_ms<=MitsubishiModeHistory::observation_gap_ms;
+        if(!continuous)++state.request_continuity_generation;
         if(!continuous || !same_request(sample.reading,state.active.reading)) {
             ++state.request_generation;
             state.request_since=now;
@@ -647,6 +649,8 @@ PumpRoomState cottage_wf_rac_room_state() {
     result.request_generation=state.request_generation;
     result.command_unconfirmed=state.reconciliation.awaiting(cottage_control_authorization_generation());
     result.write_generation=state.write_generation;
+    result.confirmed_write_generation=state.confirmed_write_generation;
+    result.request_continuity_generation=state.request_continuity_generation;
     result.write_in_progress=state.write_active || state.pending.task==Task::Write;
     result.mode_minutes=(millis()-state.mode_since)/60000;
     result.request_minutes=(millis()-state.request_since)/60000;
@@ -656,6 +660,7 @@ PumpRoomState cottage_wf_rac_room_state() {
     xSemaphoreGive(lock);
     if(!fresh(sample))return result;
     result.source=PumpStateSource::DirectLan;
+    result.request_observed_ms=cottage_request_receipt_ms(sample.received_ms);
     result.protocol=PumpRoomProtocol::MhiWfRac;
     result.type=HeatPumpType::AirToAir;
     result.endpoint_generation=sample.link.endpoint;result.link_generation=sample.link.wifi;
@@ -719,6 +724,7 @@ void cottage_wf_rac_tick() {
                 if(written.observed)observe(written.sample);
                 if(written.confirmed) {
                     state.confirmed={job.command.patch,state.active.received_utc};
+                    state.confirmed_write_generation=state.write_generation;
                     if(job.command.automatic) {
                         state.automatic_queued_utc=job.command.queued_utc;
                         state.automatic_confirmed_utc=state.active.received_utc;

@@ -609,6 +609,19 @@ void test_short_horizon_economic_reference() {
     std::printf("Economic reference: %u feasible trajectories, optimum %.6f, MPC %.6f EUR\n",
                 feasible,best,r.cost_eur);
 }
+void test_equal_price_tie_keeps_existing_off_request() {
+    Parameters p=closed_loop::true_cottage();
+    p.planning_min_c=10.0;p.maximum_indoor_c=15.0;
+    p.min_heat_minutes=p.min_off_minutes=15;p.switching_penalty_eur=0;
+    const State initial{12.0,false,120};
+    std::array<Period,6> periods{};
+    for(auto& d:periods)d={8.0,0.0,0,1};
+    MpcRunControls controls{};
+    controls.terminal_min_c=10.0;
+    const auto r=optimize(p,initial,periods.data(),periods.size(),3*1024*1024,controls);
+    CHECK(r.status==MpcStatus::Ok && r.starts==0);
+    CHECK(r.cost_eur==0 && r.final_c>=controls.terminal_min_c);
+}
 void test_afterheat_is_consistent() {
     // MPC search and exact replay use the same after-heat term.
     Parameters p=closed_loop::true_cottage();
@@ -867,6 +880,7 @@ int main() {
     test_planner();
     test_terminal_stock_value_is_bounded_and_not_billed();
     test_short_horizon_economic_reference();
+    test_equal_price_tie_keeps_existing_off_request();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}
     std::puts("cottage_mpc_control_tests: all passed");

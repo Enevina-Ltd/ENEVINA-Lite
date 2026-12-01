@@ -260,8 +260,11 @@ double BuildingIdentifier::requested_heat_fraction(const SlotObservation& o,doub
 
 void BuildingIdentifier::abort_horizons() {
     for(auto& h:horizons_) {
-        if(h.progress)++h.aborted;
-        h.progress=0;
+        for(auto& f:h.active) {
+            if(f.progress)++h.aborted;
+            f.progress=0;f.next_utc=0;
+        }
+        h.last_start_utc=0;
     }
 }
 void BuildingIdentifier::clear_horizons() {
@@ -278,32 +281,50 @@ void BuildingIdentifier::horizon_step(const SlotObservation& o,unsigned starts,u
         (o.heat_requested?1.-o.transition_before_fraction:o.transition_before_fraction);
     for(size_t i=0;i<horizons_.size();++i) {
         auto& h=horizons_[i];
-        if(h.progress && o.slot_utc!=h.next_utc) {++h.aborted;h.progress=0;}
-        if(!h.progress) {
-            std::memcpy(h.theta,thermal_.theta,sizeof(h.theta));
-            h.pred=o.indoor_start_c;h.timing_bound=0;
-            h.regime=0;
+        const unsigned length=validation_horizon_slots[i];
+        const auto stride=900LL*((length+h.active.size()-1)/h.active.size());
+        for(auto& f:h.active) {
+            if(f.progress && o.slot_utc!=f.next_utc) {++h.aborted;f.progress=0;f.next_utc=0;}
         }
-        h.regime|=duty>0?1:0;
-        h.regime|=duty<1?2:0;
-        const double to=o.outdoor_c,u=requested_heat_fraction(o,h.pred);
-        const auto* t=h.theta;
-        h.timing_bound=std::fabs(t[0])*h.timing_bound+
-            std::fabs(t[1]+t[2]*to)*o.request_timing_uncertainty_fraction;
-        h.pred=to+t[0]*(h.pred-to)+t[1]*u+t[2]*u*to+
-            t[3]*starts*heat_demand(o,h.pred)+t[4]*stops+t[5];
-        ++h.progress;
-        h.next_utc=o.slot_utc+900;
-        if(!id_finite(h.pred) || std::fabs(h.pred)>1000. || !id_finite(h.timing_bound) || h.timing_bound>1000.) {
-            ++h.aborted;h.progress=0;continue;
+        if(!h.last_start_utc || o.slot_utc-h.last_start_utc>=static_cast<int64_t>(stride)) {
+            for(auto& f:h.active) {
+                if(f.progress)continue;
+                f=HorizonForecast{};
+                std::memcpy(f.theta,thermal_.theta,sizeof(f.theta));
+                f.pred=o.indoor_start_c;
+                f.start_utc=f.next_utc=o.slot_utc;
+                h.last_start_utc=o.slot_utc;
+                break;
+            }
         }
-        if(h.progress==validation_horizon_slots[i]) {
-            h.recent[h.head]={static_cast<float>(h.pred-o.indoor_end_c),static_cast<float>(h.timing_bound),h.next_utc,h.regime};
-            h.head=(h.head+1)%horizon_ring;
-            h.count=std::min<unsigned>(h.count+1,horizon_ring);
-            ++h.completed;
-            h.last_end_utc=h.next_utc;
-            h.progress=0;
+        for(auto& f:h.active) {
+            if(f.next_utc!=o.slot_utc)continue;
+            f.regime|=duty>0?1:0;
+            f.regime|=duty<1?2:0;
+            const double to=o.outdoor_c,u=requested_heat_fraction(o,f.pred);
+            const auto* t=f.theta;
+            f.timing_bound=std::fabs(t[0])*f.timing_bound+
+                std::fabs(t[1]+t[2]*to)*o.request_timing_uncertainty_fraction;
+            f.pred=to+t[0]*(f.pred-to)+t[1]*u+t[2]*u*to+
+                t[3]*starts*heat_demand(o,f.pred)+t[4]*stops+t[5];
+            ++f.progress;
+            f.next_utc=o.slot_utc+900;
+            if(!id_finite(f.pred) || std::fabs(f.pred)>1000. ||
+               !id_finite(f.timing_bound) || f.timing_bound>1000.) {
+                ++h.aborted;f.progress=0;f.next_utc=0;continue;
+            }
+            if(f.progress!=length)continue;
+            // Keep independent evidence in earliest-finish order. Never
+            // select windows by how close their forecast was to the result.
+            if(f.start_utc>=h.last_end_utc) {
+                h.recent[h.head]={static_cast<float>(f.pred-o.indoor_end_c),
+                    static_cast<float>(f.timing_bound),f.next_utc,f.regime};
+                h.head=(h.head+1)%horizon_ring;
+                h.count=std::min<unsigned>(h.count+1,horizon_ring);
+                ++h.completed;
+                h.last_end_utc=f.next_utc;
+            } else ++h.overlapping_this_boot;
+            f.progress=0;f.next_utc=0;
         }
     }
 }
@@ -628,6 +649,7 @@ void BuildingIdentifier::report_into(CalibrationReport& r,int64_t now_utc) const
         auto& v=r.horizons[i];
         v.slots=validation_horizon_slots[i];
         v.completed=h.completed;v.aborted=h.aborted;v.last_end_utc=h.last_end_utc;
+        v.overlapping_this_boot=h.overlapping_this_boot;
         const auto accumulate=[](HorizonError& e,double x) {
             ++e.count;e.mae_c+=std::fabs(x);e.rms_c+=x*x;e.bias_c+=x;
             e.max_abs_c=std::max(e.max_abs_c,std::fabs(x));
@@ -954,7 +976,9 @@ bool BuildingIdentifier::save_validation(uint32_t identity,uint64_t model_finger
     put(&header,sizeof(header));
     for(const auto& h:horizons_) {
         // Drop in-progress windows rather than guessing continuity over boot.
-        HorizonCheckpointEntry e{h.last_end_utc,h.completed,h.aborted+unsigned(h.progress>0),h.count,h.head};
+        uint32_t aborted=h.aborted;
+        for(const auto& f:h.active)aborted+=unsigned(f.progress>0);
+        HorizonCheckpointEntry e{h.last_end_utc,h.completed,aborted,h.count,h.head};
         put(&e,sizeof(e));
         for(const auto& x:h.recent) {put(&x.error,4);put(&x.timing_bound,4);put(&x.end_utc,8);put(&x.regime,1);}
     }

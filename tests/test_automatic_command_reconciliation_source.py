@@ -36,8 +36,8 @@ class CommandReconciliationWiring(unittest.TestCase):
     def test_learning_rejects_unresolved_dispatches(self):
         main=(FW/'src/main.cpp').read_text()
         self.assertIn('!state.command_unconfirmed',main)
-        self.assertIn('quiet_common_learning_request(slot.pump_start,view)',main)
-        self.assertIn('slot.pump_start=optimizer_pump_state',main)
+        self.assertIn('common_request_history.interval(slot.pump_start,view)',main)
+        self.assertIn('slot.pump_start=view;',main)
         for name in ('echonet','gree','daikin','wf_rac','midea'):
             with self.subTest(adapter=name):
                 s=(FW/'src'/f'cottage_{name}_service.cpp').read_text()

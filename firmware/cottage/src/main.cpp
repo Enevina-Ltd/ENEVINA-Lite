@@ -56,6 +56,8 @@
 #include "cottage/maintenance_tariff.hpp"
 #include "cottage/model_persistence.hpp"
 #include "cottage/learning_observation.hpp"
+#include "cottage/common_request_history.hpp"
+#include "cottage_request_receipt.hpp"
 #include "cottage/mpc_arbiter.hpp"
 #include "cottage/mpc_planner.hpp"
 #include "cottage/ruuvi.hpp"
@@ -1103,6 +1105,13 @@ static bool wired_pump_selected() {
 }
 static bool uses_common_pump_state() {
     return direct_lan_pump_selected() || wired_pump_selected();
+}
+// Adapter workers offer intermediate receipts without additional I/O.
+static CommonRequestHistory common_request_history;
+void cottage_record_learning_request(const enevina::PumpRoomState& sample) {
+    xSemaphoreTake(lock_data,portMAX_DELAY);
+    common_request_history.observe(sample);
+    xSemaphoreGive(lock_data);
 }
 static bool local_control_transport_ready() {
     return wired_pump_selected() || (wifi_ok.load() && clock_ok());
@@ -3320,16 +3329,13 @@ static void optimizer_worker(void*) {
                     learning_interval_span(slot.observed_utc,now,slot.observed_ms,observation_ms);
                 o.indoor_start_c=slot.indoor_c;o.indoor_end_c=ts.indoor_c;
                 o.outdoor_valid=slot.outdoor_ok;o.outdoor_c=slot.outdoor_c;
-                // For the standard CN105 bridge this is an observed REQUEST,
-                // not actual compressor activity. Accept a constant request
-                // or one continuously bracketed mode transition; reject
-                // unknown intervals. Independent room response validates it.
-                const bool no_command=control_commands_sent.load()==slot.commands_sent;
-                o.heat_valid=known_heating_mode(view) && no_command &&
-                    quiet_common_learning_request(slot.pump_start,view);
+                // The input is the observed request; room and meter
+                // readings measure its physical response independently.
                 o.heat_requested=view_heat;
                 o.setpoint_c=view.setpoint_c;
-                if(view.protocol==enevina::PumpRoomProtocol::Cn105EspHome) {
+                ObservedLearningRequest input{};
+                const bool gateway=view.protocol==enevina::PumpRoomProtocol::Cn105EspHome;
+                if(gateway) {
                     CN105SlotCommands commands{};
                     commands.sent=control_commands_sent.load()-slot.commands_sent;
                     commands.confirmed=control_commands_confirmed.load()-slot.commands_confirmed;
@@ -3345,34 +3351,45 @@ static void optimizer_worker(void*) {
                         if(commands.step!=cn105_command_readback.sent.step)
                             commands.step=ControlStep::None;
                     }
-                    const auto input=cn105_learning_request(cn105_gateway_requests,
+                    input=cn105_learning_request(cn105_gateway_requests,
                         slot.pump_start,view,commands);
                     xSemaphoreGive(lock_data);
-                    o.heat_valid=input.valid;
                     const auto defrost=cn105_defrost_view();
                     o.defrost_observed=slot.defrost_at_start || defrost.defer_write ||
                         defrost.generation!=slot.defrost_reports;
-                    o.transition_before_fraction=input.before_fraction;
-                    o.request_heat_fraction=input.heat_fraction;
-                    o.request_initial_heat=slot.pump_start.mode==enevina::PumpRoomMode::Heat;
-                    o.request_initial_stable=input.valid &&
-                        known_heating_mode(slot.pump_start) &&
-                        slot.pump_start.request_minutes>=slot_minutes;
-                    o.request_starts=input.starts;
-                    o.request_stops=input.stops;
-                    o.request_timing_uncertainty_fraction=input.timing_uncertainty_fraction;
-                    if(input.valid && input.heat_fraction>=0)
-                        o.setpoint_c=input.heat_target_c;
-                    if(input.valid && input.before_fraction>0 && !view_heat)
-                        o.setpoint_c=slot.pump_start.setpoint_c;
+                } else {
+                    xSemaphoreTake(lock_data,portMAX_DELAY);
+                    common_request_history.observe(view);
+                    input=common_request_history.interval(slot.pump_start,view);
+                    xSemaphoreGive(lock_data);
+                    input.valid=input.valid &&
+                        learning_room_boundary(slot.utc,slot.pump_start.evidence.received_utc,slot.observed_utc) &&
+                        learning_room_boundary(slot_start,view.evidence.received_utc,now);
+                    o.defrost_observed=slot.pump_start.defrosting.value_or(false) || view.defrosting.value_or(false);
                 }
+                o.heat_valid=input.valid;
+                o.transition_before_fraction=input.before_fraction;
+                o.request_heat_fraction=input.heat_fraction;
+                o.request_initial_heat=slot.pump_start.mode==enevina::PumpRoomMode::Heat;
+                const auto initial_age=slot.pump_start.learning_request_valid?
+                    slot.pump_start.learning_request_minutes:slot.pump_start.request_minutes;
+                o.request_initial_stable=input.valid &&
+                    known_heating_mode(slot.pump_start) && initial_age>=slot_minutes;
+                o.request_starts=input.starts;
+                o.request_stops=input.stops;
+                o.request_timing_uncertainty_fraction=input.timing_uncertainty_fraction;
+                if(input.valid && input.heat_target_c>0)o.setpoint_c=input.heat_target_c;
+                else if(input.valid && input.before_fraction>0 && !view_heat)
+                    o.setpoint_c=slot.pump_start.setpoint_c;
                 o.in_model_domain=id->variable_setpoints() ||
-                    (!view_heat && o.transition_before_fraction<0 && o.request_heat_fraction<0) || o.setpoint_c<=16.01;
+                    (!view_heat && o.transition_before_fraction<0 && o.request_heat_fraction<0) ||
+                    std::max(o.setpoint_c,input.maximum_heat_target_c)<=16.01;
                 const int64_t dt=meter.captured_utc-slot.energy_utc;
                 o.meter_pump_only=meter_id!=0 && slot.energy_meter_identity==meter_id &&
                     meter.meter_identity==meter_id;
                 o.electric_valid=o.meter_pump_only && slot.energy_ok && valid_shelly(meter,now,60) &&
-                    meter.total_wh>=slot.total_wh && dt>=600 && dt<=1200;
+                    learning_room_boundary(slot_start,meter.captured_utc,now) &&
+                    meter.total_wh>=slot.total_wh && dt>=840 && dt<=960;
                 if(o.electric_valid)
                     o.electric_kwh=(meter.total_wh-slot.total_wh)/1000.0*900.0/double(dt);
                 // Shared meter: subtract the same robust, measured OFF
@@ -3572,11 +3589,8 @@ static void optimizer_worker(void*) {
                     sizeof(reason_text));
             xSemaphoreGive(lock_data);
         }
-        // Open a standard CN105 learning slot from the SAME pre-dispatch
-        // request, room and meter observations. Otherwise a command at
-        // the boundary can disappear from a subsequent start+stop cycle.
-        // Common adapters retain their existing post-dispatch snapshot.
-        const bool gateway_boundary=boundary && cn105_selected();
+        // Both interval endpoints use the same pre-dispatch observations.
+        // A command dispatched now belongs to the interval about to open.
         const auto open_learning_slot=[&]() {
             slot=LearningSlot{};
             slot.open=true;slot.utc=slot_start;
@@ -3595,31 +3609,21 @@ static void optimizer_worker(void*) {
             if(slot.site_generation!=site_settings_generation() ||
                slot.config_generation!=c23_config_generation() ||
                (id && identifier_identity()!=identity))slot.indoor_ok=false;
-            if(uses_common_pump_state())
-                slot.pump_start=optimizer_pump_state(time(nullptr),midea);
-            if(gateway_boundary) {
-                slot.pump_start=view;
+            slot.pump_start=view;
+            if(view.protocol==enevina::PumpRoomProtocol::Cn105EspHome) {
                 const auto defrost=cn105_defrost_view();
                 slot.defrost_reports=defrost.generation;
                 slot.defrost_at_start=defrost.defer_write;
-            }
-            if(gateway_boundary) {
-                slot.energy_relay_on=meter_relay;
-            } else {
-                xSemaphoreTake(lock_data,portMAX_DELAY);
-                meter=consumption;
-                slot.energy_relay_on=shelly_relay_on;
-                xSemaphoreGive(lock_data);
-            }
-            slot.energy_ok=valid_shelly(meter,gateway_boundary?now:time(nullptr),30);
+            } else cottage_record_learning_request(view);
+            slot.energy_relay_on=meter_relay;
+            slot.energy_ok=valid_shelly(meter,now,30);
             slot.total_wh=meter.total_wh;slot.energy_utc=meter.captured_utc;
             slot.energy_meter_identity=meter.meter_identity;
             slot.energy_source_identity=meter.source_identity;
             slot.baseload=base;
         };
-        if(gateway_boundary)open_learning_slot();
+        if(boundary)open_learning_slot();
         cottage_control_tick(bridge);
-        if(boundary && !gateway_boundary)open_learning_slot();
         const uint32_t ota_request=ota_learning_request.load();
         if(ota_request!=ota_learning_reply.load()) {
             bool saved=!reset_unpersisted &&
@@ -3973,6 +3977,11 @@ static void status_endpoint() {
         else cJSON_AddNullToObject(root,"comfort_max_c");
     }
     const auto pump_quality=enevina::assess_measurement(cp.evidence,now,180);
+    const bool common_pump=uses_common_pump_state();
+    const auto pump_evidence=common_pump?request.evidence:cp.evidence;
+    const auto source_quality=enevina::assess_measurement(pump_evidence,now,180);
+    const bool adapter_request_fresh=common_pump && request.source!=enevina::PumpStateSource::None &&
+        pump_evidence.received_utc>0 && pump_evidence.received_utc<=now;
     const bool verified_uart=valid_cn105(cp,now) &&
         cp.evidence.source_time_verified;
     const bool observed_climate=climate_time>0 && now>=climate_time;
@@ -4026,25 +4035,37 @@ static void status_endpoint() {
         cJSON_AddNullToObject(root,"cn105_sse_compressor_age_s");
         cJSON_AddNullToObject(root,"cn105_sse_compressor_hz");
     }
-    cJSON_AddStringToObject(root,"pump_source_quality",
-                            enevina::quality_name(pump_quality));
-    cJSON_AddBoolToObject(root,"pump_source_time_verified",
-                          cp.evidence.source_time_verified);
-    cJSON_AddNumberToObject(root,"pump_received_utc",
-                            static_cast<double>(cp.evidence.received_utc));
-    if(cp.evidence.source_time_verified && cp.evidence.source_utc>0)
-        cJSON_AddNumberToObject(root,"pump_source_utc",
-                                static_cast<double>(cp.evidence.source_utc));
+    cJSON_AddStringToObject(root,"pump_source_quality",enevina::quality_name(source_quality));
+    cJSON_AddBoolToObject(root,"pump_request_fresh",
+        common_pump?adapter_request_fresh && request.mode!=enevina::PumpRoomMode::Unknown:
+            request.source==enevina::PumpStateSource::Gateway);
+    cJSON_AddBoolToObject(root,"pump_source_time_verified",pump_evidence.source_time_verified);
+    cJSON_AddNumberToObject(root,"pump_received_utc",static_cast<double>(pump_evidence.received_utc));
+    if(pump_evidence.source_time_verified && pump_evidence.source_utc>0)
+        cJSON_AddNumberToObject(root,"pump_source_utc",static_cast<double>(pump_evidence.source_utc));
     else cJSON_AddNullToObject(root,"pump_source_utc");
-    cJSON_AddStringToObject(root,"pump_mode",!valid_cn105(cp,now)?
-        "EI VAHVISTETTU":cp.mode==ObservedPumpMode::Heat?
-        "HEAT":cp.mode==ObservedPumpMode::Off?"OFF":"MUU/EI");
-    if(valid_cn105(cp,now)) {
-        cJSON_AddNumberToObject(root,"pump_indoor_c",cp.indoor_c);
-        cJSON_AddNumberToObject(root,"compressor_hz",cp.compressor_hz);
+    if(common_pump) {
+        using enevina::PumpRoomMode;
+        cJSON_AddStringToObject(root,"pump_mode",!adapter_request_fresh || request.mode==PumpRoomMode::Unknown?
+            "EI VAHVISTETTU":request.mode==PumpRoomMode::Heat?"HEAT":
+            request.mode==PumpRoomMode::Off?"OFF":"MUU/EI");
+        if(adapter_request_fresh && std::isfinite(request.indoor_c))
+            cJSON_AddNumberToObject(root,"pump_indoor_c",request.indoor_c);
+        else cJSON_AddNullToObject(root,"pump_indoor_c");
+        if(adapter_request_fresh && pump_evidence.source_time_verified && request.compressor_hz)
+            cJSON_AddNumberToObject(root,"compressor_hz",*request.compressor_hz);
+        else cJSON_AddNullToObject(root,"compressor_hz");
     } else {
-        cJSON_AddNullToObject(root,"pump_indoor_c");
-        cJSON_AddNullToObject(root,"compressor_hz");
+        const bool valid=valid_cn105(cp,now);
+        cJSON_AddStringToObject(root,"pump_mode",!valid?"EI VAHVISTETTU":
+            cp.mode==ObservedPumpMode::Heat?"HEAT":cp.mode==ObservedPumpMode::Off?"OFF":"MUU/EI");
+        if(valid) {
+            cJSON_AddNumberToObject(root,"pump_indoor_c",cp.indoor_c);
+            cJSON_AddNumberToObject(root,"compressor_hz",cp.compressor_hz);
+        } else {
+            cJSON_AddNullToObject(root,"pump_indoor_c");
+            cJSON_AddNullToObject(root,"compressor_hz");
+        }
     }
     if(valid_temperature(te,now))cJSON_AddNumberToObject(root,"independent_c",te.indoor_c);
     else cJSON_AddNullToObject(root,"independent_c");
@@ -4467,6 +4488,10 @@ static void mpc_endpoint() {
     const bool pump_verified=valid_cn105(cp,now) && cp.evidence.source_time_verified;
     const auto market=enevina_firmware::market_status();
     const int64_t current_slot=(now/900)*900;
+    const bool current_price_count=plan.first_utc==current_slot && plan.forecast.bound &&
+        plan.forecast.price_region==market.region_generation &&
+        plan.forecast.price_revision==market.cache_revision &&
+        market.clock_trusted && market.current_price_valid && market.valid_until_utc>=current_slot+900;
     // Never display a plan from an earlier slot or from an uncalibrated model.
     const bool plan_ok=plan.has_plan &&
         validity==MpcFallback::None && arb_in.plan.computed_utc==plan.computed_utc &&
@@ -4532,9 +4557,9 @@ static void mpc_endpoint() {
         const bool eligible=h.slots>0 && q.slots==h.slots;
         snprintf(buf,buf_capacity,
             "%s{\"minutes\":%u,\"completed\":%u,\"aborted\":%u,\"last_end_utc\":%lld,"
-            "\"qualified\":%s,\"required_windows\":%u",
+            "\"qualified\":%s,\"required_windows\":%u,\"overlapping_this_boot\":%u",
             i?",":"",h.slots*15,h.completed,h.aborted,static_cast<long long>(h.last_end_utc),
-            eligible?"true":"false",horizon_windows_needed(h.slots));
+            eligible?"true":"false",horizon_windows_needed(h.slots),h.overlapping_this_boot);
         web.streamContent(buf);
         const char* names[]={"recent","heat_request","off_request","mixed"};
         const HorizonError* groups[]={&h.recent,&h.heating,&h.cooling,&h.mixed};
@@ -4636,7 +4661,7 @@ static void mpc_endpoint() {
         static_cast<long long>(plan.first_utc),plan_ok&&plan.first_heat?"true":"false",
         mpc_fallback_name(plan.planning_fallback),mpc_fallback_name(validity),
         bridge_status_name(bs),
-        static_cast<unsigned>(plan_ok?row_count:0),horizon_limit_name(hl),static_cast<unsigned>(hp),
+        static_cast<unsigned>(plan_ok?row_count:0),horizon_limit_name(hl),static_cast<unsigned>(current_price_count?hp:0),
         static_cast<unsigned>(hw),plan.target_c,plan.band.lower_c,plan.band.upper_c,
         energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures);
     web.streamContent(buf);
@@ -5368,6 +5393,8 @@ static void cottage_local_lan_worker(void*) {
         if(cottage_daikin_s21_needs_worker())cottage_daikin_s21_tick();
         if(cottage_haier_needs_worker())cottage_haier_tick();
         if(cottage_panasonic_needs_worker())cottage_panasonic_tick();
+        if(clock_ok() && !cottage_midea_selected() && uses_common_pump_state())
+            cottage_record_learning_request(optimizer_pump_state(time(nullptr),false));
         vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
@@ -5378,6 +5405,7 @@ void loop() {
     web.handleClient();
     cottage_wifi_loop();
     cottage_midea_discovery_tick();
+    cottage_midea_recovery_tick();
     // This is a once-per-selection task creation, not a polling/watchdog.
     // A saved Midea enrollment must also start after switching adapters in UI.
     static uint32_t last_midea_check_ms=0;
