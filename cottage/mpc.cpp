@@ -205,10 +205,12 @@ static MpcResult optimize_quarters(const Parameters& p, const State& initial,
         return interrupted(MpcStatus::ResourceLimit);
     current.fill(Node{});next.fill(Node{});parent.fill(no_parent);
     const auto required=initial.heat_requested?p.min_heat_minutes:p.min_off_minutes;
-    const size_t initial_age=std::min<size_t>(
-        initial.minutes_in_mode>=required?
-            std::max(quarters(required),initial.minutes_in_mode/slot_minutes):
-            initial.minutes_in_mode/slot_minutes,age_max);
+    // The initial mode may already be partway through a non-quarter dwell.
+    // Encode the first legal quarter boundary, not a rounded-down duration.
+    const auto remaining=required-std::min(required,initial.minutes_in_mode);
+    const size_t initial_age=std::min<size_t>(remaining?
+        quarters(required)-quarters(remaining):
+        std::max(quarters(required),initial.minutes_in_mode/slot_minutes),age_max);
     const size_t first=representatives*key(bin_of(initial.indoor_c),
         initial.heat_requested?1:0,initial_age,actions,age_dim);
     current[first]={0.0f,static_cast<float>(initial.indoor_c)};
@@ -514,14 +516,15 @@ Step replay_first_quarter(const Parameters& p,const State& initial,const Period&
     return right;
 }
 
-MpcResult optimize(const Parameters& p,const State& initial,const Period* periods,size_t count,
-                   size_t memory_budget_bytes,const MpcRunControls& controls) {
+// Keep the trial results and replay frames out of the regular ESP32 path.
+[[gnu::noinline]] static MpcResult optimize_with_first_quarter_switch(const Parameters& p,
+    const State& initial,const Period* periods,size_t count,size_t memory_budget_bytes,
+    const MpcRunControls& controls) {
     const auto clock=controls.monotonic_now_ms?controls.monotonic_now_ms:steady_now_ms;
-    const uint64_t started=controls.evaluate_first_quarter_switches?clock(controls.clock_context):0;
+    const uint64_t started=clock(controls.clock_context);
     auto best=optimize_quarters(p,initial,periods,count,memory_budget_bytes,controls);
     const bool feasible_quarter=best.status==MpcStatus::Ok;
-    if(!controls.evaluate_first_quarter_switches ||
-       (!feasible_quarter && best.status!=MpcStatus::Infeasible && best.status!=MpcStatus::ReplayFailed) ||
+    if((!feasible_quarter && best.status!=MpcStatus::Infeasible && best.status!=MpcStatus::ReplayFailed) ||
        !controls.permit_off || periods[0].defrost_capacity_factor!=1.0)
         return best;
 
@@ -607,5 +610,11 @@ MpcResult optimize(const Parameters& p,const State& initial,const Period* period
         }
     }
     return best;
+}
+MpcResult optimize(const Parameters& p,const State& initial,const Period* periods,size_t count,
+                   size_t memory_budget_bytes,const MpcRunControls& controls) {
+    if(controls.evaluate_first_quarter_switches)
+        return optimize_with_first_quarter_switch(p,initial,periods,count,memory_budget_bytes,controls);
+    return optimize_quarters(p,initial,periods,count,memory_budget_bytes,controls);
 }
 } // namespace enevina::cottage

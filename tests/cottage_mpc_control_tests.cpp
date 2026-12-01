@@ -699,6 +699,24 @@ void test_timed_first_quarter_reference() {
                 whole.cost_eur,shifted.cost_eur,whole.final_c,shifted.final_c);
 }
 
+void test_remaining_dwell_on_nonquarter_boundary() {
+    Parameters p=closed_loop::true_cottage();
+    p.thermal_mass_kwh_per_c=1.0;
+    p.loss_kw_per_c=0.1;
+    p.heat_kw_at_zero_c=4;
+    p.heat_kw_change_per_outdoor_c=0;
+    p.planning_min_c=11.5;
+    p.maximum_indoor_c=13.05;
+    p.min_heat_minutes=20;
+    p.min_off_minutes=30;
+    p.identified_response=true;
+    const State initial{12,true,8};
+    const Period periods[]={{10,0.06,0,1},{10,0.60,0,1}};
+    const auto legal=optimize(p,initial,periods,2);
+    CHECK(legal.status==MpcStatus::Ok && legal.heat_16_c[0] && !legal.heat_16_c[1]);
+    p.min_heat_minutes=24;
+    CHECK(optimize(p,initial,periods,2).status!=MpcStatus::Ok);
+}
 void test_afterheat_is_consistent() {
     // MPC search and exact replay use the same after-heat term.
     Parameters p=closed_loop::true_cottage();
@@ -959,6 +977,7 @@ int main() {
     test_short_horizon_economic_reference();
     test_equal_price_tie_keeps_existing_off_request();
     test_timed_first_quarter_reference();
+    test_remaining_dwell_on_nonquarter_boundary();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}
     std::puts("cottage_mpc_control_tests: all passed");
