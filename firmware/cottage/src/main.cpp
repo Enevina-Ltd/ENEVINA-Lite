@@ -4761,6 +4761,9 @@ static void weather_forecast_endpoint() {
 // Plan timeline: price classes over the published horizon with the SAME
 // classification and profile call as the live controller. No predicted indoor
 // temperature or cost is produced (no calibrated building model exists).
+// Keep the full site/tariff snapshot out of the arbiter call stack.
+[[gnu::noinline]] static void history_meter_and_tariff(HistoryInputs& in,int64_t now,
+                                                      const ShellyTelemetry& st);
 // Gathers one history sample from live state: only fresh, validated values;
 // everything else stays missing. The outdoor value is the measured outdoor
 // sensor when there is one, otherwise the weather FORECAST, flagged as such.
@@ -4810,21 +4813,6 @@ static enevina::cottage::HistoryInputs history_collect() {
         in.pump_online=valid_cn105(cp,now) || sse_fresh;
         in.setpoint_valid=valid_cn105(cp,now);in.setpoint_c=cp.setpoint_c;
     }
-    in.power_valid=valid_shelly(st,now);in.power_w=st.watts;
-    in.power_sample_utc=st.captured_utc;
-    const auto meter_settings=site_settings_snapshot();
-    auto scope=meter_settings.shelly_scope;
-    if(scope==ShellyScope::HeatPump &&
-       (!st.meter_identity || st.meter_identity!=confirmed_shelly_meter_identity(meter_settings)))
-        scope=ShellyScope::Unknown;
-    in.power_scope=static_cast<uint8_t>(scope);
-    const auto market=enevina_firmware::market_status();
-    in.prices_ok=market.current_price_valid && market_matches_site(market,meter_settings);
-    double total=0;
-    if(in.prices_ok && site_slot_total_price((now/900)*900,market.current_spot_eur_per_kwh,total)) {
-        in.price_valid=true;in.price_per_kwh=total;
-        in.price_currency=enevina::cottage::history_currency_id(market.currency);
-    }
     // History records the same *proposal* selected by the live MPC/price/
     // thermostat arbiter. It never claims that the pump executed the action;
     // separately counted confirmed commands carry that evidence.
@@ -4837,7 +4825,26 @@ static enevina::cottage::HistoryInputs history_collect() {
     in.reset_reason=boot_reset_reason_code;
     in.ota_good_version=cottage_ota_good_version();
     in.ota_upgrade_event_version=cottage_ota_recorded_upgrade_version();
+    history_meter_and_tariff(in,now,st);
     return in;
+}
+[[gnu::noinline]] static void history_meter_and_tariff(HistoryInputs& in,int64_t now,
+                                                      const ShellyTelemetry& st) {
+    in.power_valid=valid_shelly(st,now);in.power_w=st.watts;
+    in.power_sample_utc=st.captured_utc;
+    const auto meter_settings=site_settings_snapshot();
+    auto scope=meter_settings.shelly_scope;
+    if(scope==ShellyScope::HeatPump &&
+       (!st.meter_identity || st.meter_identity!=confirmed_shelly_meter_identity(meter_settings)))
+        scope=ShellyScope::Unknown;
+    in.power_scope=static_cast<uint8_t>(scope);
+    const auto market=enevina_firmware::market_status();
+    in.prices_ok=market.current_price_valid && market_matches_site(market,meter_settings);
+    double total=0;
+    if(in.prices_ok && site_region_total_price(meter_settings,(now/900)*900,market.current_spot_eur_per_kwh,total)) {
+        in.price_valid=true;in.price_per_kwh=total;
+        in.price_currency=enevina::cottage::history_currency_id(market.currency);
+    }
 }
 // GET /api/freshness: which data the device is using, how old it is, when it
 // expires and what the controller does if it is missing (same rules as the
