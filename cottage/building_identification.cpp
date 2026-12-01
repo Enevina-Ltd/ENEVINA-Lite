@@ -271,6 +271,44 @@ void BuildingIdentifier::clear_horizons() {
     // No full object temporary on the ESP task stack.
     for(auto& h:horizons_)new(&h) HorizonState{};
 }
+void BuildingIdentifier::retain_horizon_sample(HorizonState& h,const HorizonSample& sample) {
+    // At most a quarter of the existing storage is reserved for each
+    // request regime (mixed windows can satisfy both). This retains at
+    // least the latest half of all independent endpoints. No extra
+    // checkpoint bytes, no overlapping evidence, and no error-dependent
+    // selection. Old evidence still expires under the existing age limit.
+    constexpr unsigned reserve=horizon_ring/4;
+    if(h.count==horizon_ring) {
+        unsigned heat=unsigned((sample.regime&1)!=0);
+        unsigned off=unsigned((sample.regime&2)!=0);
+        for(const auto& x:h.recent) {
+            heat+=unsigned((x.regime&1)!=0);
+            off+=unsigned((x.regime&2)!=0);
+        }
+        // The oldest eligible endpoint is removed. Prefer dropping the
+        // chronological oldest if it is already outside the valid age.
+        unsigned evict=0;
+        for(;evict<horizon_ring;++evict) {
+            const auto& x=h.recent[(h.head+evict)%horizon_ring];
+            if(sample.end_utc-x.end_utc>CalibrationLimits::stale_validation_s ||
+               (((x.regime&1)==0 || heat>reserve) &&
+                ((x.regime&2)==0 || off>reserve)))break;
+        }
+        // The two reserves together are smaller than the ring, so there
+        // must be an eligible endpoint. Keep the conventional FIFO path
+        // for its usual case and preserve the chronological wire layout.
+        if(evict>0 && evict<horizon_ring) {
+            for(unsigned j=evict;j+1<horizon_ring;++j)
+                h.recent[(h.head+j)%horizon_ring]=h.recent[(h.head+j+1)%horizon_ring];
+            h.recent[(h.head+horizon_ring-1)%horizon_ring]=sample;
+            return;
+        }
+    }
+    h.recent[h.head]=sample;
+    h.head=(h.head+1)%horizon_ring;
+    h.count=std::min<unsigned>(h.count+1,horizon_ring);
+}
+
 void BuildingIdentifier::horizon_step(const SlotObservation& o,unsigned starts,unsigned stops) {
     if(!learning_ok_) {abort_horizons();return;}
     // Conditional model validation: later observed outdoor and gateway
@@ -317,10 +355,8 @@ void BuildingIdentifier::horizon_step(const SlotObservation& o,unsigned starts,u
             // Keep independent evidence in earliest-finish order. Never
             // select windows by how close their forecast was to the result.
             if(f.start_utc>=h.last_end_utc) {
-                h.recent[h.head]={static_cast<float>(f.pred-o.indoor_end_c),
-                    static_cast<float>(f.timing_bound),f.next_utc,f.regime};
-                h.head=(h.head+1)%horizon_ring;
-                h.count=std::min<unsigned>(h.count+1,horizon_ring);
+                retain_horizon_sample(h,{static_cast<float>(f.pred-o.indoor_end_c),
+                    static_cast<float>(f.timing_bound),f.next_utc,f.regime});
                 ++h.completed;
                 h.last_end_utc=f.next_utc;
             } else ++h.overlapping_this_boot;

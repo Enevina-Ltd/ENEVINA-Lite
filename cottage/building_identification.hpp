@@ -317,6 +317,9 @@ private:
         unsigned head=0,count=0;
         std::array<HorizonSample,horizon_ring> recent{};
     };
+    // Retain a bounded set of disjoint observations, including rare
+    // heating regimes; selection must not depend on prediction error.
+    static void retain_horizon_sample(HorizonState& h,const HorizonSample& sample);
     std::array<HorizonState,validation_horizon_slots.size()> horizons_{};
     double heat_demand(const SlotObservation& o,double indoor_c) const;
     double requested_heat_fraction(const SlotObservation& o,double indoor_c) const;

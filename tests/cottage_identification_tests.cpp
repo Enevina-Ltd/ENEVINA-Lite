@@ -191,6 +191,54 @@ void test_independent_horizon_validation() {
     CHECK(restored.report(sim.utc).horizons[0].completed==saved.horizons[0].completed);
 }
 
+void test_sparse_heating_validation_retention() {
+    Sim sim;
+    BuildingIdentifier id;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    // Four disjoint heating-containing intervals really occurred. Do not
+    // manufacture heat from the lifetime counters or the current OFF state.
+    auto before=id.report(sim.utc);
+    CHECK(before.horizons[0].heating.count+before.horizons[0].mixed.count>=4);
+    // Sustained mild weather/internal gains can eliminate heating for hours.
+    // 48 consecutive OFF endpoints used to erase every heating endpoint.
+    sim.always_off=true;
+    for(int i=0;i<64;++i) {
+        auto o=sim.step();
+        // Keep valid thermal-domain input instead of cooling the simulated
+        // building out of its operating range during the long OFF stretch.
+        o.indoor_start_c=11.6;o.indoor_end_c=11.6;o.outdoor_c=8.0;
+        id.add(o);
+    }
+    const auto after=id.report(sim.utc);
+    const auto& h=after.horizons[0];
+    CHECK(h.completed>=before.horizons[0].completed+48);
+    CHECK(h.recent.count<=48);
+    CHECK(h.heating.count+h.mixed.count>=4);
+    CHECK(h.cooling.count+h.mixed.count>=24);
+    CHECK(h.recent.count==h.heating.count+h.cooling.count+h.mixed.count);
+    // The existing checkpoint layout must accept the non-FIFO but still
+    // chronological disjoint evidence, without changing sample counts.
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> model{};
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    size_t n=0,v=0;
+    CHECK(id.save(42,model.data(),model.size(),n));
+    const auto fingerprint=BuildingIdentifier::checkpoint_fingerprint(model.data(),n);
+    CHECK(id.save_validation(42,fingerprint,validation.data(),validation.size(),v));
+    BuildingIdentifier restored;
+    CHECK(restored.load(42,model.data(),n));
+    CHECK(restored.load_validation(42,fingerprint,validation.data(),v));
+    const auto r=restored.report(sim.utc);
+    CHECK(r.samples==after.samples);
+    CHECK(r.horizons[0].heating.count==h.heating.count);
+    CHECK(r.horizons[0].mixed.count==h.mixed.count);
+    CHECK(r.horizons[0].recent.rms_c==h.recent.rms_c);
+    CHECK(r.horizons[0].recent.bias_c==h.recent.bias_c);
+    // Evidence from an earlier regime is never qualified after expiry.
+    CHECK(restored.report(sim.utc+CalibrationLimits::stale_validation_s+900)
+        .horizons[0].recent.count==0);
+    CHECK(qualify_horizon(r,sim.utc+CalibrationLimits::stale_validation_s+900).slots==0);
+}
+
 void test_midea_legacy_key_preserves_model_and_validation() {
     Sim sim;
     BuildingIdentifier previous;
@@ -1166,6 +1214,7 @@ int main() {
     test_multiple_request_transitions();
     test_stable_request_recovers_without_invented_transition();
     test_independent_horizon_validation();
+    test_sparse_heating_validation_retention();
     test_midea_legacy_key_preserves_model_and_validation();
     test_validation_pairing_after_rejected_observation();
     test_native_thermostat_outage_not_trained();
