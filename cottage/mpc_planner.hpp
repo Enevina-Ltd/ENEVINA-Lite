@@ -31,6 +31,7 @@ struct PlannerInput {
     double target_c=0;
     ComfortLimits limits{};          // owner's hard comfort limits (0 = unset)
     OptimizationProfile profile=OptimizationProfile::Balanced;
+    double price_advantage_fraction=0.10;
     bool temperature_fresh=false;
     double indoor_c=0;
     bool pump_state_known=false;
@@ -73,6 +74,12 @@ struct PlannerOutput {
     double uncertainty_c=0; // largest directional endpoint margin actually applied
     size_t rows=0;
 };
+
+// Replay the existing price controller using the same model, known tariff,
+// dwell and thermal limits. Prefer it only for comparable terminal heat.
+bool price_control_dominates(const PlannerInput& in,const Parameters& p,const State& initial,
+                             const Period* periods,size_t available,size_t priced,
+                             const MpcResult& mpc,double terminal_min_c);
 
 // `rows` may be null; otherwise it must hold max_horizon_slots entries.
 PlannerOutput plan_mpc(const PlannerInput& in, PlanRow* rows);

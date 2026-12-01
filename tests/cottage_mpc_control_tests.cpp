@@ -636,6 +636,31 @@ void test_equal_price_tie_keeps_existing_off_request() {
     CHECK(r.status==MpcStatus::Ok && r.starts==0);
     CHECK(r.cost_eur==0 && r.final_c>=controls.terminal_min_c);
 }
+void test_price_baseline_requires_matching_heat_stock_and_comfort() {
+    auto p=closed_loop::true_cottage();
+    p.planning_min_c=21;p.maximum_indoor_c=22;
+    p.min_heat_minutes=p.min_off_minutes=30;
+    p.variable_setpoints=true;
+    const State initial{21.5,false,60};
+    PlannerInput input{};
+    input.target_c=21.5;
+    input.pump_limits={22,23,1,true,true};
+    std::array<Period,24> periods{};
+    for(auto& d:periods)d={21.5,0.2,0,1};
+    MpcResult mpc{};
+    mpc.status=MpcStatus::Ok;mpc.count=8;
+    mpc.final_c=21.52;mpc.cost_eur=0.4;
+    CHECK(price_control_dominates(input,p,initial,periods.data(),24,24,mpc,21.5));
+    CHECK(!price_control_dominates(input,p,initial,periods.data(),8,24,mpc,21.5));
+    CHECK(!price_control_dominates(input,p,initial,periods.data(),24,24,mpc,21.51));
+    mpc.final_c=21.6;
+    CHECK(!price_control_dominates(input,p,initial,periods.data(),24,24,mpc,21.5));
+    mpc.final_c=21.5;mpc.cost_eur=-0.1;
+    CHECK(!price_control_dominates(input,p,initial,periods.data(),24,24,mpc,21.5));
+    mpc.cost_eur=0.4;periods[2].lower_margin_c=0.7;
+    CHECK(!price_control_dominates(input,p,initial,periods.data(),24,24,mpc,21.5));
+}
+
 void test_timed_midea_dispatch_phases_and_receipt() {
     auto in=base_input();
     in.plan=good_plan(false);
@@ -1053,6 +1078,7 @@ int main() {
     test_equal_price_tie_keeps_existing_off_request();
     test_timed_first_quarter_reference();
     test_timed_midea_dispatch_phases_and_receipt();
+    test_price_baseline_requires_matching_heat_stock_and_comfort();
     test_remaining_dwell_on_nonquarter_boundary();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}

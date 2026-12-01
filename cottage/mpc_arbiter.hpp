@@ -23,7 +23,7 @@ enum class MpcFallback : uint8_t {
     SolverTimeout, PlanStale, PlanInputsChanged, BelowComfortFloor,
     AboveComfortCeiling, ResourceLimit, SyntheticModelOnly, ComfortLimitsInvalid, DefrostHold,
     LowTargetReached, LowTemperatureBand, MaintenanceElectricLearning, TimedActuationUnavailable,
-    PumpElectricLearning
+    PumpElectricLearning, PriceControlDominates
 };
 
 // Exact revisions of the forecast inputs used for this decision.
@@ -418,6 +418,7 @@ inline const char* mpc_fallback_name(MpcFallback f) {
     case MpcFallback::LowTemperatureBand:return "LOW_TEMPERATURE_BAND";
     case MpcFallback::MaintenanceElectricLearning:return "MAINTENANCE_ELECTRIC_LEARNING";
     case MpcFallback::PumpElectricLearning:return "PUMP_ELECTRIC_LEARNING";
+    case MpcFallback::PriceControlDominates:return "PRICE_CONTROL_DOMINATES";
     case MpcFallback::TimedActuationUnavailable:return "TIMED_ACTUATION_UNAVAILABLE";
     }
     return "UNKNOWN";

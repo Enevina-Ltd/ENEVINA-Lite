@@ -1,4 +1,5 @@
 #include "cottage/mpc_planner.hpp"
+#include "cottage/mitsubishi_control_policy.hpp"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -27,6 +28,64 @@ bool choose_setpoints(const PumpHeatingLimits& limits,const ComfortBand& band,
     return true;
 }
 }
+bool price_control_dominates(const PlannerInput& in,const Parameters& p,const State& initial,
+                             const Period* periods,size_t available,size_t priced,
+                             const MpcResult& mpc,double terminal_min_c) {
+    if(!periods || mpc.status!=MpcStatus::Ok || !mpc.count || mpc.count>available ||
+       priced<mpc.count || mpc.count>max_horizon_slots || !std::isfinite(mpc.final_c) ||
+       !std::isfinite(mpc.cost_eur) || !std::isfinite(terminal_min_c))return false;
+    BootstrapInput input{};
+    input.heating=in.pump_limits;
+    input.indoor_fresh=true;
+    input.desired_room_c=in.target_c;
+    input.below_native_minimum_cycle=input.heating.off && input.heating.heating;
+    input.price_limit_scale=in.currency_scale;
+    input.min_price_advantage_eur_per_kwh=0.005*in.currency_scale;
+    size_t window=0;
+    std::array<double,16> prices{};
+    if(!apply_profile(input,in.profile,in.limits.min_c,in.limits.max_c,
+                      in.price_advantage_fraction,window) || window>prices.size())return false;
+    // The true price policy may have more tariff data than the weather
+    // bridge did. Do not compare if we cannot reproduce its look-ahead.
+    if(std::min(priced,mpc.count-1+window)>available)return false;
+    State current=initial;
+    double request=current.heat_requested?in.pump_setpoint_c:0;
+    double baseline_cost=0;
+    unsigned starts=0;
+    for(size_t i=0;i<mpc.count;++i) {
+        const auto n=std::min(window,priced-i);
+        for(size_t k=0;k<n;++k)prices[k]=periods[i+k].total_price_eur_per_kwh;
+        input.indoor_c=current.indoor_c;
+        input.next_total_prices=prices.data();
+        input.price_count=n;
+        input.prices_contiguous_and_fresh=n>=8;
+        ControlSnapshot gate{};
+        gate.armed=gate.heating_mode=gate.temperature_fresh=gate.market_fresh=true;
+        gate.cn105_link_fresh=gate.bridge_get_ok=true;
+        gate.current_heat=current.heat_requested;
+        gate.current_setpoint_c=request;
+        gate.ms_since_mode_change=current.minutes_in_mode*60000u;
+        gate.proposal=bootstrap_price_decision(input);
+        if(gate.proposal.action==BootstrapAction::Unavailable)return false;
+        const auto action=choose_pump_control(gate,in.pump_limits,HeatTransition::Combined);
+        if(action.step==ControlStep::SetOff)request=0;
+        else if(action.step!=ControlStep::None)request=action.target_c;
+        starts+=request>0 && !current.heat_requested;
+        const auto step=advance_setpoint(p,current,periods[i],request);
+        current=step.next;
+        if(!std::isfinite(current.indoor_c) || !std::isfinite(step.cost_eur) ||
+           current.indoor_c<p.planning_min_c+p.planning_uncertainty_c+periods[i].lower_margin_c ||
+           current.indoor_c>p.maximum_indoor_c-periods[i].upper_margin_c)return false;
+        baseline_cost+=step.cost_eur;
+    }
+    // Both results preserve the planned minimum and end at equivalent
+    // temperature (0.05 C numerical resolution for stock comparison).
+    if(current.indoor_c+1e-8<terminal_min_c || std::fabs(current.indoor_c-mpc.final_c)>0.05)
+        return false;
+    const auto difference=baseline_cost-mpc.cost_eur;
+    return difference<-1e-8 || (std::fabs(difference)<=1e-8 && starts<mpc.starts);
+}
+
 PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     CalibrationReport scratch{};
     PlannerOutput out{};
@@ -235,6 +294,9 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
         count=shorter;in.horizon->limit=HorizonLimit::ModelValidation;
     }
     b.count=count;
+    if(in.require_pump_energy_model && price_control_dominates(in,p,initial,periods,available,
+            in.horizon->price_slots,out.result,controls.terminal_min_c))
+        return no_plan(MpcFallback::PriceControlDominates);
     out.params=p;
     for(size_t i=0;i<count;++i)out.uncertainty_c=std::max({out.uncertainty_c,periods[i].lower_margin_c,periods[i].upper_margin_c});
     out.energy_in_kwh=kwh;

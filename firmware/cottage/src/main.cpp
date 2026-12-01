@@ -3526,7 +3526,8 @@ static void optimizer_worker(void*) {
             pi.settings_generation=optimizer_site_generation;
             pi.forecast=plan_forecast_identity(ms,ws);
             pi.limits=owner_comfort_limits();
-            pi.profile=site_settings_snapshot().profile;
+            pi.profile=meter_site.profile;
+            pi.price_advantage_fraction=meter_site.min_price_advantage_fraction;
             pi.controls.evaluate_first_quarter_switches=midea && pi.meter_pump_only &&
                 view.protocol==enevina::PumpRoomProtocol::MideaV3Ac && cottage_midea_automatic_enabled();
             pi.controls.hold_initial_first_quarter_request=true;
