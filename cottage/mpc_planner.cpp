@@ -152,6 +152,7 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
             return no_plan(MpcFallback::SolverFailed);
         if(error==ModelBuildError::None) {
             if(rec.maintenance_storage && !kwh)return no_plan(MpcFallback::MaintenanceElectricLearning);
+            controls.evaluate_first_quarter_switches=in.controls.evaluate_first_quarter_switches && kwh;
             const double gain_kw=std::clamp(m.gain_rise_k*p.loss_kw_per_c,-29.0,29.0);
             bool envelope_ok=true;
             for(size_t i=0;i<count;++i) {
@@ -244,18 +245,20 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
     rec.planning_fallback=MpcFallback::None;
     rec.first_heat=out.result.heat_16_c[0]!=0;
     rec.first_setpoint_c=out.result.setpoint_c100[0]/100.0;
+    rec.within_first_quarter=out.result.within_first_quarter;
     State s=initial;
     double energy=0,cost=0;
     for(size_t i=0;i<out.result.count;++i) {
         const double setpoint=out.result.setpoint_c100[i]/100.0;
         const bool heat=setpoint>0;
-        const Step st=advance_setpoint(p,s,periods[i],setpoint);
+        const auto timing=i==0?out.result.within_first_quarter:FirstQuarterSwitch{};
+        const Step st=replay_first_quarter(p,s,periods[i],setpoint,timing);
         s=st.next;
         energy+=st.electric_kwh;cost+=st.cost_eur;
         if(rows) {
             PlanRow& r=rows[i];
             r.utc=b.first_utc+static_cast<int64_t>(i)*900;
-            r.heat=heat;r.setpoint_c=setpoint;
+            r.heat=heat;r.setpoint_c=setpoint;r.within_slot=timing;
             r.indoor_c=s.indoor_c;r.outdoor_c=periods[i].outdoor_c;
             r.price=periods[i].total_price_eur_per_kwh;
             r.energy_kwh=kwh?st.electric_kwh:nan;

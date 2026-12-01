@@ -622,6 +622,101 @@ void test_equal_price_tie_keeps_existing_off_request() {
     CHECK(r.status==MpcStatus::Ok && r.starts==0);
     CHECK(r.cost_eur==0 && r.final_c>=controls.terminal_min_c);
 }
+void test_timed_first_quarter_reference() {
+    Parameters p=closed_loop::true_cottage();
+    p.thermal_mass_kwh_per_c=1.0;
+    p.loss_kw_per_c=0.1;
+    p.heat_kw_at_zero_c=4;
+    p.heat_kw_change_per_outdoor_c=0;
+    p.planning_min_c=11.5;
+    p.maximum_indoor_c=12.6;
+    p.min_heat_minutes=7;
+    p.min_off_minutes=30;
+    p.identified_response=true;
+    p.identified_electric=true;
+    p.electric_on_kw=1.2;
+    p.electric_intercept_kw=0.01;
+    p.switching_penalty_eur=0;
+    const State initial{12,true,60};
+    const Period price{10,-0.20,0,1};
+    MpcRunControls controls{};
+    controls.terminal_min_c=11.9;
+    const auto regular=optimize(p,initial,&price,1,3*1024*1024,controls);
+    CHECK(regular.status==MpcStatus::Ok && !regular.heat_16_c[0]);
+    controls.evaluate_first_quarter_switches=true;
+    const auto timed=optimize(p,initial,&price,1,3*1024*1024,controls);
+    CHECK(timed.status==MpcStatus::Ok && timed.heat_16_c[0] && timed.starts==0);
+    CHECK(timed.within_first_quarter.minute==7 && timed.within_first_quarter.next_setpoint_c==0);
+    CHECK(timed.final_c>=regular.final_c && timed.cost_eur<regular.cost_eur);
+    // Independent analytic integration: 7/60 h at 1.2 kW, quarter-hour standby.
+    const double expected_kwh=1.2*7/60+0.01/4;
+    CHECK(std::fabs(timed.electric_kwh-expected_kwh)<1e-10);
+    const double peak=10+(12-10)*std::exp(-0.1*7/60)+40*(1-std::exp(-0.1*7/60));
+    const double end=10+(peak-10)*std::exp(-0.1*8/60);
+    CHECK(peak<=p.maximum_indoor_c && std::fabs(timed.final_c-end)<1e-10);
+    const auto replay=replay_first_quarter(p,initial,price,16,timed.within_first_quarter);
+    CHECK(std::fabs(replay.cost_eur-timed.cost_eur)<1e-10 && !replay.next.heat_requested);
+    CHECK(replay.next.minutes_in_mode==8);
+    CHECK(!std::isfinite(replay_first_quarter(p,initial,price,16,{15,0}).next.indoor_c));
+
+    // A seven-minute stop can make a previously infeasible quarter safe.
+    const auto rescued=optimize(p,State{12,true,0},&price,1,3*1024*1024,controls);
+    CHECK(rescued.status==MpcStatus::Ok && rescued.within_first_quarter.minute==7);
+    auto stricter=p;
+    stricter.min_heat_minutes=15;
+    const auto blocked=optimize(stricter,State{12,true,0},&price,1,3*1024*1024,controls);
+    CHECK(blocked.status!=MpcStatus::Ok);
+
+    auto startup=p;
+    startup.electric_start_delta_kw=0.2;
+    const auto pulse=replay_first_quarter(startup,State{12,false,60},price,16,{7,0});
+    CHECK(std::fabs(pulse.electric_kwh-expected_kwh-0.05)<1e-10);
+    auto flat=price;
+    flat.total_price_eur_per_kwh=0;
+    const auto flat_plan=optimize(p,initial,&flat,1,3*1024*1024,controls);
+    CHECK(flat_plan.status==MpcStatus::Ok && !flat_plan.within_first_quarter.minute);
+
+    // In a mild cheap quarter followed by an expensive cold one, the full
+    // cheap request breaches the ceiling. Test the shorter shift at a
+    // terminal temperature at least as high as the regular plan.
+    p.min_off_minutes=7;
+    p.heat_kw_at_zero_c=2.5;
+    p.heat_kw_change_per_outdoor_c=0.15;
+    p.planning_min_c=11.2;
+    const State off{12,false,60};
+    const Period forecast[]={{10,0.03,0,1},{-10,0.40,0,1}};
+    controls.terminal_min_c=11.6;
+    auto whole_controls=controls;
+    whole_controls.evaluate_first_quarter_switches=false;
+    const auto whole=optimize(p,off,forecast,2,3*1024*1024,whole_controls);
+    const auto shifted=optimize(p,off,forecast,2,3*1024*1024,controls);
+    CHECK(whole.status==MpcStatus::Ok && shifted.status==MpcStatus::Ok);
+    CHECK(!whole.heat_16_c[0] && whole.heat_16_c[1]);
+    CHECK(shifted.within_first_quarter.minute>0 && !shifted.heat_16_c[1]);
+    CHECK(shifted.final_c>=whole.final_c && shifted.minimum_c>=p.planning_min_c);
+    CHECK(shifted.starts==whole.starts && shifted.cost_eur<whole.cost_eur);
+    std::printf("Timed positive-tariff reference: regular %.6f timed %.6f EUR, terminal %.4f / %.4f C\n",
+                whole.cost_eur,shifted.cost_eur,whole.final_c,shifted.final_c);
+}
+
+void test_remaining_dwell_on_nonquarter_boundary() {
+    Parameters p=closed_loop::true_cottage();
+    p.thermal_mass_kwh_per_c=1.0;
+    p.loss_kw_per_c=0.1;
+    p.heat_kw_at_zero_c=4;
+    p.heat_kw_change_per_outdoor_c=0;
+    p.planning_min_c=11.5;
+    p.maximum_indoor_c=13.05;
+    p.min_heat_minutes=20;
+    p.min_off_minutes=30;
+    p.identified_response=true;
+    const State initial{12,true,8};
+    const Period periods[]={{10,0.06,0,1},{10,0.60,0,1}};
+    const auto legal=optimize(p,initial,periods,2);
+    CHECK(legal.status==MpcStatus::Ok && legal.heat_16_c[0] && !legal.heat_16_c[1]);
+    p.min_heat_minutes=24;
+    CHECK(optimize(p,initial,periods,2).status!=MpcStatus::Ok);
+}
 void test_afterheat_is_consistent() {
     // MPC search and exact replay use the same after-heat term.
     Parameters p=closed_loop::true_cottage();
@@ -881,6 +976,8 @@ int main() {
     test_terminal_stock_value_is_bounded_and_not_billed();
     test_short_horizon_economic_reference();
     test_equal_price_tie_keeps_existing_off_request();
+    test_timed_first_quarter_reference();
+    test_remaining_dwell_on_nonquarter_boundary();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}
     std::puts("cottage_mpc_control_tests: all passed");

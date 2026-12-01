@@ -1606,11 +1606,15 @@ void cottage_midea_service_worker(void*) {
         xSemaphoreGive(mutex);
         if(same_identity && (action || attempted))
             cottage_record_learning_request(cottage_midea_room_state());
-        // At most one faster read-only retry per normal polling cycle.
-        // No physical SET retry, new worker, or extended freshness window.
-        const bool fast_read_retry=!action && connected && selected && ready &&
-            within_window && same_identity && !fast_read_retry_used &&
+        // Reobserve the same pump promptly after an unconfirmed V3 OFF.
+        // The normal read cannot acknowledge or resend the command.
+        const bool unconfirmed_off=action && attempted && cfg.protocol==3 &&
+            receipt.sent && patch.changed==enevina::midea::ControlPower && !patch.power &&
+            result==enevina::midea::ReadStatus::ControlNotConfirmed;
+        const bool poll_missed=!action && !fast_read_retry_used &&
             (read_deferred || (attempted && result==enevina::midea::ReadStatus::ConnectionFailed));
+        const bool fast_read_retry=same_identity && connected && selected && ready &&
+            within_window && (unconfirmed_off || poll_missed);
         fast_read_retry_used=fast_read_retry;
         ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(
             deferred_for_budget?500u:fast_read_retry?5000u:30000u));

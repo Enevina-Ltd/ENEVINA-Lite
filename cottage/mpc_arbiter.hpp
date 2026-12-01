@@ -22,7 +22,7 @@ enum class MpcFallback : uint8_t {
     HorizonTooShort, PumpStateUnknown, TemperatureStale, SolverFailed,
     SolverTimeout, PlanStale, PlanInputsChanged, BelowComfortFloor,
     AboveComfortCeiling, ResourceLimit, SyntheticModelOnly, ComfortLimitsInvalid, DefrostHold,
-    LowTargetReached, LowTemperatureBand, MaintenanceElectricLearning
+    LowTargetReached, LowTemperatureBand, MaintenanceElectricLearning, TimedActuationUnavailable
 };
 
 // Exact revisions of the forecast inputs used for this decision.
@@ -61,6 +61,7 @@ struct MpcPlanRecord {
     ComfortBand band{};
     ComfortLimits limits{};   // owner's hard limits the band was built from
     size_t count=0;
+    FirstQuarterSwitch within_first_quarter{};
 };
 
 struct ArbiterInput {
@@ -151,6 +152,8 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(!p.has_plan) return p.planning_fallback==MpcFallback::None?
         MpcFallback::SolverFailed:p.planning_fallback;
     if(p.status!=MpcStatus::Ok || p.count==0) return fallback_for_status(p.status);
+    // A timed preview must not be sent as an ordinary full-slot command.
+    if(p.within_first_quarter.minute)return MpcFallback::TimedActuationUnavailable;
     if(p.count>in.validated_slots || p.model_revision!=in.model_revision)
         return MpcFallback::ModelValidating;
     // Never use a stale plan: only inside the slot it was computed for.
@@ -354,6 +357,7 @@ inline const char* mpc_fallback_name(MpcFallback f) {
     case MpcFallback::LowTargetReached:return "LOW_TARGET_REACHED";
     case MpcFallback::LowTemperatureBand:return "LOW_TEMPERATURE_BAND";
     case MpcFallback::MaintenanceElectricLearning:return "MAINTENANCE_ELECTRIC_LEARNING";
+    case MpcFallback::TimedActuationUnavailable:return "TIMED_ACTUATION_UNAVAILABLE";
     }
     return "UNKNOWN";
 }

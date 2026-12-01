@@ -21,6 +21,8 @@ constexpr uint16_t default_port=6444;
 constexpr uint32_t read_timeout_ms=2000;
 constexpr uint32_t max_read_ms=9500;
 constexpr uint32_t max_prewrite_ms=12000;
+// TCP connect, authentication, stabilization and enough time for a state query.
+constexpr uint32_t min_v3_readback_ms=5000;
 std::atomic<uint8_t> last_v3_read_detail_code{0};
 std::atomic<uint8_t> last_v3_reply_opcode_code{0};
 
@@ -257,7 +259,7 @@ private:
 
 ReadStatus read_model(const char* host,uint64_t device_id,const Credential* creds,
                       State& reading,bool negotiate,uint32_t expected_configuration_generation,
-                      uint32_t requested_fields=0) {
+                      uint32_t requested_fields=0,uint32_t read_budget_ms=max_read_ms) {
     last_v3_read_detail_code.store(0);last_v3_reply_opcode_code.store(0);
     IPAddress ip;
     if(!host || !ip.fromString(host) || !allowed_lan_address(ip))return ReadStatus::InvalidAddress;
@@ -265,7 +267,7 @@ ReadStatus read_model(const char* host,uint64_t device_id,const Credential* cred
     const ReadIdentity expected=identity(ip,device_id,creds!=nullptr,expected_configuration_generation);
     if(!identity_current(expected))return ReadStatus::ResourceBusy;
     bind_cache(expected);
-    Budget overall{static_cast<uint32_t>(millis()),max_read_ms};
+    Budget overall{static_cast<uint32_t>(millis()),read_budget_ms};
     if(negotiate)discover_identity(ip,expected);
     if(cache.appliance_type && cache.appliance_type!=0xac)return ReadStatus::UnsupportedState;
     LanSession session(device_id,creds);
@@ -424,16 +426,29 @@ ReadStatus write_model(const char* host,uint64_t id,const Credential* creds,
     // One physical SET only. A dropped/ambiguous ACK never causes a retry.
     session.drain(500);
     session.close();
-    State fresh{};
-    const ReadStatus checked=read_model(host,id,creds,fresh,false,
-                                       expected_configuration_generation,patch.changed);
-    if(cottage_wifi_link_generation()!=expected_wifi_generation ||
-       site_settings_endpoint_generation()!=expected_endpoint_generation ||
-       !cottage_midea_configuration_current(expected_configuration_generation) ||
-       checked!=ReadStatus::Ok || !ac_control_confirmed(original,fresh,patch))
-        return ReadStatus::ControlNotConfirmed;
-    confirmed=fresh;
-    return ReadStatus::Ok;
+    const auto same_device=[&]() {
+        return WiFi.status()==WL_CONNECTED &&
+            cottage_wifi_link_generation()==expected_wifi_generation &&
+            site_settings_endpoint_generation()==expected_endpoint_generation &&
+            cottage_midea_configuration_current(expected_configuration_generation);
+    };
+    // A V3 appliance can be slow to report OFF. Keep the existing read
+    // budget and exact full-state check, with at most one extra fresh GET.
+    const bool retry_off=creds && patch.changed==ControlPower && !patch.power;
+    Budget verify{static_cast<uint32_t>(millis()),max_read_ms};
+    for(unsigned attempt=0;attempt<2;++attempt) {
+        if(!same_device())break;
+        if(attempt && (!retry_off || verify.left()<min_v3_readback_ms))break;
+        State fresh{};
+        const ReadStatus checked=read_model(host,id,creds,fresh,false,
+            expected_configuration_generation,patch.changed,verify.left());
+        if(!same_device())break;
+        if(checked==ReadStatus::Ok && ac_control_confirmed(original,fresh,patch)) {
+            confirmed=fresh;
+            return ReadStatus::Ok;
+        }
+    }
+    return ReadStatus::ControlNotConfirmed;
 }
 } // namespace
 
