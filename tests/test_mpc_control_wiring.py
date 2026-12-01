@@ -186,7 +186,7 @@ class MpcControlWiring(unittest.TestCase):
     def test_model_bound_to_indoor_sensor_and_plan_display_uses_controller_validity(self):
         # Codex P2 #1 (PR #63): the learned model describes the room the bound
         # RuuviTag measures; re-binding resets learning and revokes plans.
-        ident = MAIN.split("static uint32_t identifier_identity() {", 1)[1].split("\n}\n", 1)[0]
+        ident = MAIN.split("static uint32_t identifier_identity(bool legacy_midea=false) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("c23_indoor_binding_id()", ident)
         air = (ROOT / "firmware/cottage/src/cottage_air_service.cpp").read_text(encoding="utf-8")
         bind = air.split("if(binding_changed) {", 1)[1].split("log_event(4", 1)[0]
@@ -294,7 +294,9 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("slot.site_generation==optimizer_site_generation", WORKER)
         self.assertIn("stats.free_entries<2*entries+128", MAIN)
         self.assertIn("enevina_firmware::history_model_write(id.variable_setpoints(),buf,used)",MAIN)
-        self.assertIn("if(file!=CheckpointRead::Missing)return false;",MAIN)
+        self.assertIn("if(file!=CheckpointRead::Missing)return 0;",MAIN)
+        self.assertIn("restore_model_binding(identity,legacy",MAIN)
+        self.assertIn("identifier_load_validation(id,restored,model_fingerprint)",MAIN)
         self.assertIn("enevina_firmware::history_model_erase(variable)",MAIN)
         self.assertIn("enevina_firmware::history_model_present(variable)",MAIN)
         self.assertIn("identifier_identity()", WORKER)

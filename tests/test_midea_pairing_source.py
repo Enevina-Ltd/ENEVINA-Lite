@@ -28,6 +28,7 @@ struct Config {char host[16]{};char device_id[22]{};char token_hex[129]{};char k
 struct PairingJob { Config candidate{};uint32_t id=0,revision=0,link=0,endpoint=0,started=0;bool pending=false,succeeded=false,recovering=false;const char* code="not_tested";};
 PairingJob pairing;
 Config saved;
+uint32_t legacy_calibration_identity=77;
 struct {bool enabled=false;} pilot;
 bool configured=true,control_busy=false,config_updating=false,selected=true;
 int mutex=0;
@@ -78,7 +79,7 @@ void setup(bool recovery=false){
  pairing.candidate=saved;strcpy(pairing.candidate.host,"10.0.0.3");
  reads=persists=cancels=0;response=ReadStatus::Ok;lease_held=true;persist_ok=true;change_link=false;
  pilot.enabled=recovery;
- observed_receipt_ms=100;read_continuity.invalidations=0;
+ observed_receipt_ms=100;read_continuity.invalidations=0;legacy_calibration_identity=77;
 }
 int main(){
  setup();response=ReadStatus::AuthenticationFailed;
@@ -99,7 +100,9 @@ int main(){
  setup(true);prior=revision.load();
  assert(process_pairing());assert(persists==1 && pilot.enabled && cancels==0);
  assert(revision.load()==prior && string(saved.host)=="10.0.0.3" && last_success.load()==0);
- assert(observed_receipt_ms==0 && read_continuity.invalidations==1);
+ assert(observed_receipt_ms==0 && read_continuity.invalidations==1 && legacy_calibration_identity==77);
+ setup();strcpy(pairing.candidate.device_id,"456");
+ assert(process_pairing());assert(persists==1 && legacy_calibration_identity==0);
  setup(true);strcpy(pairing.candidate.device_id,"456");
  assert(process_pairing());assert(persists==0 && string(saved.host)=="10.0.0.2");
 }

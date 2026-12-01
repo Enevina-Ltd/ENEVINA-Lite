@@ -1,6 +1,7 @@
 // Building identification: parameter recovery, honest calibration states,
 // meter-scope rule, walk-forward validation, degradation and persistence.
 #include "cottage/building_identification.hpp"
+#include "cottage/model_persistence.hpp"
 #include "cottage/cn105_gateway_request.hpp"
 #include "cottage/optimization_profile.hpp"
 #include "tests/cottage_closed_loop.hpp"
@@ -188,6 +189,39 @@ void test_independent_horizon_validation() {
     validation[vused/2]^=1;
     CHECK(!restored.load_validation(1234,crc,validation.data(),vused));
     CHECK(restored.report(sim.utc).horizons[0].completed==saved.horizons[0].completed);
+}
+
+void test_midea_legacy_key_preserves_model_and_validation() {
+    Sim sim;
+    BuildingIdentifier previous;
+    for(int i=0;i<1152;++i)previous.add(sim.step());
+    const uint32_t stable=midea_model_identity(3,"123456789");
+    const uint32_t old=midea_model_identity(3,"123456789","192.0.2.10");
+    const uint32_t moved=midea_model_identity(3,"123456789","192.0.2.20");
+    CHECK(stable!=old && stable!=moved && old!=moved);
+    CHECK(midea_model_identity(2,"123456789")!=stable);
+    CHECK(midea_model_identity(3,"123456788")!=stable);
+    const auto legacy=model_store_identity(old,7);
+    const auto current=model_store_identity(stable,7);
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> blob{};
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    size_t used=0,vused=0;
+    CHECK(previous.save(legacy,blob.data(),blob.size(),used));
+    const auto fingerprint=BuildingIdentifier::checkpoint_fingerprint(blob.data(),used);
+    CHECK(previous.save_validation(legacy,fingerprint,validation.data(),validation.size(),vused));
+    BuildingIdentifier restored;
+    const auto decode=[&](uint32_t key){return restored.load(key,blob.data(),used);};
+    CHECK(restore_model_binding(current,model_store_identity(old,8),decode)==0);
+    CHECK(restore_model_binding(current,model_store_identity(moved,7),decode)==0);
+    CHECK(restore_model_binding(current,legacy,decode)==legacy);
+    CHECK(restored.load_validation(legacy,fingerprint,validation.data(),vused));
+    CHECK(restored.report(sim.utc).horizons[0].completed==previous.report(sim.utc).horizons[0].completed);
+    CHECK(restored.samples()==previous.samples());
+    CHECK(restored.save(current,blob.data(),blob.size(),used));
+    BuildingIdentifier rebooted;
+    const auto verify=[&](uint32_t key){return rebooted.load(key,blob.data(),used);};
+    CHECK(restore_model_binding(current,model_store_identity(moved,7),verify)==current);
+    CHECK(rebooted.samples()==previous.samples());
 }
 
 void test_validation_pairing_after_rejected_observation() {
@@ -1132,6 +1166,7 @@ int main() {
     test_multiple_request_transitions();
     test_stable_request_recovers_without_invented_transition();
     test_independent_horizon_validation();
+    test_midea_legacy_key_preserves_model_and_validation();
     test_validation_pairing_after_rejected_observation();
     test_native_thermostat_outage_not_trained();
     test_defrost_slots_not_trained();

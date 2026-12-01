@@ -2439,7 +2439,7 @@ static bool variable_setpoint_model_selected() {
         (cfg.mode==CottageMode::Hold && !mpc_comfort_band(cfg.hold_target_c,legacy));
 }
 static const char* model_blob_key(bool variable) {return variable?"rls2":"rls1";}
-static uint32_t identifier_identity() {
+static uint32_t identifier_identity(bool legacy_midea=false) {
     const auto s=site_settings_snapshot();
     uint32_t h=2166136261u;
     const auto mix=[&](const char* p,size_t n) {
@@ -2464,7 +2464,10 @@ static uint32_t identifier_identity() {
     }
     if(uses_common_pump_state()) {
         uint32_t pump_id=0;
-        if(cottage_midea_selected())pump_id=cottage_midea_calibration_identity();
+        if(cottage_midea_selected()) {
+            pump_id=cottage_midea_calibration_identity(legacy_midea);
+            if(legacy_midea && !pump_id)return 0;
+        }
         else if(cottage_gree_selected())pump_id=cottage_gree_calibration_identity();
         else if(cottage_daikin_selected())pump_id=cottage_daikin_calibration_identity();
         else if(cottage_echonet_selected())pump_id=cottage_echonet_calibration_identity();
@@ -2514,43 +2517,47 @@ static void identifier_load_validation(BuildingIdentifier& id,uint32_t identity,
     }
     heap_caps_free(v);
 }
-static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
+static uint32_t identifier_load(BuildingIdentifier& id,uint32_t identity,uint32_t legacy) {
     identifier_validation_slot[id.variable_setpoints()?1:0]=-1;
     identifier_checkpoint_backend.store(0);
     constexpr size_t cap=BuildingIdentifier::blob_capacity;
     auto* file_buf=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-    if(!file_buf)return false;
+    if(!file_buf)return 0;
     size_t used=0;
     const auto file=enevina_firmware::history_model_read(id.variable_setpoints(),file_buf,cap,used);
-    const bool restored=file==CheckpointRead::Read && id.load(identity,file_buf,used);
+    const uint32_t restored=file==CheckpointRead::Read?
+        restore_model_binding(identity,legacy,[&](uint32_t key){return id.load(key,file_buf,used);}):0;
     const uint64_t model_fingerprint=restored?BuildingIdentifier::checkpoint_fingerprint(file_buf,used):0;
     heap_caps_free(file_buf);
     if(restored) {
         // Missing/mismatched/corrupt validation must not erase the valid
         // legacy RLS image. Requalify horizons instead of inventing evidence.
-        identifier_load_validation(id,identity,model_fingerprint);
-        identifier_checkpoint_backend.store(2);return true;
+        identifier_load_validation(id,restored,model_fingerprint);
+        identifier_checkpoint_backend.store(2);return restored;
     }
     // A present-but-invalid or unreadable authoritative file is not an
     // absent file. Do not resurrect an older NVS model in that case.
-    if(file!=CheckpointRead::Missing)return false;
+    if(file!=CheckpointRead::Missing)return 0;
     // Migration from previously shipped firmware, when no file exists.
     Preferences prefs;
-    if(!prefs.begin("cottage_mdl",true)) return false;
+    if(!prefs.begin("cottage_mdl",true)) return 0;
     const char* key=model_blob_key(id.variable_setpoints());
     const size_t n=prefs.getBytesLength(key);
-    bool ok=false;
+    uint32_t restored_nvs=0;
     if(n>0 && n<=BuildingIdentifier::blob_capacity) {
         auto* buf=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         if(buf) {
-            ok=prefs.getBytes(key,buf,n)==n && id.load(identity,buf,n);
-            if(ok)identifier_load_validation(id,identity,BuildingIdentifier::checkpoint_fingerprint(buf,n));
+            if(prefs.getBytes(key,buf,n)==n)
+                restored_nvs=restore_model_binding(identity,legacy,[&](uint32_t candidate) {
+                    return id.load(candidate,buf,n);
+                });
+            if(restored_nvs)identifier_load_validation(id,restored_nvs,BuildingIdentifier::checkpoint_fingerprint(buf,n));
             heap_caps_free(buf);
         }
     }
     prefs.end();
-    if(ok)identifier_checkpoint_backend.store(1);
-    return ok;
+    if(restored_nvs)identifier_checkpoint_backend.store(1);
+    return restored_nvs;
 }
 enum class ModelStore : uint8_t { Stored, StoredFile, FileFailed, SkippedLowSpace, Failed };
 // Prefer verified atomic checkpoints in the existing history LittleFS.
@@ -2620,6 +2627,12 @@ static ModelStore identifier_store(const BuildingIdentifier& id,uint32_t identit
         if(validation_saved)durable_slot=static_cast<int>(next_slot);
     }
     return ok?(validation_saved?ModelStore::Stored:ModelStore::FileFailed):ModelStore::Failed;
+}
+static bool identifier_restore(BuildingIdentifier& id,uint32_t site_identity,uint32_t epoch) {
+    const uint32_t current=model_store_identity(site_identity,epoch);
+    const uint32_t legacy_site=cottage_midea_selected()?identifier_identity(true):0;
+    const uint32_t legacy=legacy_site?model_store_identity(legacy_site,epoch):0;
+    return identifier_load(id,current,legacy)!=0;
 }
 // NVS side of the verifiable model reset (cottage/model_persistence.hpp):
 // the learned model is bound to a persistent "reset epoch" so that a failed
@@ -2763,7 +2776,7 @@ static void optimizer_worker(void*) {
     NvsModelStore model_store{initial_variable};
     bool epoch_known=load_model_epoch(model_store,model_epoch);
     const bool restored=id && epoch_known &&
-        identifier_load(*id,model_store_identity(identity,model_epoch));
+        identifier_restore(*id,identity,model_epoch);
     bool reset_unpersisted=false,reset_by_owner=false;
     if(id) {
         const auto site=site_settings_snapshot();
@@ -2848,7 +2861,7 @@ static void optimizer_worker(void*) {
                 model_store.variable=variable;
                 epoch_known=load_model_epoch(model_store,model_epoch);
                 const bool domain_restored=epoch_known && !owner_reset &&
-                    identifier_load(*id,model_store_identity(identity,model_epoch));
+                    identifier_restore(*id,identity,model_epoch);
                 const auto site=site_settings_snapshot();
                 const auto shared=confirmed_shared_meter_identity(site);
                 id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site),shared!=0);

@@ -29,6 +29,29 @@ inline uint32_t model_store_identity(uint32_t base,uint32_t epoch) {
     return h;
 }
 
+// Release 2026112801 bound the model to both the paired device and its
+// DHCP address. New releases bind to the same device without the address.
+inline uint32_t midea_model_identity(uint8_t protocol,const char* device_id,
+                                     const char* legacy_host=nullptr) {
+    uint32_t h=2166136261u^protocol;
+    const auto mix=[&](const char* value) {
+        for(;*value;++value) {h^=static_cast<uint8_t>(*value);h*=16777619u;}
+        h^=0xffu;h*=16777619u;
+    };
+    mix(device_id);
+    if(legacy_host)mix(legacy_host);
+    return h;
+}
+
+// Both candidates are bound to the current reset epoch. Use only a
+// successful integrity- and identity-checked decode of the same blob.
+template<class Restore>
+uint32_t restore_model_binding(uint32_t primary,uint32_t legacy,Restore restore) {
+    if(restore(primary))return primary;
+    if(legacy && legacy!=primary && restore(legacy))return legacy;
+    return 0;
+}
+
 // Store requirements:
 //   EpochRead read_epoch(uint32_t&)   Missing = never reset (epoch 0)
 //   bool write_epoch(uint32_t)        set + commit

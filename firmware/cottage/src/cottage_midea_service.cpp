@@ -21,6 +21,7 @@
 #include <cJSON.h>
 #include "cottage_midea_service.hpp"
 #include "cottage_request_receipt.hpp"
+#include "cottage/model_persistence.hpp"
 #include "cottage/automatic_command_reconciliation.hpp"
 #include "cottage/mode_timing.hpp"
 #include "cottage/midea_read_continuity.hpp"
@@ -66,6 +67,7 @@ struct Config {
 };
 static_assert(sizeof(LegacyConfig)==240,"Legacy Midea V3 config NVS layout");
 Config saved{};
+uint32_t legacy_calibration_identity=0; // boot pairing identity, guarded by mutex
 SemaphoreHandle_t mutex=nullptr;
 std::atomic<uint32_t> revision{0};
 std::atomic<int> last_result{0};
@@ -773,21 +775,11 @@ enevina::cottage::ControlBlock cottage_midea_submit_automatic(
 uint32_t cottage_midea_configuration_generation() {
     return revision.load();
 }
-uint32_t cottage_midea_calibration_identity() {
+uint32_t cottage_midea_calibration_identity(bool legacy) {
     if(!mutex)return 0;
     xSemaphoreTake(mutex,portMAX_DELAY);
-    uint32_t identity=0;
-    if(configured) {
-        identity=2166136261u^saved.protocol;
-        for(const char* field:{saved.device_id}) {
-            for(;*field;++field) {
-                identity^=static_cast<uint8_t>(*field);
-                identity*=16777619u;
-            }
-            identity^=0xffu;
-            identity*=16777619u;
-        }
-    }
+    const uint32_t identity=!configured?0:legacy?legacy_calibration_identity:
+        enevina::cottage::midea_model_identity(saved.protocol,saved.device_id);
     xSemaphoreGive(mutex);
     return identity;
 }
@@ -811,6 +803,8 @@ void cottage_midea_service_initialize() {
     if(load_config(candidate)) {
         saved=candidate;
         configured=true;
+        legacy_calibration_identity=enevina::cottage::midea_model_identity(
+            candidate.protocol,candidate.device_id,candidate.host);
     }
 }
 namespace {
@@ -1355,6 +1349,8 @@ static bool process_pairing() {
     pairing.code=committed?"ok":"nvs";
     if(committed) {
         if(is_midea_selected())cottage_midea_automatic_cancel();
+        if(!configured || saved.protocol!=next.protocol || std::strcmp(saved.device_id,next.device_id))
+            legacy_calibration_identity=0;
         saved=next;
         configured=true;
         pending_patch={};
