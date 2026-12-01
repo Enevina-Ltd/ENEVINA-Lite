@@ -278,7 +278,8 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("pi.meter_incremental=shared_id!=0 && baseload_current",WORKER)
 
     def test_failed_boundary_read_is_retried_inside_existing_minute(self):
-        self.assertIn("const bool retry_learning_boundary=boundary && observe_bridge",WORKER)
+        self.assertIn("bool retry_learning_boundary=boundary && observe_bridge",WORKER)
+        self.assertIn("boundary && midea && !known_heating_mode(request) && now-slot_start<=25",WORKER)
         self.assertIn("bridge.source==enevina::PumpStateSource::None",WORKER)
         self.assertIn("(now-slot_start)<=25",WORKER)
         self.assertIn("if(retry_learning_boundary)boundary=false;",WORKER)

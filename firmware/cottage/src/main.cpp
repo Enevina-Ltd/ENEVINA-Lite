@@ -2909,7 +2909,7 @@ static void optimizer_worker(void*) {
         // Do not consume a learning boundary on its first missed bridge
         // read when another fresh GET fits inside the existing jitter window.
         // Leave the slot open; all other control decisions still run normally.
-        const bool retry_learning_boundary=boundary && observe_bridge &&
+        bool retry_learning_boundary=boundary && observe_bridge &&
             bridge.source==enevina::PumpStateSource::None &&
             (now-slot_start)<=25;
         if(retry_learning_boundary)boundary=false;
@@ -2925,6 +2925,13 @@ static void optimizer_worker(void*) {
         // boundaries. This uses the existing GET/adapter snapshot, never
         // the stale SSE compressor display and never an additional command.
         const auto request=optimizer_pump_state(now,midea);
+        // A missing Midea read at the boundary may recover through the
+        // existing worker; do not consume the slot before that fresh read.
+        // Preserve the same bounded jitter and never force a pump command.
+        if(boundary && midea && !known_heating_mode(request) && now-slot_start<=25) {
+            retry_learning_boundary=true;
+            boundary=false;
+        }
         const auto view=boundary?request:enevina::PumpRoomState{};
         const bool view_heat=view.mode==enevina::PumpRoomMode::Heat;
         const bool current_meter_scope=

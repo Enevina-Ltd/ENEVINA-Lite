@@ -81,5 +81,25 @@ int main(){
     start.setpoint_c=end.setpoint_c=NAN;
     assert(quiet_common_learning_request(start,end));
     end.mode=PumpRoomMode::Other;assert(!quiet_common_learning_request(start,end));
+    // Midea may preserve only the learning bracket after a clean bounded
+    // reconnect. Control still sees a changed generation and zero dwell.
+    start.mode=end.mode=PumpRoomMode::Off;
+    start.protocol=end.protocol=PumpRoomProtocol::MideaV3Ac;
+    start.learning_request_valid=end.learning_request_valid=true;
+    start.learning_request_generation=end.learning_request_generation=8;
+    end.learning_request_minutes=15;
+    ++end.request_generation;end.request_minutes=0;
+    assert(quiet_common_learning_request(start,end));
+    ++end.learning_request_generation;
+    assert(!quiet_common_learning_request(start,end));
+    --end.learning_request_generation;
+    end.write_in_progress=true;
+    assert(!quiet_common_learning_request(start,end));
+    end.write_in_progress=false;
+    end.learning_request_valid=false;
+    assert(!quiet_common_learning_request(start,end));
+    end.learning_request_valid=true;
+    start.protocol=end.protocol=PumpRoomProtocol::GreeEcb;
+    assert(!quiet_common_learning_request(start,end));
     std::cout<<"PASS uncertain automatic dispatch, matching fresh readback, mode preservation and explicit reauthorization\n";
 }

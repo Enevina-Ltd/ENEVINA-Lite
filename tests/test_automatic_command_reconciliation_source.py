@@ -66,6 +66,11 @@ class CommandReconciliationWiring(unittest.TestCase):
         self.assertEqual(midea.count('reconciliation.observe('),1)
         self.assertIn('const bool reconciled=!action && reconciliation.observe(',midea)
         self.assertIn('!reconciled && fresh_locked(',midea)
+        self.assertIn('observed_request.observe(mode,sample.setpoint_c,sampled_ms,\n                        !reconciled && fresh_locked(',midea)
+        self.assertIn('learning_request.observe(mode,sample.setpoint_c,sampled_ms,',midea)
+        self.assertIn('(!action && recovered)',midea)
+        self.assertIn('read_continuity.invalidate();',midea)
+        self.assertIn('last_success.store(0);',midea)
         main=(FW/'src/main.cpp').read_text()
         room=main.split('static enevina::PumpRoomState cn105_room_state()',1)[1].split('void cottage_midea_automatic_cancel()',1)[0]
         self.assertEqual(main.count('cn105_reconciliation.observe('),1)

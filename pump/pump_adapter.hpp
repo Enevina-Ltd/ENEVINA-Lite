@@ -81,6 +81,12 @@ struct PumpRoomState {
     // Monotonic receipt time of a standard CN105 gateway GET. Not a
     // pump-origin timestamp; used only to integrate request intervals.
     uint64_t request_observed_ms=0;
+    // Optional distinct quiet-interval evidence. A bounded missed LAN read
+    // may preserve model-learning continuity after fresh revalidation, but
+    // must not preserve the old command/plan generation or control dwell.
+    bool learning_request_valid=false;
+    uint32_t learning_request_generation=0;
+    unsigned learning_request_minutes=0;
 };
 
 struct PumpDescriptor {
