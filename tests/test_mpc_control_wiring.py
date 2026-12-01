@@ -286,6 +286,21 @@ class MpcControlWiring(unittest.TestCase):
                         WORKER.index("last_boundary=slot_start;"))
         self.assertIn("if(retry_learning_boundary)sleep_s=5;",WORKER)
         self.assertIn("cottage_control_tick(bridge);",WORKER)
+    def test_room_gap_revokes_control_without_discarding_measured_slot_endpoints(self):
+        outage = WORKER.split("if(!valid_temperature(ts,now)) {", 1)[1]
+        outage = outage.split("const auto ms=", 1)[0]
+        self.assertIn("mpc_plan.has_plan=false;", outage)
+        self.assertIn("mpc_plan.planning_fallback=MpcFallback::TemperatureStale;", outage)
+        self.assertNotIn("slot.indoor_ok", outage)
+        opening = WORKER.split("const auto open_learning_slot=", 1)[1]
+        self.assertIn("slot.indoor_ok=valid_temperature(ts,now) &&",
+                      opening)
+        self.assertIn("learning_room_boundary(slot_start,ts.captured_utc,now)", opening)
+        self.assertIn("o.indoor_valid=slot.indoor_ok && valid_temperature(ts,now) &&", WORKER)
+        self.assertIn("ts.captured_utc-slot.indoor_utc>=840", WORKER)
+        self.assertIn("slot.config_generation==c23_config_generation()", WORKER)
+        self.assertIn("slot.site_generation==optimizer_site_generation", WORKER)
+
     def test_learning_is_read_only_and_persisted_hourly(self):
         self.assertIn('nvs_open("cottage_mdl",NVS_READWRITE,&handle)', MAIN)
         self.assertIn("checkpoint.due(learned_samples,revision!=saved_revision || learned_utc!=saved_sample)", WORKER)

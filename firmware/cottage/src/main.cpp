@@ -2999,11 +2999,10 @@ static void optimizer_worker(void*) {
         if(site_settings_generation()!=optimizer_site_generation ||
            c23_config_generation()!=optimizer_config_generation ||
            (id && identifier_identity()!=identity))ts={};
-        // An outage interrupts learning and revokes an old plan even
-        // inside its first slot. Never resume a pre-outage forecast on
-        // sensor recovery; the existing bootstrap controls until replan.
+        // Revoke an old plan even inside its first slot. The existing
+        // bootstrap controls on sensor recovery until a new plan is ready.
+        // Learning measures the room change at the two checked boundaries.
         if(!valid_temperature(ts,now)) {
-            if(slot.open)slot.indoor_ok=false;
             xSemaphoreTake(lock_data,portMAX_DELAY);
             mpc_plan.has_plan=false;
             mpc_plan.planning_fallback=MpcFallback::TemperatureStale;
