@@ -21,6 +21,8 @@ HARNESS = r'''
 #include <atomic>
 #include <cassert>
 #include <memory>
+#include <map>
+#include <string>
 #include <vector>
 
 using namespace enevina::cottage;
@@ -65,7 +67,12 @@ struct Preferences {
 };
 bool acceptable(const SiteSettings& site){return valid_site_settings(site);}
 bool erase_disposable_cache(const char*,const char*){return false;}
-bool rollback_key_signature(Preferences&,const char*,uint64_t& hash){hash=0;return true;}
+std::map<std::string,uint64_t> legacy_keys;
+bool rollback_key_signature(Preferences&,const char* key,uint64_t& hash){
+    const auto it=legacy_keys.find(key);
+    hash=it==legacy_keys.end()?0:it->second;
+    return true;
+}
 bool cottage_ota_network_maintenance(){return false;}
 bool revoked=false;
 bool cottage_control_revoke_saved_intent(){revoked=true;return true;}
@@ -87,8 +94,21 @@ bool read_enrollment(''' + STORAGE + r'''
 bool site_confirm_pump(''' + SWITCH + r'''
 int main(){
     const uint32_t first=100,second=101;
+    // A v4 edit can already be effective at enrollment while v5 survives.
+    legacy_keys={{"v5",123},{"v4",234}};
+    std::strcpy(current.pump_adapter,"gree_ewpe_lan");
     assert(site_confirm_pump("daikin_local_api",first,&first,sizeof(first),false,nullptr));
     auto owner=enrollment;
+    Preferences p;
+    StoredEnrollment recovered{};
+    assert(read_enrollment(p,recovered) && enrollment_baseline_matches(p,recovered));
+    legacy_keys["v4"]=345; // a later rollback edit supersedes the enrollment
+    assert(!enrollment_baseline_matches(p,recovered));
+    legacy_keys["v4"]=234;
+    legacy_keys["v1"]=12; // even a key absent at enrollment is tracked
+    assert(!enrollment_baseline_matches(p,recovered));
+    legacy_keys.erase("v1");
+    assert(enrollment_baseline_matches(p,recovered));
     owner.room={RoomTemperatureSource::Ruuvi,50};
     owner.room_configured=true;
     std::strcpy(owner.site.settings.shelly_url,"http://10.0.0.25");
@@ -104,8 +124,6 @@ int main(){
     assert(!site_confirm_pump("daikin_local_api",second,&second,sizeof(second),false,nullptr));
     assert(durable==old && previous.current() && revoked);
     assert(current.shelly_scope==ShellyScope::HeatPump && room_temperature.correction_c100==50);
-    Preferences p;
-    StoredEnrollment recovered{};
     assert(read_enrollment(p,recovered) && recovered.pump.identity==first);
     assert(recovered.room_configured && recovered.room.correction_c100==50);
 

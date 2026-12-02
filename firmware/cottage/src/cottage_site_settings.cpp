@@ -70,7 +70,7 @@ using enevina::cottage::PumpEnrollment;
 struct StoredEnrollment {
     Stored site{};
     PumpEnrollment pump{};
-    uint64_t predecessor=0;
+    std::array<uint64_t,5> predecessor{};
     uint32_t magic=0x45535436;
     RoomTemperatureConfig room{};
     bool room_configured=false;
@@ -186,6 +186,18 @@ bool read_enrollment(Preferences& p,StoredEnrollment& record) {
         record.site.size==sizeof(SiteSettings) && acceptable(record.site.settings) &&
         record.pump.size<=PumpEnrollment::capacity &&
         enevina::cottage::valid_room_temperature_config(record.room);
+}
+// Record exactly what every rollback-capable image had stored at the time
+// of enrollment. A predecessor may have written before, or after, v6.
+bool snapshot_enrollment_baseline(Preferences& p,std::array<uint64_t,5>& signatures) {
+    constexpr const char* keys[]{"v1","v2","v3","v4","v5"};
+    for(size_t i=0;i<signatures.size();++i)
+        if(!rollback_key_signature(p,keys[i],signatures[i]))return false;
+    return true;
+}
+bool enrollment_baseline_matches(Preferences& p,const StoredEnrollment& record) {
+    std::array<uint64_t,5> signatures{};
+    return snapshot_enrollment_baseline(p,signatures) && signatures==record.predecessor;
 }
 bool persist_enrollment(const StoredEnrollment& record) {
     auto readback=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment{});
@@ -513,13 +525,11 @@ void site_settings_initialize() {
                 loaded_from_nvs=true;
             }
         }
-        // Older firmware may still edit its site key after an OTA rollback.
-        // Compare the full predecessor key, including its legacy fingerprints.
+        // A rollback edit supersedes v6 only when its key changed
+        // after enrollment, even if a different legacy key already won at
+        // the time the owner confirmed the new pump.
         if(read_enrollment(p,enrollment)) {
-            uint64_t predecessor=0;
-            if(rollback_key_signature(p,"v5",predecessor) &&
-               predecessor==enrollment.predecessor &&
-               (!v5_valid || std::memcmp(&s,&blob.settings,sizeof(s))==0)) {
+            if(enrollment_baseline_matches(p,enrollment)) {
                 s=enrollment.site.settings;
                 loaded_from_nvs=has_enrollment_record=true;
                 room_temperature=enrollment.room;
@@ -578,7 +588,7 @@ bool site_confirm_pump(const char* adapter,uint64_t identity,const void* data,si
         return false;
     if(!has_enrollment_record) {
         Preferences p;
-        if(!p.begin("site",false) || !rollback_key_signature(p,"v5",record->predecessor))
+        if(!p.begin("site",false) || !snapshot_enrollment_baseline(p,record->predecessor))
             return false;
     }
     if(endpoint_changed && !cottage_control_revoke_saved_intent())return false;
