@@ -601,5 +601,28 @@ console.log('devices step helpers ok');
   events.length=0;
   await A.wzSavePump(true);
   assert.deepEqual(events,[{setup_step:'5'}]);
+  // The Gree settings panel and the wizard share the firmware draft
+  // endpoint. A generic active-state poll has no draft_id to confirm.
+  {
+    const calls=[];
+    const fields=new Map();
+    const gree={
+      greeBusy:false,greeDraft:false,greeDraftView:()=>false,greeTexts:{},
+      $:id=>{if(!fields.has(id))fields.set(id,{value:'test'});return fields.get(id);},
+      setTimeout:fn=>fn(),
+      greeRequest:async (action,body)=>{calls.push([action,body.draft]);return {queued:true};},
+      fetchJSON:async path=>{calls.push(path);return {result:'paired',fresh:true,draft_id:49};},
+      reloadGree:async ()=>{calls.push('active');return {configured:true,fresh:true};},
+      wzFinishLanTest:async (adapter,s,inWizard)=>calls.push([adapter,s.draft_id,inWizard]),
+      text:(id,value)=>calls.push([id,value])
+    };
+    vm.createContext(gree);
+    const handler=header.split('async function greeJob(')[1].split('async function greeCommit')[0];
+    vm.runInContext('async function greeJob('+handler,gree);
+    await gree.greeJob('pair');
+    assert.deepEqual(calls,[
+      ['pair','true'],'/api/gree/status?draft=true',['gree_ewpe_lan',49,false],'active'
+    ]);
+  }
   console.log('wizard rollback-order, control-choice and pump setup tests OK');
 })().catch(e=>{console.error(e);process.exitCode=1;});

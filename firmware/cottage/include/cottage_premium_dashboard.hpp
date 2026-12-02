@@ -4457,7 +4457,7 @@ async function greeJob(action,fieldsFromCommand={}){
   greeBusy=true;
   const inWizard=greeDraftView();
   if(action==='pair')greeDraft=true;
-  const draft=greeDraftView();
+  const draft=action==='pair'||inWizard;
   const fields=['gree-ip','gree-id','gree-cipher','gree-discovered','gree-scan','gree-pair','gree-test'];
   fields.forEach(id=>{$(id).disabled=true;});
   try {
@@ -4466,12 +4466,15 @@ async function greeJob(action,fieldsFromCommand={}){
     if(reply.queued!==true)throw Error(reply.error||'read_failed');
     for(let i=0;i<15;i++){
       await new Promise(resolve=>setTimeout(resolve,600));
-      const s=await reloadGree();
+      const s=action==='pair'&&!inWizard?
+        await fetchJSON('/api/gree/status?draft=true'):await reloadGree();
       if(!s||s.busy)continue;
       if(action==='pair'&&s.result==='paired'&&s.draft_id&&s.fresh){
         greeDraft=false;
         await wzFinishLanTest('gree_ewpe_lan',s,inWizard);
         if(inWizard)showGree(s);else await reloadGree();
+      }else if(action==='pair'&&!inWizard){
+        text('gree-status',greeTexts[s.result]||'Gree-yhteys odottaa lukutestiä.');
       }
       return;
     }
