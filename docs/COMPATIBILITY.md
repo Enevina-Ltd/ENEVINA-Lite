@@ -1,6 +1,8 @@
 # Heat-pump compatibility and development status
 
-**Midea status updated on 21 November 2026; other rows retain the 19 November review.** This is a developer preview, **not** a certified compatibility list. A supported protocol alone does not establish electrical compatibility, safe physical commands, accurate telemetry or a manufacturer's endorsement.
+The [local Wi-Fi table](integrations/LOCAL_WIFI_COMPATIBILITY.md) records the
+tested models, supported measurements and commands, protocol sources and evidence
+for the current enrolment flow. This is a developer preview.
 
 ## Compatibility matrix
 
@@ -12,7 +14,7 @@
 | **Frezzer Nordic (exact retail submodel unrecorded)** | Native ESP32 Lite V3 state and manual control physically verified with firmware **2026112102** | OFF / HEAT **22 -> 23 -> 22 C**, separate Lite confirmation and independent Core `msmart` reads, reported settings preserved. Unknown optional fields use reference command defaults and remain unknown as telemetry. [Dated evidence](field/MIDEA_LAN_CONTROL_20261121.md) | **No** |
 | Gree / EWPE Smart LAN V1/V2 | Native local UDP discovery, pairing and state reads, optional pump temperature | Experimental HEAT, OFF and Celsius setpoint control with model-specific approval. No hardware-verified models yet. [Gree LAN](integrations/GREE_LAN.md) | **No** |
 | Daikin legacy local HTTP | Native IPv4 pairing, actual module identity, control-state and optional sensors | Experimental model-approved manual and automatic heating control. Modules must expose the legacy control-state endpoint. DSIoT and BRP069C module families need separate verification. [Daikin legacy](integrations/DAIKIN_LEGACY.md) | **No** |
-| Daikin DSIoT | DSIoT module identity plus indoor control and optional temperature data after a live HTTP test | Read-only. Separate from legacy HTTP. [Daikin DSIoT](integrations/DAIKIN_DSIOT.md) | **No** |
+| Daikin DSIoT | DSIoT module identity plus indoor control and optional temperature data after a live HTTP test | Read-only. Module temperature may be cached, so it is labelled with unverified measurement time. [Daikin DSIoT](integrations/DAIKIN_DSIOT.md) | **No** |
 | Mitsubishi Heavy Industries WF-RAC | Native pairing and status via the legacy HTTP module. This protocol is distinct from Mitsubishi Electric CN105. | Experimental manual and automatic HEAT/OFF with a pre-existing local operator ID. HTTPS module branches require a separate transport. [WF-RAC](integrations/MHI_WF_RAC.md) | **No** |
 | ECHONET Lite (compatible original LAN modules) | Native ESP32 UDP discovery, node/instance pairing, property maps, state, manual HEAT/COOL/OFF/setpoint and automatic heating | Experimental; host and firmware build evidence only; compatible module/firmware and device-level commands still require field validation. Automatic cooling not implemented. [ECHONET](integrations/ECHONET_LITE.md) | **No** |
 | Mitsubishi Electric direct CN105 | Native 2400 or 9600 baud UART reads through a compatible interface | Experimental model-approved manual and automatic heating control. Requires a model-appropriate CN105 level interface and an ESP32-S3 board with the documented available GPIOs. [Direct CN105](integrations/MITSUBISHI_CN105_DIRECT.md) | **No** |

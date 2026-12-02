@@ -6,6 +6,7 @@
 #include "cottage_network_budget.hpp"
 #include "cottage_secure_ota.hpp"
 #include "cottage_site_settings.hpp"
+#include "cottage/pump_enrollment.hpp"
 #include "cottage_wifi.hpp"
 #include "pump/wf_rac.hpp"
 
@@ -109,14 +110,6 @@ bool configured(const Config& c) {
     return c.schema==config_schema && std::memchr(c.address,0,sizeof(c.address)) &&
         std::memchr(c.device,0,sizeof(c.device)) && unit_id(c.device).has_value() &&
         ip.fromString(c.address);
-}
-bool persist(const Config& c) {
-    Preferences prefs;
-    if(!prefs.begin("cottage_wfr",false) ||
-       prefs.putBytes("link1",&c,sizeof(c))!=sizeof(c))return false;
-    Config stored{};
-    return prefs.getBytes("link1",&stored,sizeof(stored))==sizeof(stored) && configured(stored) &&
-        !std::strcmp(c.address,stored.address) && !std::strcmp(c.device,stored.device);
 }
 bool fresh(const Sample& sample) {
     return sample.received && millis()-sample.received_ms<=freshness_ms && sample.link.current();
@@ -428,6 +421,7 @@ void status(WebServer& web) {
         if(reading.mode!=Mode::Unknown)
             cJSON_AddNumberToObject(root.get(),"mode",static_cast<unsigned>(reading.mode));
         if(reading.target_c)cJSON_AddNumberToObject(root.get(),"target_c",*reading.target_c);
+        cJSON_AddBoolToObject(root.get(),"heating_commands",permits_heat(reading,{false,{},false}));
         if(reading.indoor_c)cJSON_AddNumberToObject(root.get(),"indoor_c",*reading.indoor_c);
         if(reading.outdoor_c)cJSON_AddNumberToObject(root.get(),"outdoor_c",*reading.outdoor_c);
         cJSON_AddBoolToObject(root.get(),"compressor_demand",reading.compressor_demand);
@@ -445,7 +439,7 @@ void enqueue(WebServer& web,Task task,const char* address="") {
     xSemaphoreTake(lock,portMAX_DELAY);
     const bool busy=state.busy || state.pending.task!=Task::None;
     if(!busy) {
-        state.pending={task,current_link(),{},web.arg("draft")=="true"};
+        state.pending={task,current_link(),{},task==Task::Identify || web.arg("draft")=="true"};
         if(task==Task::Identify && state.pending.draft) {
             state.draft={};state.draft_id=0;
         }
@@ -483,8 +477,9 @@ void cottage_wf_rac_register_routes(WebServer& web) {
     if(!lock)return;
     Preferences prefs;
     Config stored{};
-    if(prefs.begin("cottage_wfr",true) && prefs.getBytesLength("link1")==sizeof(stored) &&
-       prefs.getBytes("link1",&stored,sizeof(stored))==sizeof(stored) && configured(stored))
+    if((site_read_pump_connection("mhi_wf_rac_lan",&stored,sizeof(stored)) ||
+        (!site_pump_unit() && prefs.begin("cottage_wfr",true) && prefs.getBytesLength("link1")==sizeof(stored) &&
+       prefs.getBytes("link1",&stored,sizeof(stored))==sizeof(stored))) && configured(stored))
         state.saved=stored;
     web.on("/api/wf-rac/status",HTTP_GET,[&web](){
         if(ready(web,false))status(web);
@@ -569,8 +564,11 @@ void cottage_wf_rac_register_routes(WebServer& web) {
         xSemaphoreTake(lock,portMAX_DELAY);
         const bool valid=state.draft_id && expected==String(state.draft_id) && fresh(state.draft) &&
             !state.busy && state.pending.task==Task::None;
-        const bool saved=valid && persist(state.draft.target);
-        if(saved)activate(state.draft);
+        const auto& candidate=state.draft.target;
+        const auto unit=pump_unit_identity(candidate.device,std::strlen(candidate.device));
+        const bool same=configured(state.saved) && std::strcmp(state.saved.device,candidate.device)==0;
+        const bool saved=valid && site_confirm_pump("mhi_wf_rac_lan",unit,&candidate,sizeof(candidate),same);
+        if(saved) {state.draft.link=current_link();activate(state.draft);}
         xSemaphoreGive(lock);
         web.send(saved?200:valid?500:409,"application/json",saved?
             "{\"saved\":true}":valid?"{\"error\":\"storage\"}":"{\"error\":\"connection_failed\"}");
@@ -726,12 +724,9 @@ void cottage_wf_rac_tick() {
                 }
             }
         } else if(job.task==Task::Identify && result.sample.received) {
-            if(job.draft) {
-                if(++state.next_id==0)++state.next_id;
-                state.draft_id=state.next_id;
-                state.draft=result.sample;
-            } else if(persist(result.sample.target))activate(result.sample);
-            else result.status="storage";
+            if(++state.next_id==0)++state.next_id;
+            state.draft_id=state.next_id;
+            state.draft=result.sample;
         } else if(job.task==Task::Read) {
             if(draft) {
                 if(result.sample.received)state.draft=result.sample;

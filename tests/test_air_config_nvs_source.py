@@ -27,7 +27,7 @@ class AirPartialNvsRecovery(unittest.TestCase):
         self.assertIn('bool prepare_comfort_transaction(',site)
         endpoint=site.split('web.on("/api/settings",HTTP_POST',1)[1]
         self.assertLess(endpoint.index('prepare_comfort_transaction(comfort_tx)'),
-                        endpoint.index('const bool site_saved=persist(next) && site_persisted_matches(next);'))
+                        endpoint.index('site_saved=persist(next) && site_persisted_matches(next);'))
         self.assertLess(endpoint.index('c23_prepare_comfort_base(air)'),
                         endpoint.index('prepare_comfort_transaction(comfort_tx)'))
         self.assertIn('site_comfort_transaction_finish(desired)',SRC)
@@ -39,7 +39,7 @@ class AirPartialNvsRecovery(unittest.TestCase):
         self.assertIn('cottage_ota_runtime_ready()',site)
         self.assertIn('ota_storage_ready.store(last_status.load()!=3)',(ROOT / 'firmware/cottage/src/cottage_secure_ota.cpp').read_text(encoding='utf-8'))
         self.assertNotIn('written==sizeof(blob) && !cottage_ota_confirmation_pending()',site)
-        self.assertIn('const bool site_saved=persist(next) && site_persisted_matches(next)',site)
+        self.assertIn('site_saved=persist(next) && site_persisted_matches(next)',site)
         self.assertIn('comfort_limits_fit_target(',site)
         self.assertIn('COMFORT_TARGET_CONFLICT',site)
         self.assertIn('COMFORT_FIELDS',site)

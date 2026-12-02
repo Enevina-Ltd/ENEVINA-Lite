@@ -13,6 +13,12 @@ int main() {
     assert(control_intent_restorable(on,settings,image_a));
     assert(!control_intent_restorable(on,settings,image_b));
     assert(!control_intent_restorable(on,settings,nullptr));
+    const auto enrolled=control_intent_for(settings,true,image_a,7);
+    assert(control_intent_restorable(enrolled,settings,image_a,7));
+    assert(!control_intent_restorable(enrolled,settings,image_b,7));
+    assert(!control_intent_restorable(enrolled,settings,image_a,8));
+    assert(!control_intent_restorable(enrolled,settings,image_a));
+    assert(!control_intent_restorable(on,settings,image_a,7));
     auto off=control_intent_for(settings,false,image_a);
     assert(!control_intent_restorable(off,settings,image_a));
     auto wrong=settings;

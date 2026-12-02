@@ -245,8 +245,8 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("apply_profile(input,site.profile,site.comfort_min_c,site.comfort_max_c", boot)
 
     def test_meter_scope_uses_owner_confirmation_and_binds_both_reads(self):
-        self.assertIn("confirmed_shelly_meter_identity(site_settings_snapshot())", MAIN)
-        self.assertIn("confirmed_shelly_meter_identity(settings)", MAIN)
+        self.assertIn("confirmed_shelly_meter_identity(site_settings_snapshot(),site_pump_epoch())", MAIN)
+        self.assertIn("confirmed_shelly_meter_identity(settings,epoch)", MAIN)
         self.assertIn("slot.energy_meter_identity==meter_id", WORKER)
         self.assertIn("meter.meter_identity==meter_id", WORKER)
         self.assertIn("pi.meter_pump_only=meter_id!=0;", WORKER)

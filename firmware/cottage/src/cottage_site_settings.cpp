@@ -7,6 +7,8 @@
 #include <esp_heap_caps.h>
 #include <new>
 #include "cottage/site_rollback_policy.hpp"
+#include "cottage/pump_enrollment.hpp"
+#include "cottage_network_budget.hpp"
 #include "cottage/nvs_cache_reclaim_policy.hpp"
 #include <WebServer.h>
 #include <cJSON.h>
@@ -64,6 +66,21 @@ struct StoredRoomTemperature {
     uint16_t size=sizeof(StoredRoomTemperature);
 };
 constexpr char kRoomTemperatureKey[]="room_temp1";
+using enevina::cottage::PumpEnrollment;
+struct StoredEnrollment {
+    Stored site{};
+    PumpEnrollment pump{};
+    std::array<uint64_t,5> predecessor{};
+    uint64_t legacy_room_baseline=0;
+    uint32_t magic=0x45535436;
+    RoomTemperatureConfig room{};
+    bool room_configured=false;
+};
+constexpr char kEnrollmentKey[]="v6";
+StoredEnrollment enrollment{};
+bool has_enrollment_record=false;
+std::atomic<uint32_t> pump_epoch{0};
+
 std::atomic<uint32_t> generation{0};
 std::atomic<uint32_t> endpoint_generation{0};
 std::atomic<bool> comfort_pending{false};
@@ -162,7 +179,62 @@ bool mark_comfort_site_committed() {
     p.end();
     return ok;
 }
+bool read_enrollment(Preferences& p,StoredEnrollment& record) {
+    return p.getBytesLength(kEnrollmentKey)==sizeof(record) &&
+        p.getBytes(kEnrollmentKey,&record,sizeof(record))==sizeof(record) &&
+        record.magic==StoredEnrollment{}.magic &&
+        record.site.magic==kMagic && record.site.version==kVersion &&
+        record.site.size==sizeof(SiteSettings) && acceptable(record.site.settings) &&
+        record.pump.size<=PumpEnrollment::capacity &&
+        enevina::cottage::valid_room_temperature_config(record.room);
+}
+// Record exactly what every rollback-capable image had stored at the time
+// of enrollment. A predecessor may have written before, or after, v6.
+bool snapshot_enrollment_baseline(Preferences& p,std::array<uint64_t,5>& signatures) {
+    constexpr const char* keys[]{"v1","v2","v3","v4","v5"};
+    for(size_t i=0;i<signatures.size();++i)
+        if(!rollback_key_signature(p,keys[i],signatures[i]))return false;
+    return true;
+}
+bool enrollment_baseline_matches(Preferences& p,const StoredEnrollment& record) {
+    std::array<uint64_t,5> signatures{};
+    return snapshot_enrollment_baseline(p,signatures) && signatures==record.predecessor;
+}
+void restore_enrollment_room(Preferences& p,StoredEnrollment& record,
+        RoomTemperatureConfig legacy_room,bool legacy_configured) {
+    // An older image can edit its separate room key without changing site
+    // settings. Adopt such a later choice only while v6 still belongs to
+    // the same legacy pump. A replaced unit must never inherit that room.
+    uint64_t legacy_signature=0;
+    if(!record.pump.epoch && legacy_configured &&
+       rollback_key_signature(p,kRoomTemperatureKey,legacy_signature) &&
+       legacy_signature!=record.legacy_room_baseline) {
+        record.room=legacy_room;
+        record.room_configured=true;
+        record.legacy_room_baseline=legacy_signature;
+    }
+}
+bool persist_enrollment(const StoredEnrollment& record) {
+    auto readback=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment{});
+    if(!readback)return false;
+    const auto write=[&]() {
+        Preferences p;
+        if(!p.begin("site",false))return false;
+        const auto written=p.putBytes(kEnrollmentKey,&record,sizeof(record));
+        return written==sizeof(record) && read_enrollment(p,*readback) &&
+            std::memcmp(&record,readback.get(),sizeof(record))==0;
+    };
+    return enevina::cottage::persist_with_optional_cache_reclaim(write,erase_disposable_cache);
+}
 bool persist(const SiteSettings& s) {
+    if(has_enrollment_record) {
+        auto record=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment(enrollment));
+        if(!record)return false;
+        record->site.settings=s;
+        if(!persist_enrollment(*record))return false;
+        enrollment.site.settings=s;
+        return true;
+    }
     Stored blob{};
     blob.settings=s;
     bool snapshot_read_failed=false;
@@ -211,6 +283,11 @@ bool persist(const SiteSettings& s) {
 bool site_persisted_matches(const SiteSettings& s) {
     Preferences p;
     if(!p.begin("site",true))return false;
+    if(has_enrollment_record) {
+        auto record=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment{});
+        return record && read_enrollment(p,*record) &&
+            std::memcmp(&record->site.settings,&s,sizeof(s))==0;
+    }
     Stored record{};
     // The next stacked PR migrates site v4->v5. Verify whichever site
     // record version this build actually persists.
@@ -463,6 +540,22 @@ void site_settings_initialize() {
                 loaded_from_nvs=true;
             }
         }
+        // A rollback edit supersedes v6 only when its key changed
+        // after enrollment, even if a different legacy key already won at
+        // the time the owner confirmed the new pump.
+        if(read_enrollment(p,enrollment)) {
+            if(enrollment_baseline_matches(p,enrollment)) {
+                restore_enrollment_room(p,enrollment,room_temperature,
+                                        room_temperature_configured.load());
+                s=enrollment.site.settings;
+                loaded_from_nvs=has_enrollment_record=true;
+                room_temperature=enrollment.room;
+                room_temperature_configured.store(enrollment.room_configured);
+                pump_epoch.store(enrollment.pump.epoch);
+            } else {
+                enrollment={};
+            }
+        }
         p.end();
     }
     current=s;
@@ -474,6 +567,61 @@ SiteSettings site_settings_snapshot() {
     const SiteSettings copy=current;
     xSemaphoreGive(guard);
     return copy;
+}
+uint32_t site_pump_epoch() {return pump_epoch.load();}
+uint64_t site_pump_unit() {
+    if(!guard)return 0;
+    xSemaphoreTake(guard,portMAX_DELAY);
+    const auto unit=enrollment.pump.identity;
+    xSemaphoreGive(guard);
+    return unit;
+}
+bool site_read_pump_connection(const char* adapter,void* data,size_t size) {
+    xSemaphoreTake(guard,portMAX_DELAY);
+    const bool match=enrollment.pump.identity && enrollment.pump.size==size &&
+        std::strcmp(current.pump_adapter,adapter)==0;
+    if(match)std::memcpy(data,enrollment.pump.connection.data(),size);
+    xSemaphoreGive(guard);
+    return match;
+}
+bool site_confirm_pump(const char* adapter,uint64_t identity,const void* data,size_t size,
+                       bool same_legacy_unit,const char* bridge_url) {
+    using namespace enevina::cottage;
+    if(!uses_verified_lan_enrollment(adapter) || comfort_pending.load() ||
+       cottage_ota_network_maintenance())return false;
+    // Serialize the endpoint commit with LAN transport. Jobs already handed
+    // to other workers must check the old generation after taking the lease.
+    enevina_firmware::NetworkBudgetLease transport(0,0,0);
+    if(!transport.held())return false;
+    auto record=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment(enrollment));
+    if(!record)return false;
+    auto& next=record->site.settings;
+    next=site_settings_snapshot();
+    record->room=site_room_temperature_config();
+    record->room_configured=site_room_temperature_configured();
+    bool endpoint_changed=false;
+    if(!apply_verified_pump_enrollment(next,record->pump,record->room,record->room_configured,
+                adapter,identity,data,size,same_legacy_unit,bridge_url,endpoint_changed))
+        return false;
+    if(!has_enrollment_record) {
+        Preferences p;
+        if(!p.begin("site",false) || !snapshot_enrollment_baseline(p,record->predecessor) ||
+           !rollback_key_signature(p,kRoomTemperatureKey,record->legacy_room_baseline))
+            return false;
+    }
+    if(endpoint_changed && !cottage_control_revoke_saved_intent())return false;
+    if(!persist_enrollment(*record))return false;
+    xSemaphoreTake(guard,portMAX_DELAY);
+    enrollment=*record;
+    current=next;
+    loaded_from_nvs=has_enrollment_record=true;
+    pump_epoch.store(record->pump.epoch);
+    room_temperature=record->room;
+    room_temperature_configured.store(record->room_configured);
+    if(endpoint_changed)endpoint_generation.fetch_add(1);
+    generation.fetch_add(1);
+    xSemaphoreGive(guard);
+    return true;
 }
 // A marker can survive a reboot at any point between the two separate NVS
 // records. Never silently discard a valid intent for a newly saved site band.
@@ -697,6 +845,28 @@ void site_settings_register_routes(WebServer& web) {
             web.send(200,"application/json","{\"saved\":true}");
             return;
         }
+        if(has_enrollment_record) {
+            auto record=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment(enrollment));
+            if(!record) {
+                web.send(503,"application/json",R"({"saved":false})");
+                return;
+            }
+            record->room=next;
+            record->room_configured=true;
+            if(!persist_enrollment(*record)) {
+                web.send(507,"application/json",R"({"saved":false,"error":"NVS"})");
+                return;
+            }
+            xSemaphoreTake(guard,portMAX_DELAY);
+            enrollment.room=next;
+            enrollment.room_configured=true;
+            room_temperature=next;
+            room_temperature_configured.store(true);
+            if(changed)generation.fetch_add(1);
+            xSemaphoreGive(guard);
+            web.send(200,"application/json",R"({"saved":true})");
+            return;
+        }
         StoredRoomTemperature stored{};
         stored.source=static_cast<uint8_t>(next.source);
         stored.correction_c100=next.correction_c100;
@@ -903,6 +1073,15 @@ void site_settings_register_routes(WebServer& web) {
         const bool endpoint_changed=
             strcmp(effective_previous.cn105_url,next.cn105_url)!=0 ||
             strcmp(effective_previous.pump_adapter,next.pump_adapter)!=0;
+        if(endpoint_changed && enevina::cottage::uses_verified_lan_enrollment(next.pump_adapter)) {
+            web.send(409,"application/json",R"({"saved":false,"error":"PUMP_TEST_REQUIRED"})");
+            return;
+        }
+        if(endpoint_changed && has_enrollment_record) {
+            // The serial adapters keep their own setup workflow. Do not retain
+            // the former LAN device credentials or its room/meter assignment.
+            enevina::cottage::clear_pump_meter_confirmation(next);
+        }
         // Durable revocation MUST precede new site commit. Otherwise an
         // immediate reset could reinstate the old pump permission when the
         // user later selects the previous URL again.
@@ -927,7 +1106,30 @@ void site_settings_register_routes(WebServer& web) {
             return;
         }
         // Durable first: RAM changes only after NVS accepted the full blob.
-        const bool site_saved=persist(next) && site_persisted_matches(next);
+        bool site_saved=false;
+        if(endpoint_changed && has_enrollment_record) {
+            auto record=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment(enrollment));
+            if(record) {
+                record->site.settings=next;
+                const uint32_t old_epoch=record->pump.epoch;
+                record->pump={};
+                record->pump.epoch=old_epoch+1;
+                if(!record->pump.epoch)record->pump.epoch=1;
+                record->room={};
+                record->room_configured=false;
+                site_saved=persist_enrollment(*record);
+                if(site_saved) {
+                    xSemaphoreTake(guard,portMAX_DELAY);
+                    enrollment=*record;
+                    room_temperature={};
+                    room_temperature_configured.store(false);
+                    pump_epoch.store(enrollment.pump.epoch);
+                    xSemaphoreGive(guard);
+                }
+            }
+        } else {
+            site_saved=persist(next) && site_persisted_matches(next);
+        }
         if(!site_saved) {
             // No air change has been attempted. Recommit the previous site
             // and clear the marker ONLY after NVS verifies the old image.

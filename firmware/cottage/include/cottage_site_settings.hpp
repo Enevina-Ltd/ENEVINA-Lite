@@ -32,3 +32,11 @@ bool site_comfort_transaction_mark_site_committed();
 bool site_comfort_transaction_abort_verified(const enevina::cottage::CottageModeConfig& proven_air);
 // TOTAL EUR/kWh for one slot using the CURRENT settings (single price rule).
 bool site_slot_total_price(int64_t slot_start_utc,double spot_eur_per_kwh,double& total);
+
+// A protocol worker may only commit a connection after its own successful
+// draft read. Return the new endpoint generation via the normal getter.
+bool site_confirm_pump(const char* adapter,uint64_t identity,const void* connection,
+                       size_t size,bool same_legacy_unit,const char* bridge_url=nullptr);
+bool site_read_pump_connection(const char* adapter,void* connection,size_t size);
+uint32_t site_pump_epoch();
+uint64_t site_pump_unit();
