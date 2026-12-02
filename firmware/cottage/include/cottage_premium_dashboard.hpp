@@ -5471,7 +5471,8 @@ function render(){
   if(!data||data.error){head.append(node('span','chip',t('fallback')));c.append(head,node('p','callout warn',t('err')));return;}
   const d=data,why=WHY[lang()][d.fallback]||d.fallback||'';
   const recovering=d.plan?.valid===true&&d.plan?.forced_off_recovery===true;
-  const label=recovering?(lang()==='en'?'Dwell recovery':'Lepoajan palautumissuunnitelma'):d.state==='ACTIVE'?t('active'):d.state==='CALIBRATING'?t('calibrating'):t('fallback');
+  const coast=d.plan?.valid===true&&d.plan?.stable_off_conditioned===true;
+  const label=recovering?(lang()==='en'?'Dwell recovery':'Lepoajan palautumissuunnitelma'):coast?(lang()==='en'?'Validated OFF coast':'Validoitu OFF-jakso'):d.state==='ACTIVE'?t('active'):d.state==='CALIBRATING'?t('calibrating'):t('fallback');
   head.append(node('span','chip',why&&d.state!=='ACTIVE'?label+': '+why:label));
   c.append(head);
   const cal=d.calibration||{},m=cal.model||{};

@@ -4461,9 +4461,9 @@ static void plan_endpoint() {
       minimum_c,static_cast<long long>(ok?record.computed_utc:0));
     web.streamContent(buf);
     snprintf(buf,sizeof(buf),
-        "\"forced_off_recovery\":%s,\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,\"slots\":[",
+        "\"forced_off_recovery\":%s,\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,\"stable_off_conditioned\":%s,\"slots\":[",
         ok&&record.forced_off_recovery?"true":"false",ok&&!record.forced_off_recovery?"true":"false",
-        ok?record.recovery_robust_deficit_c:0);
+        ok?record.recovery_robust_deficit_c:0,ok&&record.stable_off_conditioned?"true":"false");
     web.streamContent(buf);
     for(size_t i=0;ok&&i<n;i++) {
         const PlanRow& r=rows_mem.get()[i];
@@ -4740,11 +4740,11 @@ static void mpc_endpoint() {
     web.streamContent(buf);
     snprintf(buf,buf_capacity,
         "\"solver_status\":%u,\"initial_mode_minutes\":%u,\"forced_off_recovery\":%s,"
-        "\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,",
+        "\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,\"stable_off_conditioned\":%s,",
         static_cast<unsigned>(plan.status),plan.initial_mode_minutes,
         plan_ok&&plan.forced_off_recovery?"true":"false",
         plan_ok&&!plan.forced_off_recovery?"true":"false",
-        plan_ok?plan.recovery_robust_deficit_c:0);
+        plan_ok?plan.recovery_robust_deficit_c:0,plan_ok&&plan.stable_off_conditioned?"true":"false");
     web.streamContent(buf);
     const auto due=plan_ok?planned_switch_utc(plan):0;
     if(due) {

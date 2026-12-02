@@ -271,6 +271,8 @@ void test_sparse_local_prefit_journal_qualifies_without_double_count() {
         o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
         o.indoor_start_c=sim.st.indoor_c;o.outdoor_c=d.outdoor_c;
         o.heat_requested=want;o.setpoint_c=16;
+        o.request_initial_heat=sim.st.heat_requested;
+        o.request_initial_stable=want==sim.st.heat_requested && sim.st.minutes_in_mode>=15;
         sim.st=advance(sim.truth,sim.st,d,want).next;
         o.indoor_end_c=sim.st.indoor_c;
         record(o);sim.utc+=900;
@@ -295,6 +297,14 @@ void test_sparse_local_prefit_journal_qualifies_without_double_count() {
     CHECK(after.horizons[1].recent.count<=records.size()/4);
     CHECK(after.horizons[1].heating.count+after.horizons[1].mixed.count>=4);
     CHECK(qualify_horizon(after,sim.utc).slots>=4);
+    // Stable OFF windows are also disjoint by lead; every overlapping
+    // valid no-transition endpoint remains an error guard.
+    for(unsigned lead=1;lead<=4;++lead) {
+        const auto& e=after.stable_off[lead-1];
+        CHECK(e.independent.count>=12 && e.independent.count<=records.size()/lead);
+        CHECK(e.all.count>=e.independent.count);
+        CHECK(qualify_stable_off(after,sim.utc,lead,(e.indoor_min_c+e.indoor_max_c)/2).slots==lead);
+    }
     // Primary and all overlapping errors are NOT counted as independent.
     CHECK(after.short_trace[1].all_replay.count>=after.horizons[1].recent.count);
     auto guarded=after;guarded.short_trace[1].all_replay.max_abs_c=1.6;
@@ -313,6 +323,7 @@ void test_sparse_local_prefit_journal_qualifies_without_double_count() {
     // an older supplement. A reset must not resurrect its earlier evidence.
     auto next=sim.step();id.add(next);
     CHECK(!id.report(sim.utc).short_trace[1].selected);
+    CHECK(!id.report(sim.utc).stable_off[0].all.count);
     id.reset();
     CHECK(!id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
     CHECK(!qualify_horizon(id.report(sim.utc),sim.utc).slots);

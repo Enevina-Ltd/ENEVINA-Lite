@@ -158,6 +158,14 @@ struct ShortTraceGuard {
     unsigned phase=0;
     HorizonError primary{},all_replay{};
 };
+// Conditional evidence for a continuously OFF request after a full
+// observed OFF quarter. The independent lane is chosen by count, never
+// by error. All other matching windows contribute to the error guard.
+struct StableOffEvidence {
+    HorizonError independent{},all{};
+    int64_t last_end_utc=0;
+    double indoor_min_c=0,indoor_max_c=0,outdoor_min_c=0,outdoor_max_c=0;
+};
 struct CalibrationReport {
     CalibrationState state=CalibrationState::NoData;
     CalibrationBlock block=CalibrationBlock::TooFewSamples;
@@ -175,6 +183,7 @@ struct CalibrationReport {
     std::array<uint32_t,10> observation_counts_this_boot{};
     std::array<HorizonValidationReport,validation_horizon_slots.size()> horizons{};
     std::array<ShortTraceGuard,2> short_trace{};
+    std::array<StableOffEvidence,4> stable_off{};
     ModelEstimate model{};
 };
 
@@ -187,6 +196,10 @@ struct HorizonQualification {
 HorizonQualification qualify_horizon(const CalibrationReport& report,int64_t now_utc,
                                      size_t requested_slots=192);
 unsigned horizon_windows_needed(unsigned slots);
+// Only a lead consisting exclusively of already-stable OFF requests.
+// Does not grant HEAT authority or extend general model qualification.
+HorizonQualification qualify_stable_off(const CalibrationReport& report,int64_t now_utc,
+                                         unsigned lead,double initial_c);
 
 struct ComfortBand {
     double target_c=0;
@@ -345,6 +358,7 @@ private:
         unsigned phase=0;
     };
     std::array<ShortTraceLane,2> short_trace_{};
+    std::array<StableOffEvidence,4> stable_off_{};
     uint32_t short_trace_revision_=0;
     int64_t short_trace_sample_utc_=0;
     double heat_demand(const SlotObservation& o,double indoor_c) const;

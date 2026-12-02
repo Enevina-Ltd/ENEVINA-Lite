@@ -120,6 +120,59 @@ MpcResult optimize_forced_off_recovery(const Parameters& p,const State& initial,
     return result;
 }
 
+MpcResult optimize_stable_off_coast(const Parameters& p,const State& initial,
+    Period* periods,size_t count,const CalibrationReport& cal,int64_t now,double target) {
+    MpcResult result{};result.status=MpcStatus::Infeasible;
+    if(!periods || count!=4 || !valid(p) || p.variable_setpoints ||
+       !p.identified_response || !p.identified_electric || p.electric_intercept_kw!=0 ||
+       initial.heat_requested || initial.minutes_in_mode<std::max(p.min_off_minutes,slot_minutes) ||
+       !std::isfinite(initial.indoor_c) || !std::isfinite(target) ||
+       initial.indoor_c<target || initial.indoor_c>p.maximum_indoor_c ||
+       target<p.planning_min_c+p.planning_uncertainty_c ||
+       qualify_horizon(cal,now,count).slots<count)return result;
+    const double alpha=std::exp(-p.loss_kw_per_c*slot_hours/p.thermal_mass_kwh_per_c);
+    if(!(alpha>0 && alpha<1))return result;
+    std::array<Period,4> checked{};
+    State state=initial;
+    double lowest=initial.indoor_c;
+    for(unsigned i=0;i<count;++i) {
+        const auto q=qualify_stable_off(cal,now,i+1,initial.indoor_c);
+        if(!q.slots)return result;
+        const auto& e=cal.stable_off[i];
+        // The global learned-weather gate still applies. Charge an extra
+        // directional margin for even modest extrapolation from the OFF
+        // evidence domain, using the exact affine OFF response.
+        double extra=0;
+        for(unsigned j=0;j<=i;++j) {
+            const double to=periods[j].outdoor_c;
+            if(!std::isfinite(to) ||
+               to<e.outdoor_min_c-CalibrationLimits::outdoor_margin_c ||
+               to>e.outdoor_max_c+CalibrationLimits::outdoor_margin_c)return result;
+            extra=alpha*extra+(1-alpha)*std::fabs(to-std::clamp(to,e.outdoor_min_c,e.outdoor_max_c));
+        }
+        auto& d=checked[i];d=periods[i];
+        if(!std::isfinite(d.total_price_eur_per_kwh) || d.total_price_eur_per_kwh<0 ||
+           d.defrost_capacity_factor!=1)return result;
+        d.lower_margin_c=q.lower_margin_c+extra;d.upper_margin_c=q.upper_margin_c+extra;
+        if(!valid(p,state,d))return result;
+        const auto step=advance(p,state,d,false);
+        state=step.next;
+        if(!std::isfinite(state.indoor_c) || step.electric_kwh!=0 || step.cost_eur!=0 ||
+           state.indoor_c<p.planning_min_c+p.planning_uncertainty_c+d.lower_margin_c ||
+           state.indoor_c>p.maximum_indoor_c-d.upper_margin_c)return result;
+        lowest=std::min(lowest,state.indoor_c);
+    }
+    // Same nominal terminal target and robust comfort floor, using the
+    // relevant conditional prediction envelope. No claim about extra stock
+    // value: this is a zero incremental bill path for a previously infeasible
+    // horizon, not a way to displace an existing feasible heating plan.
+    if(state.indoor_c<target)return result;
+    for(size_t i=0;i<count;++i)periods[i]=checked[i];
+    result.status=MpcStatus::Ok;result.count=count;
+    result.minimum_c=lowest;result.final_c=state.indoor_c;
+    return result;
+}
+
 PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     CalibrationReport scratch{};
     PlannerOutput out{};
@@ -329,6 +382,25 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                     if(recovery.status==MpcStatus::Ok) {
                         rec.forced_off_recovery=true;
                         rec.recovery_robust_deficit_c=deficit;
+                    }
+                }
+                // If switching is infeasible, qualify the actual no-switch
+                // alternative separately. Same hard limits and unchanged
+                // HEAT envelopes. No added physical command or permission.
+                if(out.result.status==MpcStatus::Infeasible && rec.maintenance_storage &&
+                   !rec.variable_setpoints && in.meter_incremental && count==4 &&
+                   !initial.heat_requested && initial.minutes_in_mode>=p.min_off_minutes &&
+                   !controls.evaluate_first_quarter_switches) {
+                    if(controls.cancel_requested && controls.cancel_requested(controls.cancel_context))
+                        return no_plan(MpcFallback::SolverTimeout);
+                    const auto coast_now=clock();
+                    if(coast_now<begun || coast_now-begun>=budget)
+                        return no_plan(MpcFallback::SolverTimeout);
+                    const auto coast=optimize_stable_off_coast(p,initial,periods,count,cal,in.now_utc,band.target_c);
+                    if(coast.status==MpcStatus::Ok) {
+                        out.result=coast;rec.stable_off_conditioned=true;
+                        controls.terminal_min_c=std::max(band.target_c,
+                            p.planning_min_c+periods[count-1].lower_margin_c);
                     }
                 }
                 if(out.result.status==MpcStatus::Ok)break;

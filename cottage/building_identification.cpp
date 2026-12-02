@@ -351,6 +351,7 @@ bool better_short_coverage(const HorizonValidationReport& a,const HorizonValidat
 
 void BuildingIdentifier::clear_short_trace() {
     for(auto& lane:short_trace_)new(&lane) ShortTraceLane{};
+    for(auto& evidence:stable_off_)new(&evidence) StableOffEvidence{};
     short_trace_revision_=0;short_trace_sample_utc_=0;
 }
 
@@ -523,6 +524,48 @@ bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTra
         if(better_short_coverage(lane,hour.evidence)) {hour.evidence=lane;hour.phase=phase;}
     }
     finish_horizon_error(hour.all_replay);
+    // Forecasts with no HEAT request, start or stop transient have a
+    // different error distribution from arbitrary switching trajectories.
+    // Reuse the same verified journal, frozen coefficients and gap checks.
+    // Require a stable OFF request before EVERY recorded quarter, not an
+    // inferred cooling interval immediately following a HEAT transition.
+    if(!variable_setpoints_)for(unsigned lead=1;lead<=stable_off_.size();++lead) {
+        auto& e=stable_off_[lead-1];
+        std::array<HorizonError,4> lanes{};
+        std::array<int64_t,4> ends{};
+        for(size_t i=begin;i+lead<=end;++i) {
+            bool stable=true;
+            for(size_t j=i;j<i+lead;++j) {
+                const auto& v=records[j];const auto o=v.observation();
+                if(o.heat_requested || o.request_initial_heat || !o.request_initial_stable ||
+                   o.transition_before_fraction!=-1 || o.request_heat_fraction!=-1 ||
+                   o.request_starts || o.request_stops || v.previous_mode()==1) {
+                    stable=false;break;
+                }
+            }
+            HorizonSample x{};
+            if(!stable || !replay(i,lead,x) || x.regime!=2)continue;
+            const auto phase=static_cast<unsigned>((records[i].slot_utc/900)%lead);
+            if(!e.all.count) {
+                e.indoor_min_c=e.indoor_max_c=records[i].indoor_start_c;
+                e.outdoor_min_c=e.outdoor_max_c=records[i].outdoor_c;
+            }
+            e.indoor_min_c=std::min(e.indoor_min_c,records[i].indoor_start_c);
+            e.indoor_max_c=std::max(e.indoor_max_c,records[i].indoor_start_c);
+            for(size_t j=i;j<i+lead;++j) {
+                e.outdoor_min_c=std::min(e.outdoor_min_c,records[j].outdoor_c);
+                e.outdoor_max_c=std::max(e.outdoor_max_c,records[j].outdoor_c);
+            }
+            accumulate_horizon_error(e.all,x.error,x.timing_bound);
+            accumulate_horizon_error(lanes[phase],x.error,x.timing_bound);
+            ends[phase]=x.end_utc;
+        }
+        unsigned selected=0;
+        for(unsigned phase=1;phase<lead;++phase)
+            if(lanes[phase].count>lanes[selected].count)selected=phase;
+        e.independent=lanes[selected];e.last_end_utc=ends[selected];
+        finish_horizon_error(e.independent);finish_horizon_error(e.all);
+    }
     short_trace_revision_=revision_;short_trace_sample_utc_=last_sample_utc_;
     return true;
 }
@@ -898,6 +941,9 @@ void BuildingIdentifier::report_into(CalibrationReport& r,int64_t now_utc) const
     r.defrost_skipped_this_boot=defrost_skipped_this_boot_;
     r.observation_counts_this_boot=observation_counts_this_boot_;
     r.model=estimate();
+    if(short_trace_revision_==revision_ && short_trace_sample_utc_==last_sample_utc_ &&
+       last_sample_utc_>0 && now_utc>=last_sample_utc_ && now_utc-last_sample_utc_<=2*3600)
+        r.stable_off=stable_off_;
     for(size_t i=0;i<horizons_.size();++i) {
         const auto& h=horizons_[i];
         auto& v=r.horizons[i];
@@ -1016,6 +1062,25 @@ HorizonQualification qualify_horizon(const CalibrationReport& r,int64_t now,size
         if(slots>=requested)break;
     }
     return out;
+}
+
+HorizonQualification qualify_stable_off(const CalibrationReport& r,int64_t now,
+                                         unsigned lead,double initial_c) {
+    if(!lead || lead>r.stable_off.size() || qualify_horizon(r,now,lead).slots<lead ||
+       !id_finite(initial_c))return {};
+    const auto& e=r.stable_off[lead-1];
+    if(e.independent.count<12 || e.all.count<e.independent.count ||
+       e.last_end_utc<=0 || now<e.last_end_utc ||
+       now-e.last_end_utc>(lead==1?2*3600:6*3600) ||
+       !horizon_error_ok(e.independent) || !horizon_error_ok(e.all) ||
+       !id_finite(e.indoor_min_c) || !id_finite(e.indoor_max_c) ||
+       initial_c<e.indoor_min_c || initial_c>e.indoor_max_c ||
+       !id_finite(e.outdoor_min_c) || !id_finite(e.outdoor_max_c) ||
+       e.outdoor_min_c>e.outdoor_max_c)return {};
+    double lower=.10,upper=.10;
+    expand_horizon_margin(e.independent,lower,upper);
+    expand_horizon_margin(e.all,lower,upper);
+    return {lead,std::max(lower,upper),lower,upper};
 }
 
 ModelBuildError BuildingIdentifier::build_parameters(int64_t now_utc,

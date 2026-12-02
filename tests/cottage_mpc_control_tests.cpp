@@ -905,6 +905,100 @@ void test_forced_off_recovery() {
     CHECK(plan_validity(in)==MpcFallback::PlanInputsChanged);
 }
 
+
+void test_stable_off_coast() {
+    // A warm small building with a large fixed HEAT quantum. Generic
+    // switching uncertainty makes all four-quarter plans infeasible.
+    Parameters p{};
+    p.loss_kw_per_c=.02;p.thermal_mass_kwh_per_c=.12;
+    p.heat_kw_at_zero_c=1.38;p.minimum_heat_kw=1.38;
+    p.cop_at_zero_c=1.1;p.minimum_cop=1;p.maximum_cop=1.2;
+    p.planning_min_c=11.5;p.maximum_indoor_c=15.3;
+    p.min_heat_minutes=p.min_off_minutes=15;
+    p.identified_response=p.identified_electric=true;
+    p.start_effect_c=-.55;p.stop_effect_c=.535;
+    p.electric_on_kw=1.2;p.switching_penalty_eur=0;
+    CalibrationReport c{};c.state=CalibrationState::Validating;
+    c.model.plausible=true;c.last_sample_utc=now0-900;
+    for(unsigned i=0;i<2;++i) {
+        auto& h=c.horizons[i];h.slots=i?4:1;h.completed=20;h.last_end_utc=now0;
+        h.recent.count=20;h.recent.rms_c=.31;h.recent.bias_c=.06;
+        h.recent.max_abs_c=i?1.1946:.70;
+        h.recent.over_c=i?1.1946:.70;h.recent.under_c=i?.8262:.55;
+        h.cooling.count=16;h.mixed.count=4;
+    }
+    for(auto& e:c.stable_off) {
+        e.independent.count=20;e.independent.rms_c=.14;e.independent.bias_c=.04;
+        e.independent.max_abs_c=.55;e.independent.over_c=.55;e.independent.under_c=.20;
+        e.all=e.independent;e.all.count=40;e.last_end_utc=now0;
+        e.indoor_min_c=11.5;e.indoor_max_c=13.6;e.outdoor_min_c=1.5;e.outdoor_max_c=4.6;
+    }
+    std::array<Period,4> periods{};
+    for(unsigned i=0;i<4;++i) {
+        const auto q=qualify_horizon(c,now0,i+1);
+        CHECK(q.slots==i+1);
+        periods[i]={4.9,.10,.15,1,q.lower_margin_c,q.upper_margin_c};
+    }
+    MpcRunControls controls{};controls.terminal_min_c=12.6946;
+    const State initial{12.33,false,60};
+    const auto old=optimize(p,initial,periods.data(),4,3*1024*1024,controls);
+    CHECK(old.status==MpcStatus::Infeasible);
+    const auto coast=[&](const CalibrationReport& evidence,State s=State{12.33,false,60},
+                         double target=12) {
+        auto d=periods;
+        return optimize_stable_off_coast(p,s,d.data(),d.size(),evidence,now0,target);
+    };
+    auto d=periods;
+    const auto result=optimize_stable_off_coast(p,initial,d.data(),4,c,now0,12);
+    CHECK(result.status==MpcStatus::Ok && result.count==4 && result.cost_eur==0 && result.electric_kwh==0);
+    CHECK(result.final_c>=12 && result.starts==0);
+    State s=initial;
+    for(unsigned i=0;i<4;++i) {
+        CHECK(!result.heat_16_c[i] && !result.setpoint_c100[i]);
+        CHECK(d[i].lower_margin_c>=.55);
+        CHECK(d[i].lower_margin_c<periods[i].lower_margin_c);
+        s=advance(p,s,d[i],false).next;
+        CHECK(s.indoor_c>=p.planning_min_c+d[i].lower_margin_c);
+        CHECK(s.indoor_c<=p.maximum_indoor_c-d[i].upper_margin_c);
+    }
+    CHECK(coast(c,{12.33,true,60}).status==MpcStatus::Infeasible);
+    CHECK(coast(c,{12.33,false,14}).status==MpcStatus::Infeasible);
+    CHECK(coast(c,{11.99,false,60}).status==MpcStatus::Infeasible);
+    CHECK(coast(c,{14,false,60}).status==MpcStatus::Infeasible);
+    CHECK(coast(c,initial,12.5).status==MpcStatus::Infeasible);
+    auto bad=c;bad.stable_off[3].independent.count=11;
+    CHECK(coast(bad).status==MpcStatus::Infeasible);
+    bad=c;bad.stable_off[1].all.max_abs_c=1.6;
+    CHECK(coast(bad).status==MpcStatus::Infeasible);
+    bad=c;bad.stable_off[2].last_end_utc=now0-7*3600;
+    CHECK(coast(bad).status==MpcStatus::Infeasible);
+    bad=c;bad.horizons[1].mixed.count=0;
+    CHECK(coast(bad).status==MpcStatus::Infeasible);
+    periods[3].total_price_eur_per_kwh=-.01;
+    CHECK(coast(c).status==MpcStatus::Infeasible);
+    periods[3].total_price_eur_per_kwh=.1;periods[3].outdoor_c=8;
+    CHECK(coast(c).status==MpcStatus::Infeasible);
+    periods[3].outdoor_c=4.9;p.planning_min_c=12;
+    CHECK(coast(c).status==MpcStatus::Infeasible);
+    p.planning_min_c=11.5;p.electric_intercept_kw=.01;
+    CHECK(coast(c).status==MpcStatus::Infeasible);
+    auto in=base_input();in.pump_gateway_request=true;
+    in.plan=good_plan(false);in.plan.count=4;in.plan.initial_heat=false;in.pump_heat=false;
+    in.plan.low_temperature_cycle=in.plan.maintenance_storage=true;
+    in.plan.stable_off_conditioned=true;in.plan.initial_mode_minutes=60;
+    in.bootstrap.low_temperature_cycle=in.bootstrap.maintenance_storage=true;
+    in.bootstrap.below_native_minimum_cycle=true;
+    CHECK(mpc_comfort_band(12,in.plan.band,{},false,true));
+    CHECK(arbitrate(in).source==ProposalSource::Mpc);
+    CHECK(arbitrate(in).proposal.action==BootstrapAction::Hold);
+    in.indoor_c=11.99;
+    CHECK(arbitrate(in).source!=ProposalSource::Mpc);
+    in.indoor_c=12.33;in.pump_heat=true;
+    CHECK(arbitrate(in).source!=ProposalSource::Mpc);
+    in.pump_heat=false;in.model_revision++;
+    CHECK(arbitrate(in).source!=ProposalSource::Mpc);
+}
+
 void test_afterheat_is_consistent() {
     // MPC search and exact replay use the same after-heat term.
     Parameters p=closed_loop::true_cottage();
@@ -1169,6 +1263,7 @@ int main() {
     test_price_baseline_requires_matching_heat_stock_and_comfort();
     test_remaining_dwell_on_nonquarter_boundary();
     test_forced_off_recovery();
+    test_stable_off_coast();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}
     std::puts("cottage_mpc_control_tests: all passed");

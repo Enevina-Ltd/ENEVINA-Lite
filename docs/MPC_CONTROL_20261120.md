@@ -502,3 +502,39 @@ or measured energy savings. Longer horizons retain their independent
 qualification requirements. If the bounded journal no longer contains
 sufficient evidence, ordinary retained validation or the existing price
 controller is used; evidence is never manufactured to keep MPC active.
+
+
+### Regime-conditional stable OFF feasibility
+
+An otherwise qualified one-hour CN105 maintenance solve can be infeasible
+when the generic switching envelope combines the worst HEAT/stop transient
+errors with a large fixed quarter-hour heating quantum. Do not silently
+remove those uncertainty margins or use a shorter unqualified horizon.
+
+The same anchored local pre-fit journal now derives separate endpoint
+evidence for one through four quarters of continuously stable OFF requests,
+requiring verified stable OFF before each observation and no HEAT,
+transition, defrost or unverified interval. For each lead choose one fixed
+disjoint UTC phase solely by the number of eligible windows. All eligible
+overlapping residuals remain an additional error guard. The original
+minimum of twelve independent windows, freshness, accuracy limits, model
+qualification, identity/revision/reset checks, and hard comfort bounds
+remain unchanged. The conditional forecast starts inside its observed
+indoor domain. The existing outdoor extrapolation limit applies, plus an
+extra conservative directional margin from the affine OFF response for
+weather outside the narrower OFF evidence range.
+
+Only after an infeasible strict four-quarter solve, the already-OFF
+maintenance controller may accept the independently certified zero
+incremental electricity trajectory, when the measured room is at/above
+target, OFF dwell is complete, the shared-meter electrical fit is valid,
+all prices are nonnegative, every predicted endpoint satisfies its own
+conditional robust band, and the final nominal room remains at/above
+target. The general switching envelope, any feasible strict plan, the
+heating/transition permissions and the Midea policy are unchanged. The
+alternative produces HOLD only, with the existing live state, forecast,
+model, freshness and owner-limit revocation gates. It cannot authorize
+a new HEAT or OFF command, invent heat savings or override a lower
+room temperature. The API identifies stable_off_conditioned; the FI/EN
+dashboard identifies the actual validation basis. Negative tariffs and
+unqualified evidence still use the ordinary controller.

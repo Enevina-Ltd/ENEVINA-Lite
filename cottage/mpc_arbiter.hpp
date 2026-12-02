@@ -57,6 +57,7 @@ struct MpcPlanRecord {
     bool maintenance_storage=false;
     // First slot is an unavoidable OFF dwell, not an economic OFF choice.
     bool forced_off_recovery=false;
+    bool stable_off_conditioned=false; // independently validated, no-switch coast
     double recovery_robust_deficit_c=0;
     unsigned initial_mode_minutes=0;
     OptimizationProfile profile=OptimizationProfile::Balanced;
@@ -187,6 +188,13 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
         p.within_first_quarter.minute ||
         !std::isfinite(p.recovery_robust_deficit_c) || p.recovery_robust_deficit_c<=0))
         return MpcFallback::PlanInputsChanged;
+    if(p.stable_off_conditioned &&
+       (!p.maintenance_storage || !p.low_temperature_cycle || p.variable_setpoints ||
+        p.forced_off_recovery || p.initial_heat || p.first_heat || in.pump_heat ||
+        p.count!=4 || p.initial_mode_minutes<slot_minutes || p.within_first_quarter.minute))
+        return MpcFallback::PlanInputsChanged;
+    if(p.stable_off_conditioned && in.indoor_c<p.target_c)
+        return MpcFallback::BelowComfortFloor;
     const auto due=planned_switch_utc(p);
     const bool timed=due!=0;
     if(timed && !in.timed_actuation_ready)return MpcFallback::TimedActuationUnavailable;
@@ -367,7 +375,7 @@ inline ArbiterOutput arbitrate(const ArbiterInput& in) {
     }
     const double setpoint=switched?p.within_first_quarter.next_setpoint_c:
         p.first_heat?p.first_setpoint_c:0;
-    if(p.forced_off_recovery || (due && !switched)) {
+    if(p.forced_off_recovery || p.stable_off_conditioned || (due && !switched)) {
         d.action=BootstrapAction::Hold;
     } else if(setpoint>0) {
         d.action=BootstrapAction::HeatSetpoint;

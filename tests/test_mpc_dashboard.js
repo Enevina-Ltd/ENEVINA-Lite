@@ -134,6 +134,10 @@ const active={...learning,state:'ACTIVE',fallback:'NONE',source:'MPC',armed:true
     r=await run({...recovery,plan:{...recovery.plan,valid:false,slots:[]}},language);
     assert.ok(!r.card.textContent.includes(language==='fi'?'Lepoajan palautumissuunnitelma':'Dwell recovery'));
   }
+  for(const language of ['fi','en']){
+    r=await run({...active,plan:{...active.plan,stable_off_conditioned:true}},language);
+    assert.ok(r.card.textContent.includes(language==='fi'?'Validoitu OFF-jakso':'Validated OFF coast'));
+  }
   // Learning, English.
   r=await run(learning,'en');
   text=r.card.textContent;
