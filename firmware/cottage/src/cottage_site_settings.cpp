@@ -71,6 +71,7 @@ struct StoredEnrollment {
     Stored site{};
     PumpEnrollment pump{};
     std::array<uint64_t,5> predecessor{};
+    uint64_t legacy_room_baseline=0;
     uint32_t magic=0x45535436;
     RoomTemperatureConfig room{};
     bool room_configured=false;
@@ -198,6 +199,20 @@ bool snapshot_enrollment_baseline(Preferences& p,std::array<uint64_t,5>& signatu
 bool enrollment_baseline_matches(Preferences& p,const StoredEnrollment& record) {
     std::array<uint64_t,5> signatures{};
     return snapshot_enrollment_baseline(p,signatures) && signatures==record.predecessor;
+}
+void restore_enrollment_room(Preferences& p,StoredEnrollment& record,
+        RoomTemperatureConfig legacy_room,bool legacy_configured) {
+    // An older image can edit its separate room key without changing site
+    // settings. Adopt such a later choice only while v6 still belongs to
+    // the same legacy pump. A replaced unit must never inherit that room.
+    uint64_t legacy_signature=0;
+    if(!record.pump.epoch && legacy_configured &&
+       rollback_key_signature(p,kRoomTemperatureKey,legacy_signature) &&
+       legacy_signature!=record.legacy_room_baseline) {
+        record.room=legacy_room;
+        record.room_configured=true;
+        record.legacy_room_baseline=legacy_signature;
+    }
 }
 bool persist_enrollment(const StoredEnrollment& record) {
     auto readback=std::unique_ptr<StoredEnrollment>(new(std::nothrow) StoredEnrollment{});
@@ -530,6 +545,8 @@ void site_settings_initialize() {
         // the time the owner confirmed the new pump.
         if(read_enrollment(p,enrollment)) {
             if(enrollment_baseline_matches(p,enrollment)) {
+                restore_enrollment_room(p,enrollment,room_temperature,
+                                        room_temperature_configured.load());
                 s=enrollment.site.settings;
                 loaded_from_nvs=has_enrollment_record=true;
                 room_temperature=enrollment.room;
@@ -588,7 +605,8 @@ bool site_confirm_pump(const char* adapter,uint64_t identity,const void* data,si
         return false;
     if(!has_enrollment_record) {
         Preferences p;
-        if(!p.begin("site",false) || !snapshot_enrollment_baseline(p,record->predecessor))
+        if(!p.begin("site",false) || !snapshot_enrollment_baseline(p,record->predecessor) ||
+           !rollback_key_signature(p,kRoomTemperatureKey,record->legacy_room_baseline))
             return false;
     }
     if(endpoint_changed && !cottage_control_revoke_saved_intent())return false;

@@ -29,6 +29,7 @@ using namespace enevina::cottage;
 
 constexpr uint32_t kMagic=0x45535431;
 constexpr uint16_t kVersion=5;
+constexpr char kRoomTemperatureKey[]="room_temp1";
 struct Stored {''' + RECORD + r'''
 struct StoredEnrollment {''' + ENROLLMENT + r'''
 bool has_enrollment_record=false;
@@ -144,6 +145,30 @@ int main(){
     drop_readback=false;
     assert(read_enrollment(p,recovered) && recovered.pump.identity==first);
     assert(recovered.pump.epoch!=owner.pump.epoch && recovered.room.correction_c100==0);
+
+    // Normal re-enrolment of the same legacy unit still uses epoch zero.
+    // Edit only the legacy room record, as the previous firmware would.
+    durable.clear();enrollment={};has_enrollment_record=false;
+    legacy_keys[kRoomTemperatureKey]=101;
+    std::strcpy(current.pump_adapter,"daikin_local_api");
+    room_temperature={RoomTemperatureSource::Ruuvi,50};
+    room_temperature_configured.store(true);
+    assert(site_confirm_pump("daikin_local_api",first,&first,sizeof(first),true,nullptr));
+    assert(read_enrollment(p,recovered) && recovered.pump.epoch==0);
+    legacy_keys[kRoomTemperatureKey]=102;
+    assert(enrollment_baseline_matches(p,recovered)); // the site key did not change
+    restore_enrollment_room(p,recovered,{RoomTemperatureSource::Pump,-75},true);
+    assert(recovered.room.source==RoomTemperatureSource::Pump && recovered.room.correction_c100==-75);
+    assert(recovered.legacy_room_baseline==102);
+    assert(persist_enrollment(recovered));
+    assert(read_enrollment(p,recovered) && recovered.room.correction_c100==-75);
+
+    assert(site_confirm_pump("daikin_local_api",second,&second,sizeof(second),false,nullptr));
+    assert(read_enrollment(p,recovered) && recovered.pump.epoch!=0);
+    legacy_keys[kRoomTemperatureKey]=103;
+    restore_enrollment_room(p,recovered,{RoomTemperatureSource::Ruuvi,250},true);
+    assert(!recovered.room_configured && recovered.room.source==RoomTemperatureSource::Pump);
+    assert(recovered.room.correction_c100==0);
 }
 '''
 
