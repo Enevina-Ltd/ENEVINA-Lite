@@ -28,7 +28,7 @@ assert.deepEqual(missing,[],'missing English translations');
 
 const ctx={document:{},state:{},translateFi:s=>s,uiLanguage:'fi',siteErrors:{},maturityText:{}};
 vm.createContext(ctx);
-vm.runInContext(src+';this.api={wzBlankTariff,wzParseLatLon,wzTariffFields,wzSummary,wzComfortFields,WZ_PROFILES,wzNeedsAction,wzAgeText,wzSensorLine,wzSensorState,wzBindNeedsConfirm,wzShellyText,wzDevicesFields,wzSetShellyAddress,wzSignalText,wzStartStep,wzMinor,wzZoneLabel,wzNum,WZ_STEPS,wzSaveComfort,wzSavePump,wzFinish,roomTempFields,wzInitialRoomTemperature,saveRoomTemp,wzNext,WZ};',ctx);
+vm.runInContext(src+';this.api={wzBlankTariff,wzParseLatLon,wzTariffFields,wzSummary,wzComfortFields,WZ_PROFILES,wzNeedsAction,wzAgeText,wzSensorLine,wzSensorState,wzBindNeedsConfirm,wzShellyText,wzDevicesFields,wzSetShellyAddress,wzSignalText,wzStartStep,wzMinor,wzZoneLabel,wzNum,WZ_STEPS,wzSaveComfort,wzSavePump,wzFinish,roomTempFields,saveRoomTemp,wzNext,WZ};',ctx);
 const A=ctx.api;
 
 {
@@ -183,16 +183,6 @@ for(const p of A.WZ_PROFILES)assert(!/%|€|EUR/.test(p.text),p.id);
 }
 // A new pump installation works without buying, binding or scanning RuuviTag.
 {
-  const setup=(bound,configured,adapter='midea_lan')=>
-    A.wzInitialRoomTemperature({air:{bound},room_temperature_source:'ruuvi',
-      room_temperature_source_configured:configured,room_temperature_correction_c:0},
-      {pump_adapter:adapter});
-  assert.deepEqual(JSON.parse(JSON.stringify(setup(false,false))),
-    {source:'pump',offset:'0',pending:true},'fresh install must offer pump source');
-  assert.deepEqual({...setup(true,false)},{},'existing indoor Ruuvi remains selected');
-  assert.deepEqual({...setup(false,true)},{},'never override an explicit Ruuvi choice');
-  assert.deepEqual({...setup(false,false,'')},{},'do not select a missing pump');
-  assert.deepEqual({...setup(undefined,false)},{},'unknown binding is not an absent Ruuvi');
   const withPump=A.wzSummary({status:{air:{bound:false,sensor_fresh:false},
     room_temperature_source:'pump',room_temperature_c:21.5}});
   assert.equal(withPump.find(x=>x.key==='sensor').state,'ok',
@@ -261,8 +251,8 @@ console.log('comfort step helpers ok');
 console.log('devices step helpers ok');
 
 (async()=>{
-  // Step 6 must persist the recommended pump source BEFORE advancing to
-  // comfort, even if the owner did not manually touch the dropdown.
+  // The firmware defaults already apply. An unchanged wizard form
+  // must advance without issuing a temperature-source write.
   {
     const events=[];
     ctx.document={getElementById:()=>({disabled:false,textContent:'',className:''})};
@@ -270,37 +260,19 @@ console.log('devices step helpers ok');
     ctx.wzSaveComfort=async skip=>events.push(['comfort',skip]);
     ctx.state.site={pump_adapter:'midea_lan'};
     ctx.state.status={air:{bound:false,config_token:'setup-test-token'},
-      room_temperature_source:'ruuvi',room_temperature_source_configured:false,
+      room_temperature_source:'pump',room_temperature_source_configured:false,
       room_temperature_correction_c:0};
     ctx.airPostLocal=async (url,fields)=>events.push([url,{...fields}]);
-    A.WZ.step=5;A.WZ.busy=false;
-    A.WZ.roomTemperature=A.wzInitialRoomTemperature(ctx.state.status,ctx.state.site);
+    A.WZ.step=5;A.WZ.busy=false;A.WZ.roomTemperature={};
     await A.wzNext(false);
-    assert.deepEqual(events,[
-      ['/api/temperature-source',{source:'pump',correction_c:'0.00'}],
-      ['comfort',false]],'pump source must save before comfort step');
+    assert.deepEqual(events,[['comfort',false]]);
     assert.equal(A.WZ.step,6);
-    assert.equal(ctx.state.status.room_temperature_source,'pump');
-    assert.equal(ctx.state.status.room_temperature_source_configured,true);
-    events.length=0;
     A.WZ.step=5;
-    A.WZ.roomTemperature={source:'pump',offset:'0',pending:true};
+    A.WZ.roomTemperature={source:'ruuvi',offset:'0.25',pending:true};
     ctx.airPostLocal=async()=>{throw Error('NVS');};
     await A.wzNext(false);
     assert.equal(A.WZ.step,5,'NVS failure keeps the setup on this step');
     assert.equal(A.WZ.roomTemperature.pending,true,'failed source save must be retryable');
-    assert.deepEqual(events,[],'no comfort commit after failed room source save');
-  }
-  {
-    ctx.state.status={air:{},room_temperature_source:'ruuvi',room_temperature_correction_c:0};
-    const saved=[];
-    ctx.airPostLocal=async (path,fields)=>saved.push([path,{...fields}]);
-    await A.saveRoomTemp({source:'pump',offset:'-0.75',pending:true});
-    await A.saveRoomTemp({offset:'0.25',pending:true});
-    assert.deepEqual(saved,[
-      ['/api/temperature-source',{source:'pump',correction_c:'-0.75'}],
-      ['/api/temperature-source',{source:'pump',correction_c:'0.25'}]
-    ],'editing only the correction uses the source saved in the wizard');
   }
   {
     const writes=[];
@@ -311,14 +283,14 @@ console.log('devices step helpers ok');
     ctx.state.site={pump_adapter:'midea_lan'};
     A.WZ.adapter='midea_lan';
     ctx.fetchJSON=async()=>({selected:true,configured:true,fresh:false,read_code:'ok'});
-    await assert.rejects(A.wzSavePump(false),/tuore/);
+    await assert.rejects(A.wzSavePump(false),/Testaa yhteys/);
     assert.equal(writes.length,0);
     await A.wzSavePump(true);
     assert.deepEqual(writes[0],['/api/settings',{setup_step:'5',token:'setup-test-token'}]);
     writes.length=0;
     ctx.fetchJSON=async()=>({selected:true,configured:true,fresh:true,read_code:'ok',protocol:3});
     A.WZ.mideaChanged=true;
-    await assert.rejects(A.wzSavePump(false),/tuore/);
+    await assert.rejects(A.wzSavePump(false),/Testaa yhteys/);
     assert.equal(writes.length,0);
     A.WZ.mideaChanged=false;
     await A.wzSavePump(false);
@@ -531,72 +503,46 @@ console.log('devices step helpers ok');
   await assert.rejects(A.wzFinish(),/yhteysasetukset ovat muuttuneet/);
   assert.deepEqual(events,[],'a changed pump connection cannot be armed by an older setup page');
   events.length=0;
-  A.WZ.adapter='gree_ewpe_lan';
   ctx.state.site.pump_adapter='mitsubishi_cn105_esphome';
   ctx.wzPost=async fields=>events.push({...fields});
-  ctx.greeDraft=false;
-  ctx.greeBusy=false;
-  ctx.fetchJSON=async path=>{assert.equal(path,'/api/gree/status?draft=true');return {configured:true,fresh:false};};
-  await assert.rejects(A.wzSavePump(false),/Gree/);
-  ctx.fetchJSON=async()=>({configured:true,fresh:true});
-  ctx.greeDraft=true;
-  await assert.rejects(A.wzSavePump(false),/Gree/);
-  ctx.greeDraft=false;
-  ctx.greeBusy=true;
-  await assert.rejects(A.wzSavePump(false),/Gree/);
-  assert.deepEqual(events,[]);
-  ctx.greeBusy=false;
-  ctx.fetchJSON=async()=>({configured:true,fresh:true,draft_id:54});
-  ctx.greeCommit=async id=>events.push(['commit',id]);
+  ctx.wzCommitLanPump=async (adapter,id)=>events.push(['commit',adapter,id]);
+  ctx.confirm=()=>true;
+  ctx.fmt=(value,decimals)=>value.toFixed(decimals);
+  for(const name of ['greeDraft','greeBusy','daikinDirty','daikinBusy',
+    'dsiotDirty','dsiotBusy','wfRacDirty','wfRacBusy','echonetDirty','echonetBusy']){
+    ctx[name]=false;
+  }
+  for(const [adapter,driver] of [
+    ['midea_lan','midea'],['gree_ewpe_lan','gree'],['daikin_local_api','daikin'],
+    ['mhi_wf_rac_lan','wf-rac'],['daikin_dsiot','daikin-dsiot'],['echonet_lite_lan','echonet']
+  ]){
+    A.WZ.adapter=adapter;
+    A.WZ.mideaChanged=false;
+    const valid={configured:true,fresh:true,draft_id:54,indoor_c:21,device:'test'};
+    ctx.fetchJSON=async path=>{
+      assert.equal(path,'/api/'+driver+'/status?draft=true');
+      return {configured:true,fresh:false};
+    };
+    await assert.rejects(A.wzSavePump(false),/Testaa yhteys/);
+    assert.deepEqual(events,[]);
+    ctx.fetchJSON=async()=>valid;
+    ctx.confirm=()=>false;
+    assert.equal(await A.wzSavePump(false),false);
+    assert.deepEqual(events,[],'cancelling never saves settings or config');
+    ctx.confirm=()=>true;
+    await A.wzSavePump(false);
+    assert.deepEqual(events,[['commit',adapter,54],{setup_step:'5'}]);
+    events.length=0;
+    await A.wzSavePump(true);
+    assert.deepEqual(events,[{setup_step:'5'}]);
+    events.length=0;
+  }
+  A.WZ.pumpOnly=true;A.WZ.adapter='mitsubishi_cn105_esphome';A.WZ.bridgeDraft=null;
+  await assert.rejects(A.wzSavePump(false),/Testaa yhteys/);
+  A.WZ.bridgeDraft={draft_id:17,device:'02:00:00:00:00:01'};
   await A.wzSavePump(false);
-  assert.deepEqual(events,[['commit',54],{pump_adapter:'gree_ewpe_lan',setup_step:'5'}]);
-  events.length=0;
-  ctx.state.site.pump_adapter='gree_ewpe_lan';
-  await A.wzSavePump(true);
-  assert.deepEqual(events,[{setup_step:'5'}],'skipping a draft preserves the active pump');
-  const greeJob=header.split('async function greeJob(')[1].split("async function initialRefresh(){")[0];
-  assert(!greeJob.includes('wzPost('),'discovery and pairing must not save the active adapter');
-  events.length=0;
-  A.WZ.adapter='daikin_local_api';
-  ctx.daikinBusy=false;ctx.daikinDirty=false;
-  ctx.fetchJSON=async path=>{assert.equal(path,'/api/daikin/status?draft=true');return {configured:true,fresh:false};};
-  await assert.rejects(A.wzSavePump(false),/Daikin/);
-  ctx.fetchJSON=async()=>({configured:true,fresh:true,draft_id:19});
-  ctx.daikinCommit=async id=>events.push(['daikin',id]);
-  await A.wzSavePump(false);
-  assert.deepEqual(events,[['daikin',19],{pump_adapter:'daikin_local_api',setup_step:'5'}]);
-  events.length=0;
-  await A.wzSavePump(true);
-  assert.deepEqual(events,[{setup_step:'5'}]);
-  events.length=0;
-  A.WZ.adapter='mhi_wf_rac_lan';
-  ctx.wfRacBusy=false;ctx.wfRacDirty=true;
-  ctx.fetchJSON=async path=>{assert.equal(path,'/api/wf-rac/status?draft=true');return {configured:true,fresh:true,draft_id:44};};
-  await assert.rejects(A.wzSavePump(false),/WF-RAC/);
-  assert.deepEqual(events,[]);
-  ctx.wfRacDirty=false;
-  ctx.wfRacCommit=async id=>events.push(['wf-rac',id]);
-  await A.wzSavePump(false);
-  assert.deepEqual(events,[['wf-rac',44],{pump_adapter:'mhi_wf_rac_lan',setup_step:'5'}]);
-  events.length=0;
-  await A.wzSavePump(true);
-  assert.deepEqual(events,[{setup_step:'5'}]);
-  events.length=0;
-  A.WZ.adapter='daikin_dsiot';
-  ctx.dsiotBusy=false;ctx.dsiotDirty=false;
-  ctx.fetchJSON=async path=>{
-    assert.equal(path,'/api/daikin-dsiot/status?draft=true');
-    return {configured:true,fresh:false,draft_id:47};
-  };
-  await assert.rejects(A.wzSavePump(false),/DSIoT/);
-  assert.deepEqual(events,[]);
-  ctx.fetchJSON=async()=>({configured:true,fresh:true,draft_id:47});
-  ctx.dsiotCommit=async id=>events.push(['dsiot',id]);
-  await A.wzSavePump(false);
-  assert.deepEqual(events,[['dsiot',47],{pump_adapter:'daikin_dsiot',setup_step:'5'}]);
-  events.length=0;
-  await A.wzSavePump(true);
-  assert.deepEqual(events,[{setup_step:'5'}]);
+  assert.deepEqual(events,[['commit','mitsubishi_cn105_esphome',17]]);
+  A.WZ.pumpOnly=false;
   events.length=0;
   A.WZ.adapter='mitsubishi_cn105_direct';
   ctx.cn105DirectBusy=false;ctx.cn105DirectDirty=false;

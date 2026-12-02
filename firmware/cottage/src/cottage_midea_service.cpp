@@ -29,6 +29,7 @@
 #include "cottage_midea.hpp"
 #include "cottage_air_service.hpp"
 #include "cottage_site_settings.hpp"
+#include "cottage/pump_enrollment.hpp"
 #include "cottage_secure_ota.hpp"
 #include "cottage_wifi.hpp"
 #include "cottage_network_budget.hpp"
@@ -83,11 +84,20 @@ std::atomic<bool> config_updating{false}; // held through NVS persistence
 // The previously verified configuration stays intact until the new read succeeds.
 struct PairingJob {
     Config candidate{};
-    uint32_t id=0,revision=0,link=0,endpoint=0,started=0;
+    uint32_t id=0,revision=0,link=0,endpoint=0,started=0,received=0;
+    enevina::midea::State sample{};
     bool pending=false,succeeded=false,recovering=false;
     const char* code="not_tested";
 };
 PairingJob pairing{}; // guarded by mutex
+bool pairing_fresh() {
+    return pairing.succeeded && !pairing.pending &&
+        pairing.revision==revision.load() &&
+        pairing.link==cottage_wifi_link_generation() &&
+        pairing.endpoint==site_settings_endpoint_generation() &&
+        WiFi.status()==WL_CONNECTED && millis()-pairing.received<=90000;
+}
+
 // Per-device, explicit, volatile physical-pilot approval. Never persisted
 // and never automatically inherited from read-only credentials or OTA.
 struct PilotApproval {
@@ -589,6 +599,9 @@ void send_status(WebServer& web) {
     bool stored=false,busy=false,writing=false,pilot_ok=false;
     uint32_t pairing_id=0;
     bool pairing_pending=false,pairing_succeeded=false;
+    char candidate_device[sizeof(Config::device_id)]{};
+    uint8_t candidate_protocol=0;
+    std::unique_ptr<enevina::midea::State> candidate_reading;
     const char* pairing_code="not_tested";
     uint8_t selected_protocol=3;
     int64_t last=0,attempted=0,requested_utc=0,sent_utc=0,confirmed_utc=0;
@@ -603,7 +616,13 @@ void send_status(WebServer& web) {
     xSemaphoreTake(mutex,portMAX_DELAY);
     reading=observed;stored=configured;selected_protocol=saved.protocol;
     pairing_id=pairing.id;pairing_pending=pairing.pending && !pairing.recovering;
-    pairing_succeeded=pairing.succeeded;pairing_code=pairing.code;
+    pairing_succeeded=pairing_fresh();pairing_code=pairing.code;
+    if(pairing_succeeded) {
+        strlcpy(candidate_device,pairing.candidate.device_id,sizeof(candidate_device));
+        candidate_protocol=pairing.candidate.protocol;
+        candidate_reading.reset(new(std::nothrow) enevina::midea::State(pairing.sample));
+        pairing_succeeded=static_cast<bool>(candidate_reading);
+    }
     last=last_success.load();status=last_result.load();attempted=last_attempt.load();
     busy=polling.load();writing=control_busy;
     requested=pending_patch;confirmed=confirmed_command;
@@ -634,6 +653,19 @@ void send_status(WebServer& web) {
     cJSON_AddBoolToObject(root,"pairing_pending",pairing_pending);
     cJSON_AddBoolToObject(root,"pairing_succeeded",pairing_succeeded);
     cJSON_AddStringToObject(root,"pairing_code",pairing_code);
+    if(pairing_succeeded) {
+        cJSON_AddNumberToObject(root,"draft_id",pairing_id);
+        if(auto* draft=cJSON_AddObjectToObject(root,"draft")) {
+            cJSON_AddStringToObject(draft,"device_id",candidate_device);
+            cJSON_AddNumberToObject(draft,"protocol",candidate_protocol);
+            cJSON_AddBoolToObject(draft,"power",candidate_reading->power);
+            cJSON_AddNumberToObject(draft,"mode",candidate_reading->mode);
+            cJSON_AddNumberToObject(draft,"target_c",candidate_reading->setpoint_c);
+            if(candidate_reading->has_indoor)cJSON_AddNumberToObject(draft,"indoor_c",candidate_reading->indoor_c);
+            if(candidate_reading->has_outdoor)cJSON_AddNumberToObject(draft,"outdoor_c",candidate_reading->outdoor_c);
+            add_profile_status(draft,*candidate_reading,true);
+        }
+    }
     cJSON_AddBoolToObject(root,"configured",stored);
     cJSON_AddBoolToObject(root,"fresh",fresh);
     cJSON_AddNumberToObject(root,"protocol",selected_protocol);
@@ -801,7 +833,8 @@ void cottage_midea_service_initialize() {
     mutex=xSemaphoreCreateMutex();
     if(!mutex)abort();
     Config candidate{};
-    if(load_config(candidate)) {
+    if((site_read_pump_connection("midea_lan",&candidate,sizeof(candidate)) && valid_config(candidate)) ||
+       (!site_pump_unit() && load_config(candidate))) {
         saved=candidate;
         configured=true;
         legacy_calibration_identity=enevina::cottage::midea_model_identity(
@@ -1034,7 +1067,7 @@ void cottage_midea_service_register_routes(WebServer& web) {
         // the strength of a discovery packet or untested credentials.
         xSemaphoreTake(mutex,portMAX_DELAY);
         const bool writing=control_busy || config_updating || pairing.pending ||
-                           control_pending.load() || pilot.enabled;
+                           control_pending.load();
         uint32_t job=0;
         if(!writing) {
             job=pairing.id+1;
@@ -1059,6 +1092,59 @@ void cottage_midea_service_register_routes(WebServer& web) {
         std::snprintf(response,sizeof(response),"{\"queued\":true,\"pairing_id\":%lu}",
             static_cast<unsigned long>(job));
         web.send(202,"application/json",response);
+    });
+    web.on("/api/midea/commit",HTTP_POST,[&web](){
+        using namespace enevina::cottage;
+        if(!cottage_wifi_require_home_lan(web))return;
+        if(!c23_authorize_local_setting(web.arg("token").c_str())) {
+            web.send(403,"application/json",R"({"error":"TOKEN"})");
+            return;
+        }
+        const String draft=web.arg("draft_id");
+        xSemaphoreTake(mutex,portMAX_DELAY);
+        uint64_t unit=0,previous=0;
+        const bool matched=pairing_fresh() && draft==String(pairing.id) &&
+            !control_busy && !control_pending.load() && !config_updating &&
+            enevina::midea::decode_device_id(pairing.candidate.device_id,unit);
+        const bool same=configured && enevina::midea::decode_device_id(saved.device_id,previous) &&
+            unit==previous;
+        const bool committed=matched && site_confirm_pump("midea_lan",
+            pump_unit_identity(&unit,sizeof(unit)),&pairing.candidate,sizeof(Config),same);
+        if(committed) {
+            if(!same)legacy_calibration_identity=0;
+            saved=pairing.candidate;
+            configured=true;
+            pilot={};
+            pending_patch={};
+            pending_automatic={};
+            pending_is_automatic=false;
+            reconciliation={};
+            observed_request={};
+            learning_request={};
+            confirmed_command={};
+            control_pending.store(false);
+            control_queued_utc.store(0);
+            control_sent_utc.store(0);
+            control_success.store(0);
+            control_result.store(-1);
+            midea_mode_history.reset(millis());
+            observed={};
+            observed_wifi_generation=0;
+            observed_endpoint_generation=0;
+            observed_receipt_ms=0;
+            read_continuity.invalidate();
+            last_success.store(0);
+            last_attempt.store(0);
+            last_result.store(0);
+            revision.fetch_add(1);
+            const auto used=pairing.id;
+            pairing={};
+            pairing.id=used;
+        }
+        xSemaphoreGive(mutex);
+        if(committed)if(auto task=poll_task.load())xTaskNotifyGive(task);
+        web.send(committed?200:409,"application/json",committed?
+            R"({"saved":true})":R"({"error":"PUMP_CONFIRM_FAILED"})");
     });
     web.on("/api/midea/pilot",HTTP_POST,[&web](){
         // Volatile, explicit approval of this exact configured Midea device
@@ -1307,7 +1393,7 @@ static bool process_pairing() {
         return true;
     }
     const bool valid=attempted && result==ReadStatus::Ok && current() &&
-                     (job.recovering || !pilot.enabled) && !control_busy && !control_pending.load() &&
+                     !control_busy && !control_pending.load() &&
                      (!job.recovering || (configured && is_midea_selected() &&
                        saved.protocol==job.candidate.protocol &&
                        !std::strcmp(saved.device_id,job.candidate.device_id)));
@@ -1320,58 +1406,36 @@ static bool process_pairing() {
         xSemaphoreGive(mutex);
         return true;
     }
+    if(!job.recovering) {
+        pairing.succeeded=true;
+        pairing.pending=false;
+        pairing.received=millis();
+        pairing.sample=sample;
+        pairing.code="ok";
+        xSemaphoreGive(mutex);
+        return true;
+    }
     config_updating=true;
     const Config next=job.candidate;
     xSemaphoreGive(mutex);
-    const bool committed=persist_config(next);
+    // Keep recovery for legacy sites. For an enrolled site the canonical
+    // credentials remain in the atomic record. Rediscovery after reboot
+    // follows the same authenticated, same-device read path.
+    const bool committed=current() && (site_pump_unit() || persist_config(next));
     xSemaphoreTake(mutex,portMAX_DELAY);
     config_updating=false;
     pairing.pending=false;
     pairing.recovering=false;
     pairing.candidate={};
-    if(job.recovering) {
-        // Same authenticated appliance, only its DHCP address changed.
-        // Keep the existing model/authorization and unresolved write
-        // reconciliation. A new normal read must precede another command.
-        if(committed) {
-            saved=next;
-            last_success.store(0);
-            last_attempt.store(0);
-            observed={};
-            observed_wifi_generation=0;
-            observed_endpoint_generation=0;
-            observed_receipt_ms=0;
-            read_continuity.invalidate();
-        }
-        xSemaphoreGive(mutex);
-        return true;
-    }
-    pairing.succeeded=committed;
-    pairing.code=committed?"ok":"nvs";
-    if(committed) {
-        if(is_midea_selected())cottage_midea_automatic_cancel();
-        if(!configured || saved.protocol!=next.protocol || std::strcmp(saved.device_id,next.device_id))
-            legacy_calibration_identity=0;
+    if(committed && current()) {
         saved=next;
-        configured=true;
-        pending_patch={};
-        confirmed_command={};
-        control_sent_utc.store(0);
-        control_success.store(0);
-        midea_mode_history.reset(millis());
+        last_success.store(0);
+        last_attempt.store(0);
         observed={};
         observed_wifi_generation=0;
         observed_endpoint_generation=0;
         observed_receipt_ms=0;
         read_continuity.invalidate();
-        last_success.store(0);
-        last_result.store(0);
-        revision.fetch_add(1);
-        last_attempt.store(0);
-        control_pending.store(false);
-        control_result.store(-1);
-        control_queued_utc.store(0);
-        // Let the normal worker timestamp and publish the next read.
     }
     xSemaphoreGive(mutex);
     return true;

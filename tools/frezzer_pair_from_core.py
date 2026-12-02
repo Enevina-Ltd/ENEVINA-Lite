@@ -118,6 +118,17 @@ def pair(lite_host: str, config: dict[str, str]) -> None:
             continue
         if state.get("pairing_succeeded") is not True:
             raise RuntimeError("Heat pump verification or storage failed")
+        draft_id = state.get("draft_id")
+        if draft_id is not None:
+            draft = state.get("draft") or {}
+            if draft_id != job or str(draft.get("device_id")) != config["device_id"]:
+                raise RuntimeError("The verified draft belongs to another device")
+            result = local_request(lite_host, "POST", "/api/midea/commit",
+                                   {"token": token, "draft_id": str(draft_id)})
+            if result.get("saved") is not True:
+                raise RuntimeError("Lite did not save the verified draft")
+            print("Midea V3 connection verified and stored; no secrets printed.")
+            return
         if state.get("fresh") is True and state.get("read_code") == "ok":
             print("Midea V3 connection verified and stored; no secrets printed.")
             return

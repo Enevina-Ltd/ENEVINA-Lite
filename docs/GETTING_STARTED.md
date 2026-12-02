@@ -2,6 +2,40 @@
 
 This page is for **developers and reviewers** of the public developer preview, not a universal consumer installation guide.
 
+## Connect or replace a heat pump
+
+Connect Lite and the pump's compatible Wi-Fi module to the same home network.
+In the first-run wizard, choose **Heat pump**. For an existing installation use
+**Settings → Change heat pump**. Identify the connection, run the read test, and
+check the device identifier, temperatures and available commands. Then select
+**Confirm heat pump**. Leaving the test without confirming keeps the current
+selection. Mitsubishi Electric CN105 uses a separately installed ESPHome bridge.
+
+A new pump starts with **Pump sensor** and a **0.00 °C** correction. A paired
+RuuviTag can be selected explicitly in the temperature settings. The dashboard
+shows why a temperature is unavailable. A missing measurement leaves the pump's
+own thermostat available through the pump's controls. A confirmed switch clears
+the earlier device's Lite control permission. If the same Shelly remains connected,
+confirm **Heat pump only** again for the new unit. A whole-house meter keeps its scope.
+
+See the [local module compatibility and test evidence](integrations/LOCAL_WIFI_COMPATIBILITY.md).
+
+## Lämpöpumpun yhdistäminen ja vaihto
+
+Liitä Lite ja pumpun yhteensopiva Wi-Fi-moduuli samaan kotiverkkoon. Valitse
+käyttöönotossa **Lämpöpumppu** tai avaa **Asetukset → Vaihda lämpöpumppu**.
+Tee yhteystesti ja tarkista laitteen tunniste, mittaukset ja ohjaustoiminnot.
+Valitse sitten **Vahvista lämpöpumpun valinta**. Voit perua testin, jolloin
+aiempi valinta jää käyttöön. Mitsubishi Electric CN105 tarvitsee erillisen
+ESPHome-sillan.
+
+Uuden pumpun huonelämpö tulee ensisijaisesti **pumpun omalta anturilta** ja
+korjaus alkaa arvosta **0,00 °C**. Voit valita paritetun Ruuvin erikseen.
+Lite näyttää puuttuvan mittauksen syyn. Pumpun omaa termostaattia voi käyttää
+pumpun omilla säätimillä. Vaihdon jälkeen Liten ohjaus hyväksytään uudelleen.
+Vahvista Shellyn pumppukohtainen mittaus uutta pumppua varten. Koko talon
+mittaus säilyttää luokituksensa.
+
 ## 1. What you need
 
 - Git

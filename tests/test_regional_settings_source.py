@@ -236,7 +236,7 @@ class HistoryWiring(unittest.TestCase):
         # setpoint history was always empty; and the meter scope must be stored
         # with each reading, not looked up from today's setting.
         body = self.MAIN.split("static enevina::cottage::HistoryInputs history_collect()")[1].split("static void history_worker")[0]
-        self.assertIn("in.setpoint_valid=valid_cn105(cp,now);in.setpoint_c=cp.setpoint_c;", body)
+        self.assertIn("in.setpoint_valid=verified;in.setpoint_c=cp.setpoint_c;", body)
         self.assertNotIn("in.setpoint_valid=sse_fresh", body)
         self.assertIn("in.power_scope=", body)
         self.assertIn("market_matches_site(market,meter_settings)",body)

@@ -20,6 +20,13 @@ int main() {
     assert(control_intent_restorable(native,settings,image_a));
     assert(control_intent_native_fallback(native,settings,image_a));
     assert(!control_intent_native_fallback(native,settings,image_b));
+    const auto enrolled=control_intent_for(settings,true,image_a,true,7);
+    assert(control_intent_restorable(enrolled,settings,image_a,7));
+    assert(control_intent_native_fallback(enrolled,settings,image_a,7));
+    assert(!control_intent_restorable(enrolled,settings,image_b,7));
+    assert(!control_intent_restorable(enrolled,settings,image_a,8));
+    assert(!control_intent_restorable(enrolled,settings,image_a));
+    assert(!control_intent_restorable(native,settings,image_a,7));
     auto bad_native=native;bad_native.native_fallback_marker=0;
     assert(!control_intent_restorable(bad_native,settings,image_a));
     const auto denied=control_intent_for(settings,false,image_a,true);
