@@ -561,6 +561,13 @@ void site_settings_initialize() {
     current=s;
     apply_market_region(s);
 }
+void site_restore_legacy_room_default(bool indoor_bound) {
+    // At boot only. Older installations used a bound indoor Ruuvi by default.
+    // Preserve that input and its learned model across the first upgrade.
+    if(!has_enrollment_record && !room_temperature_configured.load() &&
+       indoor_bound && current.pump_adapter[0])
+        room_temperature={RoomTemperatureSource::Ruuvi,0};
+}
 SiteSettings site_settings_snapshot() {
     if(!guard) return SiteSettings{};
     xSemaphoreTake(guard,portMAX_DELAY);

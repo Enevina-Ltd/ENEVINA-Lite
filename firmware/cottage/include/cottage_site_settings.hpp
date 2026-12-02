@@ -7,6 +7,7 @@
 #include "cottage/telemetry.hpp"
 class WebServer;
 
+void site_restore_legacy_room_default(bool indoor_bound);
 void site_settings_initialize();             // once in setup(), before workers
 enevina::cottage::SiteSettings site_settings_snapshot(); // thread-safe copy
 uint32_t site_settings_generation();         // increments on every commit

@@ -2241,7 +2241,7 @@ static bool variable_setpoint_model_selected() {
         (cfg.mode==CottageMode::Hold && !mpc_comfort_band(cfg.hold_target_c,legacy));
 }
 static const char* model_blob_key(bool variable) {return variable?"rls2":"rls1";}
-static uint32_t identifier_identity() {
+static uint32_t identifier_identity(bool legacy_midea=false) {
     const auto s=site_settings_snapshot();
     uint32_t h=2166136261u;
     const auto mix=[&](const char* p,size_t n) {
@@ -2270,7 +2270,10 @@ static uint32_t identifier_identity() {
     }
     if(uses_common_pump_state()) {
         uint32_t pump_id=0;
-        if(cottage_midea_selected())pump_id=cottage_midea_calibration_identity();
+        if(cottage_midea_selected()) {
+            pump_id=cottage_midea_calibration_identity(legacy_midea);
+            if(legacy_midea && !pump_id)return 0;
+        }
         else if(cottage_gree_selected())pump_id=cottage_gree_calibration_identity();
         else if(cottage_daikin_selected())pump_id=cottage_daikin_calibration_identity();
         else if(cottage_echonet_selected())pump_id=cottage_echonet_calibration_identity();
@@ -2303,14 +2306,15 @@ static uint32_t maintenance_tariff_identity(const SiteSettings& s) {
     return h?h:1;
 }
 static std::atomic<bool> identifier_reset_requested{false};
-static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
+static bool identifier_load(BuildingIdentifier& id,uint32_t identity,uint32_t legacy) {
     identifier_checkpoint_backend.store(0);
     constexpr size_t cap=BuildingIdentifier::blob_capacity;
     auto* file_buf=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!file_buf)return false;
     size_t used=0;
     const auto file=enevina_firmware::history_model_read(id.variable_setpoints(),file_buf,cap,used);
-    const bool restored=file==CheckpointRead::Read && id.load(identity,file_buf,used);
+    const bool restored=file==CheckpointRead::Read &&
+        restore_model_binding(identity,legacy,[&](uint32_t key){return id.load(key,file_buf,used);});
     heap_caps_free(file_buf);
     if(restored) {identifier_checkpoint_backend.store(2);return true;}
     // A present-but-invalid or unreadable authoritative file is not an
@@ -2325,13 +2329,20 @@ static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
     if(n>0 && n<=BuildingIdentifier::blob_capacity) {
         auto* buf=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         if(buf) {
-            ok=prefs.getBytes(key,buf,n)==n && id.load(identity,buf,n);
+            ok=prefs.getBytes(key,buf,n)==n &&
+                restore_model_binding(identity,legacy,[&](uint32_t binding){return id.load(binding,buf,n);});
             heap_caps_free(buf);
         }
     }
     prefs.end();
     if(ok)identifier_checkpoint_backend.store(1);
     return ok;
+}
+static bool identifier_restore(BuildingIdentifier& id,uint32_t site_identity,uint32_t reset_epoch) {
+    const uint32_t current=model_store_identity(site_identity,reset_epoch);
+    const uint32_t legacy_site=cottage_midea_selected() && !site_pump_epoch()?identifier_identity(true):0;
+    const uint32_t legacy=legacy_site?model_store_identity(legacy_site,reset_epoch):0;
+    return identifier_load(id,current,legacy);
 }
 enum class ModelStore : uint8_t { Stored, StoredFile, FileFailed, SkippedLowSpace, Failed };
 // Prefer verified atomic checkpoints in the existing history LittleFS.
@@ -2519,7 +2530,7 @@ static void optimizer_worker(void*) {
     NvsModelStore model_store{initial_variable};
     bool epoch_known=load_model_epoch(model_store,model_epoch);
     const bool restored=id && epoch_known &&
-        identifier_load(*id,model_store_identity(identity,model_epoch));
+        identifier_restore(*id,identity,model_epoch);
     bool reset_unpersisted=false,reset_by_owner=false;
     if(id) {
         const auto site=site_settings_snapshot();
@@ -2595,7 +2606,7 @@ static void optimizer_worker(void*) {
                 model_store.variable=variable;
                 epoch_known=load_model_epoch(model_store,model_epoch);
                 const bool domain_restored=epoch_known && !owner_reset &&
-                    identifier_load(*id,model_store_identity(identity,model_epoch));
+                    identifier_restore(*id,identity,model_epoch);
                 const auto site=site_settings_snapshot();
                 const auto shared=confirmed_shared_meter_identity(site);
                 id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site,site_pump_epoch()),shared!=0);
@@ -4511,6 +4522,7 @@ void setup() {
     site_settings_initialize(); // NVS site settings before any reader starts
     cottage_midea_service_initialize(); // separate Midea V3 NVS, no CN105 changes
     c23_initialize(); // NVS mode + persistent explicit Ruuvi bonding
+    site_restore_legacy_room_default(c23_indoor_bound());
     cottage_ota_initialize(); // Persist successful signed release + reject failed candidate
     boot_memory_sample("after_settings");
     // Phase 1 commissioning: stored home Wi-Fi (NVS, else the compile-time

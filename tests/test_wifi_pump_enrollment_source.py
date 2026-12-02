@@ -13,6 +13,9 @@ RECORD = SITE.split("struct Stored {", 1)[1].split("// v3 blobs", 1)[0]
 ENROLLMENT = SITE.split("struct StoredEnrollment {", 1)[1].split("bool has_enrollment_record", 1)[0]
 STORAGE = SITE.split("bool read_enrollment(", 1)[1].split("bool persist(const SiteSettings& s)", 1)[0]
 SWITCH = SITE.split("bool site_confirm_pump(", 1)[1].split("// A marker", 1)[0]
+ROOM_DEFAULT = SITE.split("void site_restore_legacy_room_default(", 1)[1].split(
+    "SiteSettings site_settings_snapshot()", 1
+)[0]
 LAN_LINK = DAIKIN.split("struct Link {", 1)[1].split("struct Snapshot", 1)[0]
 
 HARNESS = r'''
@@ -93,7 +96,20 @@ struct {int status(){return WL_CONNECTED;}} WiFi;
 struct Link {''' + LAN_LINK + r'''
 bool read_enrollment(''' + STORAGE + r'''
 bool site_confirm_pump(''' + SWITCH + r'''
+void site_restore_legacy_room_default(''' + ROOM_DEFAULT + r'''
 int main(){
+    room_temperature={};
+    site_restore_legacy_room_default(true);
+    assert(room_temperature.source==RoomTemperatureSource::Pump);
+    std::strcpy(current.pump_adapter,"midea_lan");
+    site_restore_legacy_room_default(true);
+    assert(room_temperature.source==RoomTemperatureSource::Ruuvi);
+    room_temperature={RoomTemperatureSource::Pump,100};
+    room_temperature_configured.store(true);
+    site_restore_legacy_room_default(true);
+    assert(room_temperature.source==RoomTemperatureSource::Pump && room_temperature.correction_c100==100);
+    room_temperature={};
+    room_temperature_configured.store(false);
     const uint32_t first=100,second=101;
     // A v4 edit can already be effective at enrollment while v5 survives.
     legacy_keys={{"v5",123},{"v4",234}};
@@ -131,6 +147,8 @@ int main(){
     drop_write=false;
     assert(site_confirm_pump("daikin_local_api",second,&second,sizeof(second),false,nullptr));
     assert(!previous.current());
+    site_restore_legacy_room_default(true);
+    assert(room_temperature.source==RoomTemperatureSource::Pump);
     assert(read_enrollment(p,recovered) && recovered.pump.identity==second);
     assert(recovered.pump.epoch!=owner.pump.epoch && recovered.pump.size==sizeof(second));
     assert(recovered.site.settings.shelly_scope==ShellyScope::Unknown);

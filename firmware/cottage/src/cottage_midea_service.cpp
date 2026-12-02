@@ -27,6 +27,7 @@
 #include "cottage_air_service.hpp"
 #include "cottage_site_settings.hpp"
 #include "cottage/pump_enrollment.hpp"
+#include "cottage/model_persistence.hpp"
 #include "cottage_secure_ota.hpp"
 #include "cottage_wifi.hpp"
 #include "cottage_network_budget.hpp"
@@ -65,6 +66,7 @@ struct Config {
 };
 static_assert(sizeof(LegacyConfig)==240,"Legacy Midea V3 config NVS layout");
 Config saved{};
+uint32_t legacy_calibration_identity=0; // previous pairing at boot, guarded by mutex
 SemaphoreHandle_t mutex=nullptr;
 std::atomic<uint32_t> revision{0};
 std::atomic<int> last_result{0};
@@ -779,21 +781,11 @@ enevina::cottage::ControlBlock cottage_midea_submit_automatic(
 uint32_t cottage_midea_configuration_generation() {
     return revision.load();
 }
-uint32_t cottage_midea_calibration_identity() {
+uint32_t cottage_midea_calibration_identity(bool legacy) {
     if(!mutex)return 0;
     xSemaphoreTake(mutex,portMAX_DELAY);
-    uint32_t identity=0;
-    if(configured) {
-        identity=2166136261u^saved.protocol;
-        for(const char* field:{saved.device_id}) {
-            for(;*field;++field) {
-                identity^=static_cast<uint8_t>(*field);
-                identity*=16777619u;
-            }
-            identity^=0xffu;
-            identity*=16777619u;
-        }
-    }
+    const uint32_t identity=!configured?0:legacy?legacy_calibration_identity:
+        enevina::cottage::midea_model_identity(saved.protocol,saved.device_id);
     xSemaphoreGive(mutex);
     return identity;
 }
@@ -813,12 +805,19 @@ void cottage_midea_link_disconnected() {
 void cottage_midea_service_initialize() {
     mutex=xSemaphoreCreateMutex();
     if(!mutex)abort();
-    Config candidate{};
-    if((site_read_pump_connection("midea_lan",&candidate,sizeof(candidate)) && valid_config(candidate)) ||
-       (!site_pump_unit() && load_config(candidate))) {
-        saved=candidate;
+    Config candidate{}, legacy{};
+    const bool enrolled=site_read_pump_connection("midea_lan",&candidate,sizeof(candidate)) &&
+        valid_config(candidate);
+    const bool have_legacy=!site_pump_epoch() && load_config(legacy);
+    if(enrolled || (!site_pump_unit() && have_legacy)) {
+        saved=enrolled?candidate:legacy;
         configured=true;
+        if(have_legacy && legacy.protocol==saved.protocol &&
+           !std::strcmp(legacy.device_id,saved.device_id))
+            legacy_calibration_identity=enevina::cottage::midea_model_identity(
+                legacy.protocol,legacy.device_id,legacy.host);
     }
+
 }
 namespace {
 using namespace enevina::midea;
@@ -1090,6 +1089,7 @@ void cottage_midea_service_register_routes(WebServer& web) {
         const bool committed=matched && site_confirm_pump("midea_lan",
             pump_unit_identity(&unit,sizeof(unit)),&pairing.candidate,sizeof(Config),same);
         if(committed) {
+            if(!same || saved.protocol!=pairing.candidate.protocol)legacy_calibration_identity=0;
             saved=pairing.candidate;
             configured=true;
             pilot={};
