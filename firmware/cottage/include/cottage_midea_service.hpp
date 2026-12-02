@@ -20,13 +20,14 @@ void cottage_midea_service_register_routes(WebServer& web);
 void cottage_midea_service_worker(void*);
 // One bounded read-only discovery step on the existing loop task.
 void cottage_midea_discovery_tick();
-// True only for a selected Midea adapter with committed LAN credentials.
-// Config and status routes continue to work even before the worker starts.
+void cottage_midea_recovery_tick();
+// Start for a queued read-only enrollment, or a selected adapter with
+// committed LAN credentials. No physical writes from the setup AP.
 bool cottage_midea_service_needs_worker();
 // Nonblocking identity guards for the transport's cached negotiation and final
 // command gate. A transition in progress is never a current configuration.
 uint32_t cottage_midea_configuration_generation();
-uint32_t cottage_midea_calibration_identity();
+uint32_t cottage_midea_calibration_identity(bool legacy=false);
 bool cottage_midea_configuration_current(uint32_t expected_generation);
 #endif
 // Wi-Fi event callback: invalidate queued physical commands immediately.

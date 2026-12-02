@@ -1,17 +1,37 @@
 # Enevina Lite — valmistajan Wi-Fi-moduulin paikallinen ohjaus
 
-**Midea päivitetty 21.11.2026; muiden perheiden tutkimustila 19.11.2026.** Midea `0xAC` V2/V3 -ohjaus on toteutettu ja Frezzer Nordic -asetusarvokoe on tehty. Muiden perheiden rivit ovat edelleen ehdokastietoa. Tavoite: yksi lämpöpumppu / ESP32-S3 N16R8 Lite; suora WLAN/LAN-yhteys pumpun **alkuperäiseen Wi-Fi-moduuliin**, ilman HA:ta, Linuxia, IR-lähetintä, valmistajan jatkuvaa pilvipalvelua tai erillistä ohjainlaitetta. Emme korvaa pumpun omaa säädintä. Tämä dokumentti koskee **ilmalämpöpumppujen Wi-Fi-protokollia**; Mitsubishi Electric CN105, Panasonic HeishaMon ja NIBE Modbus kuuluvat eri rajapintaluokkiin.
+Yksi Lite ohjaa yhtä lämpöpumppua kotiverkon kautta. Kuusi alla olevaa
+Wi-Fi-liitäntää käyttävät yhteensopivaa pumpun omaa moduulia. Mitsubishi Electricin
+CN105 + ESPHome on erillinen lisäosavaihtoehto. Tarkista sisäyksikkö, moduuli,
+firmware ja paikallisen rajapinnan vastaus.
+
+| Liitäntä ja malliesimerkki | Moduulin tunniste ja mittaukset | Ohjaustoiminnot | Liten näyttö |
+| --- | --- | --- | --- |
+| Midea/OEM V2/V3 `0xAC`, Frezzer Nordic V3 | Numeerinen laitetunnus, C0/BB-pohjaiset sisä- ja ulkolämpötilat kun laite välittää ne | HEAT/OFF ja malliprofiilin hyväksymät pyynnöt | Julkinen C0-vastaustallenne, V2/V3-kuljetusvektorit ja simuloitu vaihto. Frezzer V3: aiempi fyysinen luku ja asetusarvokoe. [msmart-ng](https://github.com/mill1000/midea-msmart) · [mallit](MIDEA_MODEL_CATALOG.md) · [kenttäkoe](../field/MIDEA_LAN_CONTROL_20261121.md) |
+| Gree/EWPE Smart V1/V2 | Moduulin MAC. `TemSen` on valinnainen. | HEAT/OFF ja Celsius-pyynti kun laitteen tila ja mallirajat sallivat | AES-ECB/GCM-tilavasteet ja simuloitu vaihto. [Gree-lähde](https://github.com/tomikaa87/gree-remote) · [Lite](GREE_LAN.md) |
+| Daikin legacy HTTP, BRP069B41-esimerkkivaste | Moduulin MAC, `htemp` / `otemp` | HEAT/OFF ja mallin Celsius-pyynti | HTTP-vastausvektori ja simuloitu vaihto. [pydaikin](https://github.com/fredrike/pydaikin/blob/master/pydaikin/daikin_brp069.py) · [Lite](DAIKIN_LEGACY.md) |
+| Daikin DSIoT, FTXM71/BRP084-esimerkkivaste | Moduulin MAC ja tilalukeman mahdolliset lämpötilat. Moduulin vasteen ikä ja anturin mittausaika ovat erillisiä. | Tilanluku | DSIoT JSON -vektori ja simuloitu vaihto. Liten mittausnäkymä merkitsee mittausajan vahvistamattomaksi. [BRP084-referenssi](https://community.hubitat.com/t/release-daikin-brp084-local-controller/165047) · [Lite](DAIKIN_DSIOT.md) |
+| Mitsubishi Heavy Industries WF-RAC, HTTP 51443 | Moduulin MAC ja tilaosan sisä-/ulkolämpötilat | HEAT/OFF ja hyväksytty mallikohtainen asetusarvo paikallisella operaattoritunnisteella | Tarkistussummalliset binäärivektorit ja simuloitu vaihto. [WF-RAC-referenssi](https://github.com/blues-sechseck/Mitsubishi-WF-RAC-Integration) · [Lite](MHI_WF_RAC.md) |
+| ECHONET Lite, sisäyksikkö `0x0130` | Solmun EPC `0x83` ja sisäyksikön instanssi. Huone EPC `0xBB`, ulko `0xBE`, asetusarvo `0xB3`. | Ominaisuuskartta ja hyväksytyt mallirajat määräävät komennot. | UDP-kehykset, ominaisuuskartat ja simuloitu vaihto. [ECHONET-määrittely](https://echonet.jp/wp/wp-content/uploads/pdf/General/Standard/Release/Release_Q/Appendix_Release_Q_E.pdf) · [Lite](ECHONET_LITE.md) |
+| Mitsubishi Electric MSZ-FD25VA ja erillinen CN105/ESPHome-silta | Lähiverkon sillan MAC ja tuettu climate-entiteetti. Huonelämpö vaatii erillisen pumpulta varmennetun näytteen. | HEAT/OFF ja sillan hyväksytty pyynti. | Simuloitu vaihto. Aiempi fyysinen näyttö koskee MSZ-FD25VA-pilottia. [ESPHome](https://esphome.io/components/climate/mitsubishi_cn105/) · [Lähdenäyttö](../field/CN105_SOURCE_PROOF_20261117.md) |
+
+Vaihtokokeessa käytettiin tuotantokoodekkeja ja simuloituja vastaajia.
+Uuden vaihtopolun fyysinen validointi ja NVS:n sähkökatkokoe kuuluvat
+laitekohtaiseen hyväksyntään. Mallinimi tai sovelluksen nimi ei yksin vahvista
+yhteensopivuutta. Gree V1/V2 tarkoittaa tässä paikallisen salauksen
+sukupolvia. WF-RAC:n HTTPS-versiot ja Mitsubishi Electric MELCloud käyttävät
+eri rajapintoja.
 
 ## Mitä "pilvetön" tarkoittaa
 
 - **L0**: sekä käyttöönotto (WLAN-liitos, tunnisteet/avaimet) että myöhempi ohjaus voidaan tehdä ilman valmistajan pilveä. Näytä L0 vain, jos **molemmat** vaiheet on dokumentoitu/todennettu.
 - **L1**: laitetta voidaan *ohjata paikallisesti ilman internetiä*, mutta ensiliitos, token/key, sertifikaatti tai sovelluksen laiteparitus voi vaatia internetin/pilven. **Ei vastaa vaatimusta "ilman pilveä" alusta loppuun.**
 - **L?**: paikallinen protokolla on julkaistu, mutta pilvetön käyttöönotto tai avainten elinkaari ei ole varmistettu.
-- **Midean näyttö:** natiivi `0xAC` V2/V3 -luku ja manuaaliohjaus on toteutettu. Frezzer Nordic V3 läpäisi OFF / HEAT 22 -> 23 -> 22 C -kokeen erillisillä lukuvahvistuksilla; [tulos](../field/MIDEA_LAN_CONTROL_20261121.md). [Malliluettelo](MIDEA_MODEL_CATALOG.md) erottaa tämän fyysisen kokeen lähdeprojektien malliraporteista ja OEM-ehdokkaista. Muiden protokollaperheiden rivit ovat edelleen referenssitutkimusta.
+- **Midean näyttö:** natiivi `0xAC` V2/V3 -luku ja manuaaliohjaus on toteutettu. Frezzer Nordic V3 läpäisi OFF / HEAT 22 -> 23 -> 22 C -kokeen erillisillä lukuvahvistuksilla; [tulos](../field/MIDEA_LAN_CONTROL_20261121.md). [Malliluettelo](MIDEA_MODEL_CATALOG.md) erottaa tämän fyysisen kokeen lähdeprojektien malliraporteista ja OEM-ehdokkaista. Muiden protokollien Lite-toteutusten tila näkyy yllä olevassa taulukossa.
 
 Tärkeää: yhden valmistajan tunnus, OEM-merkki, sovelluksen nimi tai Wi-Fi-mainos **ei** riitä mallin hyväksymiseen. Ratkaisevia ovat Wi-Fi-sovitin, sen laiteohjelmisto, paikallisen protokollan versio ja todellinen read-only-yhteys.
 
-## Tutkimusmatriisi
+## Valmistajamoduulien aiempi lähdevertailu
 
 | Perhe / mahdollisia merkkejä | Alkuperäinen Wi-Fi / tunnistin | Paikallinen liikenne | Pilvettömyys | Valmistajan/OEM:n mallinäyttö tai rajoitus | Lähdekoodi / ohje |
 | --- | --- | --- | --- | --- | --- |

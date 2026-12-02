@@ -6,6 +6,7 @@
 #include "cottage_network_budget.hpp"
 #include "cottage_secure_ota.hpp"
 #include "cottage_site_settings.hpp"
+#include "cottage/pump_enrollment.hpp"
 #include "cottage_wifi.hpp"
 #include "pump/echonet_lan.hpp"
 
@@ -116,13 +117,6 @@ bool local_peer(uint32_t ipv4) {
         ipv4!=network && ipv4!=(network|~mask);
 }
 String peer_name(const el::Peer& p){return IPAddress(p.ipv4).toString()+"/"+String(p.instance);}
-bool persist(const Config& config) {
-    Preferences p;
-    if(!config.valid() || !p.begin("cottage_echo",false) ||
-       p.putBytes("peer1",&config,sizeof(config))!=sizeof(config))return false;
-    Config stored{};
-    return p.getBytes("peer1",&stored,sizeof(stored))==sizeof(stored) && stored==config;
-}
 bool approved() {
     const auto& a=state.approval;
     return a.modes.valid() && a.link.current() && a.revision==revision.load() &&
@@ -477,6 +471,12 @@ void status(WebServer& web) {
         cJSON_AddStringToObject(root,"host",IPAddress(saved.peer.ipv4).toString().c_str());
         cJSON_AddNumberToObject(root,"instance",saved.peer.instance);
         cJSON_AddStringToObject(root,"device",peer_name(saved.peer).c_str());
+        if(staged) {
+            char unit[sizeof(saved.identity.bytes)*2+1]{};
+            for(size_t i=0;i<saved.identity.size;++i)
+                std::snprintf(unit+2*i,3,"%02x",saved.identity.bytes[i]);
+            cJSON_AddStringToObject(root,"unit_id",unit);
+        }
     }
     auto* list=cJSON_AddArrayToObject(root,"candidates");
     if(list && scan_current)for(size_t i=0;i<candidates.count;++i) {
@@ -519,7 +519,7 @@ void status(WebServer& web) {
     web.send_P(data?200:503,"application/json",data?data:"{}");cJSON_free(data);cJSON_Delete(root);
 }
 void enqueue(WebServer& web,Task task,el::Peer peer={}) {
-    const bool draft=web.arg("draft")=="true";
+    const bool draft=task==Task::Identify || web.arg("draft")=="true";
     const bool eligible=draft || cottage_echonet_selected();
     xSemaphoreTake(gate,portMAX_DELAY);
     const bool ok=eligible && live_link().current() && !state.busy && state.pending.task==Task::None;
@@ -544,8 +544,10 @@ bool cottage_echonet_needs_worker() {
 void cottage_echonet_register_routes(WebServer& web) {
     gate=xSemaphoreCreateMutex();if(!gate)return;
     Preferences p;Config stored{};
-    if(p.begin("cottage_echo",true) && p.getBytesLength("peer1")==sizeof(stored) &&
-       p.getBytes("peer1",&stored,sizeof(stored))==sizeof(stored) && stored.valid())state.saved=stored;
+    if((site_read_pump_connection("echonet_lite_lan",&stored,sizeof(stored)) ||
+        (!site_pump_unit() && p.begin("cottage_echo",true) && p.getBytesLength("peer1")==sizeof(stored) &&
+       p.getBytes("peer1",&stored,sizeof(stored))==sizeof(stored))) && stored.valid())
+        state.saved=stored;
     web.on("/api/echonet/status",HTTP_GET,[&web](){if(web_ready(web,false))status(web);});
     web.on("/api/echonet/discover",HTTP_POST,[&web](){if(web_ready(web,true))enqueue(web,Task::Scan);});
     web.on("/api/echonet/identify",HTTP_POST,[&web](){
@@ -563,8 +565,15 @@ void cottage_echonet_register_routes(WebServer& web) {
         xSemaphoreTake(gate,portMAX_DELAY);
         const bool matching=state.stage_id && web.arg("draft_id")==String(state.stage_id) &&
             fresh(state.staged) && !state.busy && state.pending.task==Task::None;
-        const bool saved=matching && persist(state.staged.config);
-        if(saved){install(state.staged);state.staged={};state.stage_id=0;state.draft_started=false;state.status="ok";}
+        const auto& candidate=state.staged.config;
+        const std::array<uint64_t,2> identity{
+            pump_unit_identity(candidate.identity.bytes.data(),candidate.identity.size),
+            candidate.peer.instance};
+        const auto unit=pump_unit_identity(identity.data(),sizeof(identity));
+        const bool same=state.saved.valid() && state.saved.identity==candidate.identity &&
+            state.saved.peer.instance==candidate.peer.instance;
+        const bool saved=matching && site_confirm_pump("echonet_lite_lan",unit,&candidate,sizeof(candidate),same);
+        if(saved){state.staged.link=live_link();install(state.staged);state.staged={};state.stage_id=0;state.draft_started=false;state.status="ok";}
         xSemaphoreGive(gate);
         web.send(saved?200:matching?500:409,"application/json",saved?"{\"saved\":true}":
             matching?"{\"error\":\"storage\"}":"{\"error\":\"connection_failed\"}");
@@ -770,12 +779,8 @@ void cottage_echonet_tick() {
                 }
             }
         } else if(job.task==Task::Identify && result.sample.received) {
-            if(job.draft) {
-                if(++state.next_id==0)++state.next_id;
-                state.staged=result.sample;state.stage_id=state.next_id;
-            } else if(persist(result.sample.config)) {
-                install(result.sample);state.staged={};state.stage_id=0;state.draft_started=false;
-            } else result.status="storage";
+            if(++state.next_id==0)++state.next_id;
+            state.staged=result.sample;state.stage_id=state.next_id;
         } else if(job.task==Task::Read) {
             if(staged) {
                 if(result.sample.received)state.staged=result.sample;else state.staged.received=false;

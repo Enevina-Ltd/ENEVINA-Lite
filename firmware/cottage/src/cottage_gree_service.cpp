@@ -5,6 +5,7 @@
 #include "cottage_network_budget.hpp"
 #include "cottage_secure_ota.hpp"
 #include "cottage_site_settings.hpp"
+#include "cottage/pump_enrollment.hpp"
 #include "cottage_wifi.hpp"
 #include "pump/gree_lan_protocol.hpp"
 #include <Preferences.h>
@@ -193,18 +194,10 @@ bool valid_config(const Config& c) {
 void load_config() {
     Preferences nvs;
     Config config{};
-    if(nvs.begin("cottage_gree",true) && nvs.getBytesLength("paired1")==sizeof(config) &&
-       nvs.getBytes("paired1",&config,sizeof(config))==sizeof(config) && valid_config(config))
+    if((site_read_pump_connection("gree_ewpe_lan",&config,sizeof(config)) ||
+        (!site_pump_unit() && nvs.begin("cottage_gree",true) && nvs.getBytesLength("paired1")==sizeof(config) &&
+       nvs.getBytes("paired1",&config,sizeof(config))==sizeof(config))) && valid_config(config))
         state.saved=config;
-}
-bool store_config(const Config& c) {
-    Preferences nvs;
-    if(!nvs.begin("cottage_gree",false) || nvs.putBytes("paired1",&c,sizeof(c))!=sizeof(c))
-        return false;
-    Config copy{};
-    return nvs.getBytes("paired1",&copy,sizeof(copy))==sizeof(copy) &&
-        copy.version==c.version && !std::strcmp(copy.host,c.host) &&
-        !std::strcmp(copy.device,c.device) && copy.cipher==c.cipher && copy.key==c.key;
 }
 
 bool send(WiFiUDP& udp,const IPAddress& ip,std::string_view packet) {
@@ -359,6 +352,7 @@ void status(WebServer& web,bool draft_view) {
         cJSON_AddBoolToObject(root,"power",r.power);
         cJSON_AddNumberToObject(root,"mode",static_cast<unsigned>(r.mode));
         if(r.setpoint_c)cJSON_AddNumberToObject(root,"target_c",*r.setpoint_c);
+        cJSON_AddBoolToObject(root,"heating_commands",heating_state_known(r));
         if(r.indoor_c)cJSON_AddNumberToObject(root,"indoor_c",*r.indoor_c);
         if(r.frost)cJSON_AddBoolToObject(root,"frost",*r.frost);
         if(sample.utc>=1700000000)cJSON_AddNumberToObject(root,"read_utc",sample.utc);
@@ -393,7 +387,11 @@ bool web_ready(WebServer& web,bool write) {
 void enqueue(WebServer& web,Work work,Config proposed={}) {
     xSemaphoreTake(guard,portMAX_DELAY);
     const bool pending=state.busy || state.queued.work!=Work::None;
-    if(!pending)state.queued={work,proposed,active_link(),web.arg("draft")=="true"};
+    if(!pending) {
+        const bool draft=work==Work::Pair || web.arg("draft")=="true";
+        if(work==Work::Pair)state.draft={};
+        state.queued={work,proposed,active_link(),draft};
+    }
     xSemaphoreGive(guard);
     web.send(pending?409:202,"application/json",pending?
         "{\"error\":\"busy\"}":"{\"queued\":true}");
@@ -581,9 +579,13 @@ void cottage_gree_register_routes(WebServer& web) {
         const bool matched=state.draft.id && expected==String(state.draft.id) &&
             fresh(state.draft.sample,state.draft.id) &&
             !state.busy && state.queued.work==Work::None;
-        const bool saved=matched && store_config(state.draft.config);
+        const auto& candidate=state.draft.config;
+        const auto unit=device_id(candidate.device);
+        const bool same=configured(state.saved) && device_id(state.saved.device)==unit;
+        const bool saved=matched && unit && site_confirm_pump("gree_ewpe_lan",
+            pump_unit_identity(unit->data(),unit->size()),&candidate,sizeof(candidate),same);
         if(saved) {
-            install(state.draft.config,state.draft.sample.reading,state.draft.sample.link);
+            install(state.draft.config,state.draft.sample.reading,active_link());
             state.sample.utc=state.draft.sample.utc;
             state.sample.received_ms=state.draft.sample.received_ms;
             state.result="paired";
@@ -770,14 +772,9 @@ void cottage_gree_tick() {
             state.candidate_count=count;
             state.scan_link=job.link;
         } else if(job.work==Work::Pair && reading) {
-            if(job.draft) {
-                if(++state.next_draft==0)++state.next_draft;
-                const uint32_t id=state.next_draft;
-                state.draft={candidate,{reading,time(nullptr),millis(),job.link,id},id};
-            } else if(store_config(candidate)) {
-                install(candidate,reading,job.link);
-                state.draft={};
-            } else result="store_failed";
+            if(++state.next_draft==0)++state.next_draft;
+            const uint32_t id=state.next_draft;
+            state.draft={candidate,{reading,time(nullptr),millis(),job.link,id},id};
         } else if(job.work==Work::Write && job.request.revision==state.revision) {
             if(command.observed)publish_reading(command.reading,job.link);
             if(command.confirmed) {

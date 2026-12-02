@@ -31,6 +31,7 @@
 #include "cottage_tls_memory.hpp"
 #include "cottage_secure_ota.hpp"
 #include "cottage_site_settings.hpp"
+#include "cottage_cn105_enrollment.hpp"
 #include "cottage_midea_service.hpp"
 #include "cottage_gree_service.hpp"
 #include "cottage_daikin_service.hpp"
@@ -129,6 +130,7 @@ static MitsubishiCommandReadback cn105_command_readback{}; // protected by lock_
 // does not prove a new UART poll. Keep the last observed values separately
 // from the source-verified sample used by the optimizer/safety gate.
 static CN105Telemetry sse_observed_pump{};
+static Cn105LinkIdentity sse_observed_link{}; // protected by lock_data
 static ObservedModeDuration observed_mode_duration{};
 // Protected by lock_data. Reject MPC results computed before an SSE mode change.
 static uint32_t observed_mode_generation=0;
@@ -349,14 +351,14 @@ static std::atomic<uint32_t> identifier_reset_failures{0};
 static std::atomic<int64_t> mpc_confirmed_slot_utc{0};
 static std::atomic<int> mpc_confirmed_heat{-1};
 static uint32_t shelly_meter_identity() {
-    return confirmed_shelly_meter_identity(site_settings_snapshot());
+    return confirmed_shelly_meter_identity(site_settings_snapshot(),site_pump_epoch());
 }
 static bool shelly_meter_pump_only() {return shelly_meter_identity()!=0;}
 struct BaseloadMeterScope {uint32_t observed=0,shared=0,pump_only=0;};
 static BaseloadMeterScope baseload_meter_scope() {
     const auto site=site_settings_snapshot();
-    return {observed_shelly_meter_identity(site),confirmed_shared_meter_identity(site),
-            confirmed_shelly_meter_identity(site)};
+    return {observed_shelly_meter_identity(site,site_pump_epoch()),confirmed_shared_meter_identity(site),
+            confirmed_shelly_meter_identity(site,site_pump_epoch())};
 }
 // The owner's HARD comfort limits (0 = unset) from the profile settings. The
 // MPC band, plan and plan validity are bound to them; the price controller
@@ -636,7 +638,9 @@ static void parse_sse_state(const char* raw,const Cn105LinkIdentity& link) {
         return;
     }
     CN105Telemetry copy;
-    xSemaphoreTake(lock_data,portMAX_DELAY);copy=sse_observed_pump;xSemaphoreGive(lock_data);
+    xSemaphoreTake(lock_data,portMAX_DELAY);
+    if(sse_observed_link.current())copy=sse_observed_pump;
+    xSemaphoreGive(lock_data);
     bool changed=false,climate_event=false;
     int64_t climate_stamp=climate_utc,compressor_stamp=compressor_utc;
     if(strcmp(key->valuestring,"climate/Mitsubishi Electric MSZ-FD25VA")==0) {
@@ -700,6 +704,7 @@ static void parse_sse_state(const char* raw,const Cn105LinkIdentity& link) {
         // unverified provenance must never turn cached SSE into pump freshness.
         copy.evidence={now,0,false};
         sse_observed_pump=copy;
+        sse_observed_link=link;
         // The existing strict source-verification gate remains closed for
         // a legacy SSE snapshot. No synthetic UART timestamp is created.
         pump=copy;
@@ -731,7 +736,7 @@ static void sse_worker(void*) {
         const bool began=request.begin(client,settings.cn105_url);
         const int http_status=began?request.GET():0;
         sse_last_http_status.store(http_status);
-        if(http_status==200) {
+        if(http_status==200 && cottage_cn105_peer_matches(settings.cn105_url)) {
             const String content_type=request.header("Content-Type");
             const String transfer=request.header("Transfer-Encoding");
             const bool chunked=transfer.equalsIgnoreCase("chunked");
@@ -808,6 +813,7 @@ static void shelly_worker(void*) {
         if(cottage_ota_network_maintenance()) {
             vTaskDelay(pdMS_TO_TICKS(500));continue;
         }
+        const auto epoch=site_pump_epoch();
         const auto settings=site_settings_snapshot();
         snprintf(url,sizeof(url),"%s/rpc/Switch.GetStatus?id=0",settings.shelly_url);
         if(wifi_ok.load() && clock_ok() &&
@@ -823,10 +829,13 @@ static void shelly_worker(void*) {
                    number(cJSON_GetObjectItemCaseSensitive(root,"apower"),watts,0,20000) &&
                    number(cJSON_GetObjectItemCaseSensitive(energy,"total"),wh,0,1e12)) {
                     ShellyTelemetry next{true,time(nullptr),watts,wh,
-                                          confirmed_shelly_meter_identity(settings),
-                                          observed_shelly_meter_identity(settings)};
-                    xSemaphoreTake(lock_data,portMAX_DELAY);consumption=next;
-                    shelly_relay_on=cJSON_IsTrue(output);
+                                          confirmed_shelly_meter_identity(settings,epoch),
+                                          observed_shelly_meter_identity(settings,epoch)};
+                    xSemaphoreTake(lock_data,portMAX_DELAY);
+                    if(epoch==site_pump_epoch() || settings.shelly_scope==ShellyScope::WholeHouse) {
+                        consumption=next;
+                        shelly_relay_on=cJSON_IsTrue(output);
+                    }
                     xSemaphoreGive(lock_data);
                     shelly_rtt_ms.store(static_cast<uint32_t>(millis()-req_begin_ms));
                     shelly_reads_ok.fetch_add(1);
@@ -1186,6 +1195,26 @@ static TemperatureSample selected_room_sample(int64_t now,const RoomTemperatureC
     }
     return room_temperature_sample(config,{},state,now);
 }
+[[gnu::noinline]] static const char* room_temperature_missing_reason(RoomTemperatureConfig room) {
+    if(room.source==RoomTemperatureSource::Ruuvi)
+        return c23_indoor_bound()?"RUUVI_NO_FRESH_MEASUREMENT":"RUUVI_NOT_BOUND";
+    const auto site=site_settings_snapshot();
+    if(!site.pump_adapter[0])return "PUMP_NOT_SELECTED";
+    if(std::strcmp(site.pump_adapter,"daikin_dsiot")==0)return "PUMP_MEASUREMENT_TIME_UNVERIFIED";
+    return "PUMP_NO_FRESH_ROOM_MEASUREMENT";
+}
+[[gnu::noinline]] static bool measured_outdoor_temperature(int64_t now,double& value) {
+    double rh=0;bool rh_valid=false,ruuvi=false;
+    c23_history_air(rh,rh_valid,value,ruuvi);
+    if(ruuvi)return true;
+    const auto pump=optimizer_pump_state(now,cottage_midea_selected());
+    const bool direct=pump.source==enevina::PumpStateSource::DirectLan ||
+        pump.source==enevina::PumpStateSource::VerifiedBus;
+    if(!direct || pump.endpoint_generation!=site_settings_endpoint_generation() ||
+       !std::isfinite(pump.outdoor_c) || pump.outdoor_c< -80 || pump.outdoor_c>80)return false;
+    value=pump.outdoor_c;
+    return true;
+}
 static TemperatureSample selected_room_sample(int64_t now) {
     return selected_room_sample(now,site_room_temperature_config());
 }
@@ -1248,7 +1277,8 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
             if(code==cn105_http_read_timeout)
                 cn105_get_timeout_count.fetch_add(1);
             const int body_size=req.getSize();
-            if(code==200 && body_size>0 && body_size<1800) {
+            if(code==200 && body_size>0 && body_size<1800 &&
+               cottage_cn105_peer_matches(site_settings_snapshot().cn105_url)) {
                 const String body=req.getString();
                 if(body.length()==static_cast<unsigned>(body_size)) {
                     cJSON* root=cJSON_ParseWithOpts(body.c_str(),nullptr,true);
@@ -2058,7 +2088,7 @@ static void cottage_control_registration() {
            prefs.getBytes("intent1",&saved,sizeof(saved))==sizeof(saved)) {
             restore=cn105_selected() && valid_image && !activating_ota &&
                 control_intent_restorable(saved,site_settings_snapshot(),
-                                          running_image_sha256);
+                                          running_image_sha256,site_pump_epoch());
             must_revoke=saved.enabled!=0 && !restore;
         } else if(stored_size!=0) {
             // An older / incompatible authorization is never inherited.
@@ -2179,7 +2209,7 @@ static void cottage_control_registration() {
             control_permission_generation.fetch_add(1);
         }
         const auto record=control_intent_for(
-            site_settings_snapshot(),requested && allowed,digest);
+            site_settings_snapshot(),requested && allowed,digest,site_pump_epoch());
         // Exact pump/adapter AND signed/USB image identity together.
         // Reclaim only re-fetchable forecast/price caches on an explicitly
         // authorized user request when durable NVS authorization cannot fit.
@@ -2211,7 +2241,7 @@ static bool variable_setpoint_model_selected() {
         (cfg.mode==CottageMode::Hold && !mpc_comfort_band(cfg.hold_target_c,legacy));
 }
 static const char* model_blob_key(bool variable) {return variable?"rls2":"rls1";}
-static uint32_t identifier_identity() {
+static uint32_t identifier_identity(bool legacy_midea=false) {
     const auto s=site_settings_snapshot();
     uint32_t h=2166136261u;
     const auto mix=[&](const char* p,size_t n) {
@@ -2220,6 +2250,10 @@ static uint32_t identifier_identity() {
     };
     mix(s.pump_adapter,sizeof(s.pump_adapter));
     mix(s.cn105_url,sizeof(s.cn105_url));
+    // Keep legacy calibration keys stable on OTA. Every confirmed physical
+    // replacement starts a new epoch, including a return to a previous pump.
+    const auto epoch=site_pump_epoch();
+    if(epoch)for(int i=0;i<4;++i) {h^=(epoch>>(8*i))&0xFFu;h*=16777619u;}
     // Request-observation fits must never inherit the old UART-verified fit.
     if(cn105_selected())mix("cn105-gateway-request-v2",sizeof("cn105-gateway-request-v2"));
     mix(s.fmi_latlon,sizeof(s.fmi_latlon));
@@ -2236,7 +2270,10 @@ static uint32_t identifier_identity() {
     }
     if(uses_common_pump_state()) {
         uint32_t pump_id=0;
-        if(cottage_midea_selected())pump_id=cottage_midea_calibration_identity();
+        if(cottage_midea_selected()) {
+            pump_id=cottage_midea_calibration_identity(legacy_midea);
+            if(legacy_midea && !pump_id)return 0;
+        }
         else if(cottage_gree_selected())pump_id=cottage_gree_calibration_identity();
         else if(cottage_daikin_selected())pump_id=cottage_daikin_calibration_identity();
         else if(cottage_echonet_selected())pump_id=cottage_echonet_calibration_identity();
@@ -2269,14 +2306,15 @@ static uint32_t maintenance_tariff_identity(const SiteSettings& s) {
     return h?h:1;
 }
 static std::atomic<bool> identifier_reset_requested{false};
-static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
+static bool identifier_load(BuildingIdentifier& id,uint32_t identity,uint32_t legacy) {
     identifier_checkpoint_backend.store(0);
     constexpr size_t cap=BuildingIdentifier::blob_capacity;
     auto* file_buf=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!file_buf)return false;
     size_t used=0;
     const auto file=enevina_firmware::history_model_read(id.variable_setpoints(),file_buf,cap,used);
-    const bool restored=file==CheckpointRead::Read && id.load(identity,file_buf,used);
+    const bool restored=file==CheckpointRead::Read &&
+        restore_model_binding(identity,legacy,[&](uint32_t key){return id.load(key,file_buf,used);});
     heap_caps_free(file_buf);
     if(restored) {identifier_checkpoint_backend.store(2);return true;}
     // A present-but-invalid or unreadable authoritative file is not an
@@ -2291,13 +2329,20 @@ static bool identifier_load(BuildingIdentifier& id,uint32_t identity) {
     if(n>0 && n<=BuildingIdentifier::blob_capacity) {
         auto* buf=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         if(buf) {
-            ok=prefs.getBytes(key,buf,n)==n && id.load(identity,buf,n);
+            ok=prefs.getBytes(key,buf,n)==n &&
+                restore_model_binding(identity,legacy,[&](uint32_t binding){return id.load(binding,buf,n);});
             heap_caps_free(buf);
         }
     }
     prefs.end();
     if(ok)identifier_checkpoint_backend.store(1);
     return ok;
+}
+static bool identifier_restore(BuildingIdentifier& id,uint32_t site_identity,uint32_t reset_epoch) {
+    const uint32_t current=model_store_identity(site_identity,reset_epoch);
+    const uint32_t legacy_site=cottage_midea_selected() && !site_pump_epoch()?identifier_identity(true):0;
+    const uint32_t legacy=legacy_site?model_store_identity(legacy_site,reset_epoch):0;
+    return identifier_load(id,current,legacy);
 }
 enum class ModelStore : uint8_t { Stored, StoredFile, FileFailed, SkippedLowSpace, Failed };
 // Prefer verified atomic checkpoints in the existing history LittleFS.
@@ -2485,12 +2530,12 @@ static void optimizer_worker(void*) {
     NvsModelStore model_store{initial_variable};
     bool epoch_known=load_model_epoch(model_store,model_epoch);
     const bool restored=id && epoch_known &&
-        identifier_load(*id,model_store_identity(identity,model_epoch));
+        identifier_restore(*id,identity,model_epoch);
     bool reset_unpersisted=false,reset_by_owner=false;
     if(id) {
         const auto site=site_settings_snapshot();
         const auto shared=confirmed_shared_meter_identity(site);
-        id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site),shared!=0);
+        id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site,site_pump_epoch()),shared!=0);
     }
     uint32_t last_reset_retry_ms=0;
     if(id) {
@@ -2561,10 +2606,10 @@ static void optimizer_worker(void*) {
                 model_store.variable=variable;
                 epoch_known=load_model_epoch(model_store,model_epoch);
                 const bool domain_restored=epoch_known && !owner_reset &&
-                    identifier_load(*id,model_store_identity(identity,model_epoch));
+                    identifier_restore(*id,identity,model_epoch);
                 const auto site=site_settings_snapshot();
                 const auto shared=confirmed_shared_meter_identity(site);
-                id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site),shared!=0);
+                id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site,site_pump_epoch()),shared!=0);
                 reset_unpersisted=false;reset_by_owner=false;
                 slot=LearningSlot{};
                 saved_revision=id->report(now).revision;
@@ -2611,9 +2656,9 @@ static void optimizer_worker(void*) {
             }
         }
         const auto meter_site=site_settings_snapshot();
-        const uint32_t meter_id=confirmed_shelly_meter_identity(meter_site);
+        const uint32_t meter_id=confirmed_shelly_meter_identity(meter_site,site_pump_epoch());
         const uint32_t shared_id=confirmed_shared_meter_identity(meter_site);
-        const uint32_t observed_id=observed_shelly_meter_identity(meter_site);
+        const uint32_t observed_id=observed_shelly_meter_identity(meter_site,site_pump_epoch());
         if(id)id->select_electric_meter(shared_id?shared_id:meter_id,shared_id!=0);
         if(identity!=baseload_building_identity) {
             baseload_learner=BaseloadLearner{};
@@ -2642,7 +2687,7 @@ static void optimizer_worker(void*) {
         const auto view=boundary?request:enevina::PumpRoomState{};
         const bool view_heat=view.mode==enevina::PumpRoomMode::Heat;
         const bool current_meter_scope=
-            observed_shelly_meter_identity(site_settings_snapshot())==observed_id;
+            observed_shelly_meter_identity(site_settings_snapshot(),site_pump_epoch())==observed_id;
         const bool observe_baseload=current_meter_scope && meter_id==0 &&
             wifi_ok.load() && clock_ok() && !cottage_ota_network_maintenance();
         const bool defrost=request.protocol==enevina::PumpRoomProtocol::Cn105EspHome &&
@@ -3179,7 +3224,8 @@ static void status_endpoint() {
     char reason[80];
     uint32_t ms,worst,heap,psram,stack;
     xSemaphoreTake(lock_data,portMAX_DELAY);
-    cp=pump;observed=sse_observed_pump;
+    if(verified_cn105_link.current())cp=pump;
+    if(sse_observed_link.current())observed=sse_observed_pump;
     if(cn105_command_link.current())cn105_command=cn105_command_readback;
     st=consumption;/* C2.3 temperature read outside lock */bs=bridge_status;
     relay_on=shelly_relay_on;
@@ -3471,7 +3517,13 @@ static void status_endpoint() {
     } else {
         cJSON_AddNullToObject(root,"room_temperature_c");
         cJSON_AddNullToObject(root,"room_temperature_age_s");
+        cJSON_AddStringToObject(root,"room_temperature_missing_reason",
+                                room_temperature_missing_reason(room));
     }
+    double measured_outdoor=0;
+    if(measured_outdoor_temperature(now,measured_outdoor))
+        cJSON_AddNumberToObject(root,"outdoor_temperature_c",measured_outdoor);
+    else cJSON_AddNullToObject(root,"outdoor_temperature_c");
     cJSON_AddBoolToObject(root,"shelly_relay_on",relay_on);
     if(valid_shelly(st,now))cJSON_AddNumberToObject(root,"shelly_w",st.watts);
     else cJSON_AddNullToObject(root,"shelly_w");
@@ -4092,7 +4144,9 @@ static enevina::cottage::HistoryInputs history_collect() {
     CN105Telemetry cp,observed;ShellyTelemetry st;
     int64_t climate_time=0;
     xSemaphoreTake(lock_data,portMAX_DELAY);
-    cp=pump;observed=sse_observed_pump;st=consumption;climate_time=climate_utc;
+    if(verified_cn105_link.current())cp=pump;
+    if(sse_observed_link.current())observed=sse_observed_pump;
+    st=consumption;climate_time=climate_utc;
     in.commands_confirmed=control_commands_confirmed.load();
     in.cn105_ack=cn105_history_ack;
     xSemaphoreGive(lock_data);
@@ -4101,7 +4155,7 @@ static enevina::cottage::HistoryInputs history_collect() {
     in.indoor_correction_c100=room.correction_c100;
     const bool midea=cottage_midea_selected();
     in.indoor_source_id=in.indoor_from_pump?
-        (static_cast<uint64_t>(site_settings_endpoint_generation())<<32) |
+        (static_cast<uint64_t>(site_pump_epoch())<<32) |
             pump_configuration_revision(midea):
         c23_indoor_binding_id();
     const TemperatureSample te=selected_room_sample(now,room);
@@ -4111,14 +4165,16 @@ static enevina::cottage::HistoryInputs history_collect() {
     double rh=0,outdoor=0;bool rh_ok=false,outdoor_ok=false;
     c23_history_air(rh,rh_ok,outdoor,outdoor_ok);
     in.rh_valid=rh_ok;in.rh_pct=rh;
-    if(outdoor_ok) {in.outdoor_valid=true;in.outdoor_c=outdoor;in.outdoor_is_forecast=false;}
+    if(outdoor_ok || measured_outdoor_temperature(now,outdoor)) {
+        in.outdoor_valid=true;in.outdoor_c=outdoor;in.outdoor_is_forecast=false;
+    }
     else {
         const auto ws=enevina_firmware::weather_status();
         if(ws.available && ws.next_utc>0 && ws.next_utc-now<7200 && now-ws.next_utc<7200) {
             in.outdoor_valid=true;in.outdoor_c=ws.next_temperature_c;in.outdoor_is_forecast=true;
         }
     }
-    const bool sse_fresh=observed.received && climate_time>0 && now>=climate_time && now-climate_time<=180;
+    const bool sse_fresh=cn105_selected() && observed.received && climate_time>0 && now>=climate_time && now-climate_time<=180;
     if(uses_common_pump_state()) {
         const auto live=optimizer_pump_state(now,midea);
         in.pump_online=live.source==enevina::PumpStateSource::DirectLan ||
@@ -4126,15 +4182,16 @@ static enevina::cottage::HistoryInputs history_collect() {
         in.setpoint_valid=in.pump_online && std::isfinite(live.setpoint_c);
         in.setpoint_c=live.setpoint_c;
     } else {
-        in.pump_online=valid_cn105(cp,now) || sse_fresh;
-        in.setpoint_valid=valid_cn105(cp,now);in.setpoint_c=cp.setpoint_c;
+        const bool verified=cn105_selected() && valid_cn105(cp,now);
+        in.pump_online=verified || sse_fresh;
+        in.setpoint_valid=verified;in.setpoint_c=cp.setpoint_c;
     }
     in.power_valid=valid_shelly(st,now);in.power_w=st.watts;
     in.power_sample_utc=st.captured_utc;
     const auto meter_settings=site_settings_snapshot();
     auto scope=meter_settings.shelly_scope;
     if(scope==ShellyScope::HeatPump &&
-       (!st.meter_identity || st.meter_identity!=confirmed_shelly_meter_identity(meter_settings)))
+       (!st.meter_identity || st.meter_identity!=confirmed_shelly_meter_identity(meter_settings,site_pump_epoch())))
         scope=ShellyScope::Unknown;
     in.power_scope=static_cast<uint8_t>(scope);
     const auto market=enevina_firmware::market_status();
@@ -4187,13 +4244,15 @@ static void freshness_endpoint() {
     CN105Telemetry cp,observed;
     int64_t climate_time=0;
     xSemaphoreTake(lock_data,portMAX_DELAY);
-    cp=pump;observed=sse_observed_pump;climate_time=climate_utc;
+    if(verified_cn105_link.current())cp=pump;
+    if(sse_observed_link.current())observed=sse_observed_pump;
+    climate_time=climate_utc;
     xSemaphoreGive(lock_data);
     in.sensor_bound=site_room_temperature_config().source==RoomTemperatureSource::Pump?
         site.pump_adapter[0]!=0:c23_indoor_bound();
     in.sensor_fresh=valid_temperature(te,now);
     in.sensor_age_s=te.received&&now>=te.captured_utc?now-te.captured_utc:-1;
-    const bool sse_fresh=observed.received && climate_time>0 && now>=climate_time && now-climate_time<=180;
+    const bool sse_fresh=cn105_selected() && observed.received && climate_time>0 && now>=climate_time && now-climate_time<=180;
     in.pump_configured=site.pump_adapter[0]!=0;
     const bool midea=cottage_midea_selected();
     if(uses_common_pump_state()) {
@@ -4463,6 +4522,7 @@ void setup() {
     site_settings_initialize(); // NVS site settings before any reader starts
     cottage_midea_service_initialize(); // separate Midea V3 NVS, no CN105 changes
     c23_initialize(); // NVS mode + persistent explicit Ruuvi bonding
+    site_restore_legacy_room_default(c23_indoor_bound());
     cottage_ota_initialize(); // Persist successful signed release + reject failed candidate
     boot_memory_sample("after_settings");
     // Phase 1 commissioning: stored home Wi-Fi (NVS, else the compile-time
@@ -4557,6 +4617,7 @@ void setup() {
     web.on("/api/weather",HTTP_GET,weather_forecast_endpoint);
     c23_register_routes(web);
     site_settings_register_routes(web);
+    cottage_cn105_enrollment_routes(web);
     cottage_midea_service_register_routes(web);
     cottage_gree_register_routes(web);
     cottage_daikin_register_routes(web);
@@ -4655,6 +4716,7 @@ void loop() {
     web.handleClient();
     cottage_wifi_loop();
     cottage_midea_discovery_tick();
+    cottage_midea_recovery_tick();
     // This is a once-per-selection task creation, not a polling/watchdog.
     // A saved Midea enrollment must also start after switching adapters in UI.
     static uint32_t last_midea_check_ms=0;

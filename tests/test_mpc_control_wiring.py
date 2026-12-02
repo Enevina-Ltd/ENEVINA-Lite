@@ -167,7 +167,11 @@ class MpcControlWiring(unittest.TestCase):
     def test_model_bound_to_indoor_sensor_and_plan_display_uses_controller_validity(self):
         # Codex P2 #1 (PR #63): the learned model describes the room the bound
         # RuuviTag measures; re-binding resets learning and revokes plans.
-        ident = MAIN.split("static uint32_t identifier_identity() {", 1)[1].split("\n}\n", 1)[0]
+        ident = MAIN.split("static uint32_t identifier_identity(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("site_pump_epoch()", ident)
+        restore = MAIN.split("static bool identifier_restore(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("cottage_midea_selected() && !site_pump_epoch()", restore)
+        self.assertIn("model_store_identity(legacy_site,reset_epoch)", restore)
         self.assertIn("c23_indoor_binding_id()", ident)
         air = (ROOT / "firmware/cottage/src/cottage_air_service.cpp").read_text(encoding="utf-8")
         bind = air.split("if(binding_changed) {", 1)[1].split("log_event(4", 1)[0]
@@ -245,8 +249,8 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("apply_profile(input,site.profile,site.comfort_min_c,site.comfort_max_c", boot)
 
     def test_meter_scope_uses_owner_confirmation_and_binds_both_reads(self):
-        self.assertIn("confirmed_shelly_meter_identity(site_settings_snapshot())", MAIN)
-        self.assertIn("confirmed_shelly_meter_identity(settings)", MAIN)
+        self.assertIn("confirmed_shelly_meter_identity(site_settings_snapshot(),site_pump_epoch())", MAIN)
+        self.assertIn("confirmed_shelly_meter_identity(settings,epoch)", MAIN)
         self.assertIn("slot.energy_meter_identity==meter_id", WORKER)
         self.assertIn("meter.meter_identity==meter_id", WORKER)
         self.assertIn("pi.meter_pump_only=meter_id!=0;", WORKER)

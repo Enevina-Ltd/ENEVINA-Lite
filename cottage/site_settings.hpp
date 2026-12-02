@@ -142,7 +142,7 @@ struct SiteSettings {
 };
 
 // Zero denotes no owner-confirmed heat-pump-only source.
-inline uint32_t confirmed_shelly_meter_identity(const SiteSettings& settings) {
+inline uint32_t confirmed_shelly_meter_identity(const SiteSettings& settings,uint32_t pump_epoch=0) {
     if(settings.shelly_scope!=ShellyScope::HeatPump ||
        !valid_shelly_base_url(settings.shelly_url))return 0;
     uint32_t hash=2166136261u;
@@ -150,13 +150,16 @@ inline uint32_t confirmed_shelly_meter_identity(const SiteSettings& settings) {
         hash^=static_cast<uint8_t>(*p);
         hash*=16777619u;
     }
+    if(pump_epoch)for(unsigned shift=0;shift<32;shift+=8) {
+        hash^=static_cast<uint8_t>(pump_epoch>>shift);hash*=16777619u;
+    }
     return hash?hash:1;
 }
 
 // Source identity for OFF-load estimation. Do not use it as pump-only
 // consent. The scope is part of the identity, so reconfiguration discards
 // old observations. Existing pump-only hashes remain unchanged.
-inline uint32_t observed_shelly_meter_identity(const SiteSettings& settings) {
+inline uint32_t observed_shelly_meter_identity(const SiteSettings& settings,uint32_t pump_epoch=0) {
     if(!valid_shelly_base_url(settings.shelly_url))return 0;
     uint32_t h=2166136261u;
     for(const char* p=settings.shelly_url;*p;++p) {
@@ -164,6 +167,10 @@ inline uint32_t observed_shelly_meter_identity(const SiteSettings& settings) {
     }
     h^=0xA5u;h*=16777619u;
     h^=static_cast<uint8_t>(settings.shelly_scope);h*=16777619u;
+    if(settings.shelly_scope==ShellyScope::HeatPump && pump_epoch)
+        for(unsigned shift=0;shift<32;shift+=8) {
+            h^=static_cast<uint8_t>(pump_epoch>>shift);h*=16777619u;
+        }
     return h?h:1;
 }
 inline uint32_t confirmed_shared_meter_identity(const SiteSettings& settings) {
