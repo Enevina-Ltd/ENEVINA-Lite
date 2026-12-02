@@ -5470,7 +5470,8 @@ function render(){
   const head=node('div','flex');head.append(node('h2',null,t('title')));
   if(!data||data.error){head.append(node('span','chip',t('fallback')));c.append(head,node('p','callout warn',t('err')));return;}
   const d=data,why=WHY[lang()][d.fallback]||d.fallback||'';
-  const label=d.state==='ACTIVE'?t('active'):d.state==='CALIBRATING'?t('calibrating'):t('fallback');
+  const recovering=d.plan?.valid===true&&d.plan?.forced_off_recovery===true;
+  const label=recovering?(lang()==='en'?'Dwell recovery':'Lepoajan palautumissuunnitelma'):d.state==='ACTIVE'?t('active'):d.state==='CALIBRATING'?t('calibrating'):t('fallback');
   head.append(node('span','chip',why&&d.state!=='ACTIVE'?label+': '+why:label));
   c.append(head);
   const cal=d.calibration||{},m=cal.model||{};
@@ -5556,6 +5557,9 @@ function render(){
     g3.append(box(en?'Available price horizon':'Saatavilla oleva hintahorisontti',p.price_slots>0?f(p.price_slots/4,1)+' '+t('h'):'—'));
   if(Array.isArray(cal.validation_horizons))
     g3.append(box(en?'Validated horizon':'Validoitu horisontti',qualified>0?f(qualified/60,1)+' '+t('h'):'—'));
+  if(recovering)c.append(node('p','callout warn',en?
+    'The first OFF quarter is constrained by minimum dwell; the nominal floor is preserved in the forecast, but the robust margin is not met. The following quarters retain all robust constraints.':
+    'Ensimmäistä OFF-varttia rajoittaa minimilepoaika. Ennuste pysyy varsinaisella alarajalla tai sen yläpuolella, mutta epävarmuusvara ei täyty. Seuraavissa varteissa kaikki turvamarginaalit säilyvät.'));
   if(p.valid&&p.slots&&p.slots.length){
     const first=p.slots[0];
     let status=d.decision_confirmed?t('confirmed'):d.armed?t('unconfirmed'):t('shadow');

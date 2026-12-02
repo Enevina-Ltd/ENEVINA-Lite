@@ -4455,10 +4455,15 @@ static void plan_endpoint() {
     if(ok && energy && std::isfinite(cost)) snprintf(cost_text,sizeof(cost_text),"%.8f",cost);
     else strlcpy(cost_text,"null",sizeof(cost_text));
     snprintf(buf,sizeof(buf),
-      "{\"valid\":%s,\"count\":%u,\"energy_valid\":%s,\"energy_basis\":\"%s\",\"cost_eur\":%s,\"minimum_c\":%.5f,\"computed_utc\":%lld,\"slots\":[",
+      "{\"valid\":%s,\"count\":%u,\"energy_valid\":%s,\"energy_basis\":\"%s\",\"cost_eur\":%s,\"minimum_c\":%.5f,\"computed_utc\":%lld,",
       ok?"true":"false",static_cast<unsigned>(ok?n:0),ok&&energy?"true":"false",
       ok&&energy?(incremental?"ESTIMATED_INCREMENTAL":"PUMP_ONLY"):"RELATIVE",cost_text,
       minimum_c,static_cast<long long>(ok?record.computed_utc:0));
+    web.streamContent(buf);
+    snprintf(buf,sizeof(buf),
+        "\"forced_off_recovery\":%s,\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,\"slots\":[",
+        ok&&record.forced_off_recovery?"true":"false",ok&&!record.forced_off_recovery?"true":"false",
+        ok?record.recovery_robust_deficit_c:0);
     web.streamContent(buf);
     for(size_t i=0;ok&&i<n;i++) {
         const PlanRow& r=rows_mem.get()[i];
@@ -4732,6 +4737,14 @@ static void mpc_endpoint() {
         static_cast<unsigned>(plan_ok?row_count:0),horizon_limit_name(hl),static_cast<unsigned>(current_price_count?hp:0),
         static_cast<unsigned>(hw),plan.target_c,plan.band.lower_c,plan.band.upper_c,
         energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures);
+    web.streamContent(buf);
+    snprintf(buf,buf_capacity,
+        "\"solver_status\":%u,\"initial_mode_minutes\":%u,\"forced_off_recovery\":%s,"
+        "\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,",
+        static_cast<unsigned>(plan.status),plan.initial_mode_minutes,
+        plan_ok&&plan.forced_off_recovery?"true":"false",
+        plan_ok&&!plan.forced_off_recovery?"true":"false",
+        plan_ok?plan.recovery_robust_deficit_c:0);
     web.streamContent(buf);
     const auto due=plan_ok?planned_switch_utc(plan):0;
     if(due) {

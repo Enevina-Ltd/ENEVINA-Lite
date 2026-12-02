@@ -817,6 +817,94 @@ void test_remaining_dwell_on_nonquarter_boundary() {
     p.min_heat_minutes=24;
     CHECK(optimize(p,initial,periods,2).status!=MpcStatus::Ok);
 }
+void test_forced_off_recovery() {
+    // Synthetic identified low-temperature plant, not a private field trace.
+    Parameters p{};
+    p.loss_kw_per_c=0.02;p.thermal_mass_kwh_per_c=0.12;
+    p.heat_kw_at_zero_c=1.32;p.minimum_heat_kw=1.30;
+    p.cop_at_zero_c=1.1;p.minimum_cop=1;p.maximum_cop=1.2;
+    p.planning_min_c=11.5;p.maximum_indoor_c=15.3;
+    p.min_heat_minutes=p.min_off_minutes=15;
+    p.identified_response=p.identified_electric=true;
+    p.start_effect_c=-0.55;p.stop_effect_c=0.5;
+    p.electric_on_kw=1.2;p.switching_penalty_eur=0;
+    Period periods[4]{};
+    for(size_t i=0;i<4;i++) {
+        periods[i]={4.0,0.10,0.16,1.0,i?1.10:0.70,i?0.80:0.55};
+    }
+    MpcRunControls controls{};controls.terminal_min_c=12.60;
+    const auto solve=[&](State initial,double& deficit) {
+        return optimize_forced_off_recovery(p,initial,periods,4,
+            3*1024*1024,controls,deficit);
+    };
+    for(unsigned age:{0u,7u,14u}) {
+        State initial{11.55,false,age};
+        const auto strict=optimize(p,initial,periods,4,3*1024*1024,controls);
+        CHECK(strict.status==MpcStatus::Infeasible);
+        double deficit=-1;
+        const auto recovered=solve(initial,deficit);
+        CHECK(recovered.status==MpcStatus::Ok && recovered.count==4);
+        CHECK(!recovered.heat_16_c[0] && recovered.heat_16_c[1]);
+        CHECK(deficit>0.5 && deficit<0.7);
+        CHECK(periods[0].lower_margin_c==0.70);
+        State replay=initial;
+        for(size_t i=0;i<recovered.count;i++) {
+            replay=advance(p,replay,periods[i],recovered.heat_16_c[i]!=0).next;
+            CHECK(replay.indoor_c>=p.planning_min_c+(i?periods[i].lower_margin_c:0)-1e-8);
+            CHECK(replay.indoor_c<=p.maximum_indoor_c-periods[i].upper_margin_c+1e-8);
+        }
+        CHECK(replay.indoor_c>=controls.terminal_min_c-1e-8);
+    }
+    double deficit=-1;
+    CHECK(optimize(p,{11.55,false,15},periods,4,3*1024*1024,controls).status==MpcStatus::Ok);
+    CHECK(solve({11.55,false,15},deficit).status==MpcStatus::Infeasible && deficit==0);
+    CHECK(solve({11.49,false,0},deficit).status!=MpcStatus::Ok && deficit==0);
+    CHECK(solve({11.55,true,0},deficit).status!=MpcStatus::Ok && deficit==0);
+    periods[0].outdoor_c=-5;
+    CHECK(solve({11.55,false,0},deficit).status!=MpcStatus::Ok && deficit==0);
+    periods[0].outdoor_c=4;
+    periods[1].lower_margin_c=2.8;
+    CHECK(solve({11.55,false,0},deficit).status!=MpcStatus::Ok && deficit==0);
+    periods[1].lower_margin_c=1.1;
+    CHECK(periods[0].lower_margin_c==0.70);
+    controls.evaluate_first_quarter_switches=true;
+    CHECK(solve({11.55,false,0},deficit).status!=MpcStatus::Ok && deficit==0);
+    controls.evaluate_first_quarter_switches=false;
+    controls.cancel_requested=[](void*){return true;};
+    CHECK(solve({11.55,false,0},deficit).status==MpcStatus::Cancelled && deficit==0);
+    CHECK(periods[0].lower_margin_c==0.70);
+
+    // Recovered plan is HOLD only, subject to all ordinary live gates.
+    auto in=base_input();
+    in.pump_gateway_request=true;
+    in.plan=good_plan(false);
+    in.plan.low_temperature_cycle=in.plan.maintenance_storage=true;
+    in.plan.forced_off_recovery=true;in.plan.recovery_robust_deficit_c=0.6;
+    in.plan.initial_mode_minutes=7;
+    in.bootstrap.low_temperature_cycle=in.bootstrap.maintenance_storage=true;
+    in.bootstrap.below_native_minimum_cycle=true;
+    CHECK(mpc_comfort_band(12,in.plan.band,{},false,true));
+    const auto accepted=arbitrate(in);
+    CHECK(accepted.source==ProposalSource::Mpc && accepted.proposal.action==BootstrapAction::Hold);
+    ControlSnapshot gate{};
+    gate.armed=gate.heating_mode=gate.temperature_fresh=gate.market_fresh=true;
+    gate.cn105_link_fresh=gate.bridge_get_ok=true;
+    gate.proposal=accepted.proposal;
+    CHECK(choose_mitsubishi_control(gate).step==ControlStep::None);
+    in.plan.limits.min_c=11.5;in.limits=in.plan.limits;
+    CHECK(plan_validity(in)==MpcFallback::PlanInputsChanged);
+    in.plan.limits={};in.limits={};
+    in.indoor_c=in.plan.band.lower_c;
+    CHECK(plan_validity(in)==MpcFallback::BelowComfortFloor);
+    in.indoor_c=12;
+    in.pump_heat=true;
+    CHECK(plan_validity(in)==MpcFallback::PlanInputsChanged);
+    in.pump_heat=false;in.now_utc=now0+900;
+    CHECK(plan_validity(in)==MpcFallback::PlanStale);
+    in.now_utc=now0+40;in.plan.first_heat=true;
+    CHECK(plan_validity(in)==MpcFallback::PlanInputsChanged);
+}
+
 void test_afterheat_is_consistent() {
     // MPC search and exact replay use the same after-heat term.
     Parameters p=closed_loop::true_cottage();
@@ -1080,6 +1168,7 @@ int main() {
     test_timed_midea_dispatch_phases_and_receipt();
     test_price_baseline_requires_matching_heat_stock_and_comfort();
     test_remaining_dwell_on_nonquarter_boundary();
+    test_forced_off_recovery();
     test_afterheat_is_consistent();
     if(failures) {std::printf("%d MPC control check(s) failed\n",failures);return 1;}
     std::puts("cottage_mpc_control_tests: all passed");

@@ -86,6 +86,40 @@ bool price_control_dominates(const PlannerInput& in,const Parameters& p,const St
     return difference<-1e-8 || (std::fabs(difference)<=1e-8 && starts<mpc.starts);
 }
 
+MpcResult optimize_forced_off_recovery(const Parameters& p,const State& initial,
+    Period* periods,size_t count,size_t memory_budget_bytes,
+    const MpcRunControls& controls,double& robust_deficit_c) {
+    robust_deficit_c=0;
+    MpcResult rejected{};
+    rejected.status=MpcStatus::Infeasible;
+    if(!periods || count<2 || count>max_horizon_slots || p.variable_setpoints ||
+       !p.identified_response || initial.heat_requested ||
+       p.min_off_minutes!=slot_minutes || initial.minutes_in_mode>=p.min_off_minutes ||
+       controls.evaluate_first_quarter_switches || !valid(p,initial,periods[0]))
+        return rejected;
+    const double floor=p.planning_min_c+p.planning_uncertainty_c;
+    if(initial.indoor_c<=floor)return rejected;
+    const auto coast=advance(p,initial,periods[0],false);
+    const double end=coast.next.indoor_c;
+    const double robust_floor=floor+periods[0].lower_margin_c;
+    // The uncontrollable interval may miss the robust target, but never
+    // authorize a plan predicted to cross the nominal room floor or the
+    // robust upper limit. No adjustment of later or terminal constraints.
+    if(!std::isfinite(end) || end<floor || end>=robust_floor ||
+       end>p.maximum_indoor_c-periods[0].upper_margin_c)return rejected;
+    const double original=periods[0].lower_margin_c;
+    const double deficit=robust_floor-end;
+    periods[0].lower_margin_c=std::max(0.0,end-floor-1e-6);
+    auto result=optimize(p,initial,periods,count,memory_budget_bytes,controls);
+    periods[0].lower_margin_c=original;
+    if(result.status==MpcStatus::Ok) {
+        if(result.count!=count || result.heat_16_c[0] || result.within_first_quarter.minute)
+            return rejected;
+        robust_deficit_c=deficit;
+    }
+    return result;
+}
+
 PlannerOutput plan_mpc(const PlannerInput& in,PlanRow* rows) {
     CalibrationReport scratch{};
     PlannerOutput out{};
@@ -109,6 +143,7 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
     rec.limits=in.limits;
     rec.profile=in.profile;
     rec.initial_heat=in.pump_heat;
+    rec.initial_mode_minutes=in.minutes_in_mode;
     rec.low_temperature_cycle=in.low_temperature_cycle && low_temperature_room_target(in.target_c);
     rec.maintenance_storage=rec.low_temperature_cycle && in.maintenance_storage;
     const auto no_plan=[&](MpcFallback why) {rec.has_plan=false;rec.planning_fallback=why;};
@@ -276,6 +311,26 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                 if(now<begun || now-begun>=budget)return no_plan(MpcFallback::SolverTimeout);
                 controls.runtime_budget_ms=budget-static_cast<uint32_t>(now-begun);
                 out.result=optimize(p,initial,periods,count,in.memory_budget_bytes,controls);
+                // Only the existing fixed-setpoint CN105 maintenance
+                // regime, with no explicit owner minimum, may plan recovery
+                // through an uncontrollable first OFF quarter. The nominal
+                // comfort floor and all subsequent robust margins stay intact.
+                if(out.result.status==MpcStatus::Infeasible && rec.maintenance_storage &&
+                   !rec.variable_setpoints && in.limits.min_c==0 &&
+                   !initial.heat_requested && initial.minutes_in_mode<p.min_off_minutes) {
+                    const auto retry_now=clock();
+                    if(retry_now<begun || retry_now-begun>=budget)
+                        return no_plan(MpcFallback::SolverTimeout);
+                    controls.runtime_budget_ms=budget-static_cast<uint32_t>(retry_now-begun);
+                    double deficit=0;
+                    auto recovery=optimize_forced_off_recovery(p,initial,periods,count,
+                        in.memory_budget_bytes,controls,deficit);
+                    out.result=recovery;
+                    if(recovery.status==MpcStatus::Ok) {
+                        rec.forced_off_recovery=true;
+                        rec.recovery_robust_deficit_c=deficit;
+                    }
+                }
                 if(out.result.status==MpcStatus::Ok)break;
                 rec.status=out.result.status;
                 if(out.result.status!=MpcStatus::Infeasible && out.result.status!=MpcStatus::ReplayFailed)

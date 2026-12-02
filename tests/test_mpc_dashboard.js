@@ -125,6 +125,15 @@ const active={...learning,state:'ACTIVE',fallback:'NONE',source:'MPC',armed:true
     assert.ok(r.card.textContent.includes('15 min'));
     assert.ok(r.card.textContent.includes('n=5'));
   }
+  for(const language of ['fi','en']){
+    const recovery={...active,plan:{...active.plan,forced_off_recovery:true,fully_robust:false,
+      recovery_robust_deficit_c:0.6,first_heat:false,slots:[{...slots[0],heat:false},...slots.slice(1)]}};
+    r=await run(recovery,language);
+    assert.ok(r.card.textContent.includes(language==='fi'?'Lepoajan palautumissuunnitelma':'Dwell recovery'));
+    assert.ok(r.card.textContent.includes(language==='fi'?'epävarmuusvara ei täyty':'robust margin is not met'));
+    r=await run({...recovery,plan:{...recovery.plan,valid:false,slots:[]}},language);
+    assert.ok(!r.card.textContent.includes(language==='fi'?'Lepoajan palautumissuunnitelma':'Dwell recovery'));
+  }
   // Learning, English.
   r=await run(learning,'en');
   text=r.card.textContent;
