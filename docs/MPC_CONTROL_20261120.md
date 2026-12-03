@@ -466,3 +466,101 @@ vertailuvartissa. Alkuperäisen 16 °C:n ylläpitomallin regressiot ajetaan
 edelleen `cottage_tests`- ja `cottage_closed_loop_tests`-testeissä sen
 omalla käyttöalueella. Asuinlämmön ajot ovat host-simulaatioita.
 Fyysisen pumpun kalibrointi ja mallikohtainen automaattikoe ovat erillisiä.
+
+
+### Sparse-heating short-horizon validation (local pre-fit journal)
+
+The existing thermal model, minimum independent window counts, freshness,
+request provenance, error limits and controller authority are unchanged.
+If the primary short-horizon validation has insufficient HEAT or OFF
+coverage, the optimizer may reconstruct a separate independent evidence set
+from its own bounded local ELR1 journal. The journal's identity, reset epoch,
+revision chain and original frozen-origin coefficients must agree with the
+current model and retained quarter-hour validation endpoints. The maximum
+number of calendar quarters since validation reset bounds which records can
+be reused. Corrupt or mismatched records never enable this path. The HTTP
+replay endpoint remains read-only and there is no remote import path.
+
+The quarter-hour lane retains rare HEAT/OFF observations by recency and
+regime. For one-hour validation, four fixed UTC phases are considered.
+Only one non-overlapping phase is selected by regime coverage and count,
+never by its prediction errors. Two adjacent windows can cover distinct
+quarters of one cycle; they are not reported as distinct heating cycles.
+All overlapping candidate errors and the original primary errors still
+contribute to conservative error gates and directional margins, but their
+counts are not added to independent sample counts. The existing required
+minimum of four heating-containing windows and twelve independent windows
+is unchanged. The alternative is reconstructed at quarter boundaries,
+expires under the existing freshness checks and is revoked on model
+invalidation or a mismatched journal. The ordinary horizon checkpoints and
+learned thermal/electric parameters are not rewritten by reconstruction.
+The API labels the alternative source, UTC phase and diagnostic guard counts.
+
+This is conditional validation using actual recorded request and outdoor
+inputs, not proof of operational weather forecasts, compressor behaviour,
+or measured energy savings. Longer horizons retain their independent
+qualification requirements. If the bounded journal no longer contains
+sufficient evidence, ordinary retained validation or the existing price
+controller is used; evidence is never manufactured to keep MPC active.
+
+
+### Regime-conditional stable OFF feasibility
+
+An otherwise qualified one-hour CN105 maintenance solve can be infeasible
+when the generic switching envelope combines the worst HEAT/stop transient
+errors with a large fixed quarter-hour heating quantum. Do not silently
+remove those uncertainty margins or use a shorter unqualified horizon.
+
+The same anchored local pre-fit journal now derives separate endpoint
+evidence for one through four quarters of continuously stable OFF requests,
+requiring verified stable OFF before each observation and no HEAT,
+transition, defrost or unverified interval. For each lead choose one fixed
+disjoint UTC phase solely by the number of eligible windows. All eligible
+overlapping residuals remain an additional error guard. The original
+minimum of twelve independent windows, freshness, accuracy limits, model
+qualification, identity/revision/reset checks, and hard comfort bounds
+remain unchanged. The conditional forecast starts inside its observed
+indoor domain. The existing outdoor extrapolation limit applies, plus an
+extra conservative directional margin from the affine OFF response for
+weather outside the narrower OFF evidence range.
+
+For short fixed-setpoint CN105 maintenance searches, a negative quantized
+result is checked against every admissible binary trajectory on up to eight
+quarters, under the same deadline, dwell, terminal and comfort constraints.
+The planner can re-solve shorter validated leads down to the existing
+dwell-derived minimum. A completed search with no admissible plan is
+reported as NO_FEASIBLE_PLAN and counted separately from solver failures.
+
+An already-OFF controller can use a shorter OFF trajectory when the strict
+search fails. It still needs the complete four-lead OFF certificate, a room
+at or above target, completed OFF dwell, a qualified shared-meter model and
+nonnegative prices. Each used lead must satisfy its own conditional robust
+band, and the final nominal room must reach the target. An accepted trajectory
+produces HOLD only. Its existing live state, forecast freshness, model revision
+and owner-limit revocation checks still apply. The stable_off_conditioned
+field identifies the actual validation basis.
+
+### Durable short-horizon validation archive
+
+The original 192-record read-only diagnostic journal remains unchanged. A
+separate optional local archive retains 14 days of exact pre-fit quarter
+records (one daily compaction batch of slack). It joins only checksum-valid,
+chronological records with byte-identical overlapping local evidence or a
+matching revision/identity boundary. The primary model and legacy validation
+checkpoint format are unchanged. Independent short-horizon lanes select
+heating/cooling coverage before recency; all archived and fresh replay errors
+remain conservative guards, and model identity, reset epoch, primary anchors
+and existing error/age thresholds still apply. The 48-hour stable-OFF
+certificate continues to use only recent observations.
+
+An optional private, device-specific signed migration build can initialize an
+absent archive with previously exported exact observations. It requires at
+least twelve byte-identical local overlaps, an exact final overlapping record,
+matching identity and continuous revisions, followed by the normal model
+checkpoint validation. It does not import fitted coefficients, confer control
+authority or expose a network import API. The private header is ignored by
+Git; default releases contain no recovery data. Optional archive writes
+respect the history and OTA storage reserve. A torn final append is repaired
+atomically; corrupt/interior or conflicting evidence falls back to the
+short journal. Archive durability and runtime resource use still require
+physical qualification.

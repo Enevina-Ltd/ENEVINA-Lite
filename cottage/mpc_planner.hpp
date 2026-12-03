@@ -81,6 +81,22 @@ bool price_control_dominates(const PlannerInput& in,const Parameters& p,const St
                              const Period* periods,size_t available,size_t priced,
                              const MpcResult& mpc,double terminal_min_c);
 
+// Retry an infeasible, physically forced initial OFF quarter only. A
+// successful result is explicitly a recovery plan, not a fully robust
+// comfort certificate. Later margins and terminal stock remain strict.
+MpcResult optimize_forced_off_recovery(const Parameters& p,const State& initial,
+    Period* periods,size_t count,size_t memory_budget_bytes,
+    const MpcRunControls& controls,double& robust_deficit_c);
+
+// A certified already-OFF trajectory is a valid economic candidate even
+// when the general switching envelope has no feasible path. Only stable
+// OFF, qualified local evidence, positive/zero marginal prices and a zero
+// incremental OFF model can use this route. Never authorizes a transition.
+// On success replaces the period margins with the actual OFF-only bounds.
+MpcResult optimize_stable_off_coast(const Parameters& p,const State& initial,
+    Period* periods,size_t count,const CalibrationReport& calibration,
+    int64_t now,double target_c);
+
 // `rows` may be null; otherwise it must hold max_horizon_slots entries.
 PlannerOutput plan_mpc(const PlannerInput& in, PlanRow* rows);
 // Caller owns the scratch and result for the entire call. Firmware keeps

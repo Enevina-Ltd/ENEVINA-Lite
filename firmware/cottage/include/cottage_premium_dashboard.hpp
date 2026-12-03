@@ -5353,7 +5353,7 @@ fi:{NONE:'',MODEL_LEARNING:'malli oppii vielä mittauksista',MODEL_VALIDATING:'m
  TARGET_OUTSIDE_MODEL:'tavoite ei ole lämpömallin alueella',OUTDOOR_OUTSIDE_LEARNED_RANGE:'ennustettu ulkolämpö on opitun alueen ulkopuolella',
  FORECAST_UNAVAILABLE:'hinta- tai sääennuste puuttuu tai on vanhentunut',HORIZON_TOO_SHORT:'ennustejakso on liian lyhyt',
  PUMP_STATE_UNKNOWN:'pumpun tilaa ei ole luettu',TEMPERATURE_STALE:'sisälämpötila puuttuu tai on vanha',
- SOLVER_FAILED:'suunnitelmaa ei löytynyt rajoissa',SOLVER_TIMEOUT:'laskenta-aika ylittyi',PLAN_STALE:'suunnitelma on vanhentunut',
+ NO_FEASIBLE_PLAN:'rajoihin mahtuvaa suunnitelmaa ei ole',SOLVER_FAILED:'optimointi epäonnistui',SOLVER_TIMEOUT:'laskenta-aika ylittyi',PLAN_STALE:'suunnitelma on vanhentunut',
  PLAN_INPUTS_CHANGED:'tila tai asetukset muuttuivat',BELOW_COMFORT_FLOOR:'huone on mukavuusalueen alapuolella',
  TIMED_ACTUATION_UNAVAILABLE:'vartinsisäistä ohjausta ei ole hyväksytty',
  PRICE_CONTROL_DOMINATES:'hintaohjaus riittää samoilla ennustetuilla lämpörajoilla',PUMP_ELECTRIC_LEARNING:'lämpöpumpun kulutusmalli oppii vielä',MAINTENANCE_ELECTRIC_LEARNING:'ylläpitolämmön kulutusmalli oppii vielä',LOW_TARGET_REACHED:'ylläpitolämmön jakson yläraja saavutettu',LOW_TEMPERATURE_BAND:'odotetaan huoneen jäähtymistä käynnistysrajalle',ABOVE_COMFORT_CEILING:'huone on mukavuusalueen yläpuolella',RESOURCE_LIMIT:'muistiraja',SYNTHETIC_MODEL_ONLY:'vain testimalli',
@@ -5363,7 +5363,7 @@ en:{NONE:'',MODEL_LEARNING:'the model is still learning from measurements',MODEL
  TARGET_OUTSIDE_MODEL:'the target is outside the thermal model range',OUTDOOR_OUTSIDE_LEARNED_RANGE:'forecast outdoor temperature is outside the learned range',
  FORECAST_UNAVAILABLE:'price or weather forecast missing or stale',HORIZON_TOO_SHORT:'forecast horizon too short',
  PUMP_STATE_UNKNOWN:'pump state has not been read',TEMPERATURE_STALE:'indoor temperature missing or stale',
- SOLVER_FAILED:'no plan within the limits',SOLVER_TIMEOUT:'computation time exceeded',PLAN_STALE:'plan is stale',
+ NO_FEASIBLE_PLAN:'no feasible plan within the limits',SOLVER_FAILED:'optimization failed',SOLVER_TIMEOUT:'computation time exceeded',PLAN_STALE:'plan is stale',
  PLAN_INPUTS_CHANGED:'mode or settings changed',BELOW_COMFORT_FLOOR:'room is below the comfort band',
  TIMED_ACTUATION_UNAVAILABLE:'within-quarter actuation has not been qualified',
  PRICE_CONTROL_DOMINATES:'price control is preferable with the same temperature limits',PUMP_ELECTRIC_LEARNING:'the heat pump electricity model is still learning',MAINTENANCE_ELECTRIC_LEARNING:'the maintenance electricity model is still learning',LOW_TARGET_REACHED:'maintenance cycle upper limit reached',LOW_TEMPERATURE_BAND:'waiting for room temperature to reach the restart threshold',ABOVE_COMFORT_CEILING:'room is above the comfort band',RESOURCE_LIMIT:'memory limit',SYNTHETIC_MODEL_ONLY:'test model only',
@@ -5470,7 +5470,9 @@ function render(){
   const head=node('div','flex');head.append(node('h2',null,t('title')));
   if(!data||data.error){head.append(node('span','chip',t('fallback')));c.append(head,node('p','callout warn',t('err')));return;}
   const d=data,why=WHY[lang()][d.fallback]||d.fallback||'';
-  const label=d.state==='ACTIVE'?t('active'):d.state==='CALIBRATING'?t('calibrating'):t('fallback');
+  const recovering=d.plan?.valid===true&&d.plan?.forced_off_recovery===true;
+  const coast=d.plan?.valid===true&&d.plan?.stable_off_conditioned===true;
+  const label=recovering?(lang()==='en'?'Dwell recovery':'Lepoajan palautumissuunnitelma'):coast?(lang()==='en'?'Validated OFF coast':'Validoitu OFF-jakso'):d.state==='ACTIVE'?t('active'):d.state==='CALIBRATING'?t('calibrating'):t('fallback');
   head.append(node('span','chip',why&&d.state!=='ACTIVE'?label+': '+why:label));
   c.append(head);
   const cal=d.calibration||{},m=cal.model||{};
@@ -5556,6 +5558,9 @@ function render(){
     g3.append(box(en?'Available price horizon':'Saatavilla oleva hintahorisontti',p.price_slots>0?f(p.price_slots/4,1)+' '+t('h'):'—'));
   if(Array.isArray(cal.validation_horizons))
     g3.append(box(en?'Validated horizon':'Validoitu horisontti',qualified>0?f(qualified/60,1)+' '+t('h'):'—'));
+  if(recovering)c.append(node('p','callout warn',en?
+    'The first OFF quarter is constrained by minimum dwell; the nominal floor is preserved in the forecast, but the robust margin is not met. The following quarters retain all robust constraints.':
+    'Ensimmäistä OFF-varttia rajoittaa minimilepoaika. Ennuste pysyy varsinaisella alarajalla tai sen yläpuolella, mutta epävarmuusvara ei täyty. Seuraavissa varteissa kaikki turvamarginaalit säilyvät.'));
   if(p.valid&&p.slots&&p.slots.length){
     const first=p.slots[0];
     let status=d.decision_confirmed?t('confirmed'):d.armed?t('unconfirmed'):t('shadow');

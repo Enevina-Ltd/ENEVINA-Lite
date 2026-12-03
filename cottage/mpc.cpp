@@ -162,6 +162,62 @@ static MpcResult optimize_quarters(const Parameters& p, const State& initial,
     for(size_t i=0;i<count;i++) {
         if (!valid(p, initial, periods[i])) return result;
     }
+    const double terminal_min=std::max(min_c,std::isfinite(controls.terminal_min_c)?
+        controls.terminal_min_c:initial.indoor_c);
+    const auto verify_negative=[&](MpcStatus approximate) {
+        if(!controls.verify_short_fixed_feasibility || p.variable_setpoints ||
+           count>exact_fixed_horizon_slots)return interrupted(approximate);
+        // Quantized pruning can drop a trajectory near either edge of a
+        // bin. Exhaust the small binary tree using the exact replay model
+        // and the same deadline. A completed negative search is a proof.
+        MpcResult best=interrupted(MpcStatus::Infeasible);
+        std::array<uint8_t,exact_fixed_horizon_slots> requests{};
+        double best_objective=std::numeric_limits<double>::infinity();
+        auto stop=MpcStatus::Ok;
+        const auto search=[&](auto&& visit,size_t t,const State& state,double low,
+                              double cost,double energy,double penalty,unsigned starts)->void {
+            stop=check_interrupt();
+            if(stop!=MpcStatus::Ok)return;
+            if(t==count) {
+                if(state.indoor_c<terminal_min-1e-8)return;
+                const double credit=controls.terminal_value_per_c*
+                    std::clamp(state.indoor_c-terminal_min,0.0,controls.terminal_value_cap_c);
+                const double objective=cost+penalty-credit;
+                if(objective>best_objective+1e-8 ||
+                   (std::abs(objective-best_objective)<=1e-8 && starts>=best.starts))return;
+                best_objective=objective;
+                best.status=MpcStatus::Ok;best.count=count;
+                best.cost_eur=cost;best.control_penalty=penalty;best.electric_kwh=energy;
+                best.minimum_c=low;best.final_c=state.indoor_c;best.starts=starts;
+                for(size_t i=0;i<count;++i) {
+                    best.heat_16_c[i]=requests[i];
+                    best.setpoint_c100[i]=requests[i]?1600:0;
+                }
+                return;
+            }
+            const auto& period=periods[t];
+            for(bool heat:{false,true}) {
+                if(!heat && !controls.permit_off)continue;
+                const bool changed=heat!=state.heat_requested;
+                const unsigned dwell=state.heat_requested?p.min_heat_minutes:p.min_off_minutes;
+                if(changed && state.minutes_in_mode<dwell)continue;
+                const auto step=advance(p,state,period,heat);
+                const double next_c=step.next.indoor_c;
+                if(!std::isfinite(next_c) || !std::isfinite(step.cost_eur) ||
+                   !std::isfinite(step.electric_kwh) ||
+                   next_c<min_c+period.lower_margin_c-1e-8 ||
+                   next_c>p.maximum_indoor_c-period.upper_margin_c+1e-8)continue;
+                requests[t]=heat;
+                visit(visit,t+1,step.next,std::min(low,next_c),cost+step.cost_eur,
+                      energy+step.electric_kwh,penalty+(changed?p.switching_penalty_eur:0),
+                      starts+unsigned(changed && heat));
+                if(stop!=MpcStatus::Ok)return;
+            }
+        };
+        search(search,0,initial,initial.indoor_c,0,0,0,0);
+        if(stop==MpcStatus::Ok)stop=check_interrupt(true);
+        return stop==MpcStatus::Ok?best:interrupted(stop);
+    };
     const auto quarters=[](unsigned minutes){return (minutes+slot_minutes-1)/slot_minutes;};
     const size_t min_on=quarters(p.min_heat_minutes);
     const size_t min_off=quarters(p.min_off_minutes);
@@ -332,7 +388,7 @@ static MpcResult optimize_quarters(const Parameters& p, const State& initial,
         if(const auto stop=check_interrupt(true);stop!=MpcStatus::Ok)
             return interrupted(stop);
         if(frontier_full)return interrupted(MpcStatus::ResourceLimit);
-        if(!any) {result.status=MpcStatus::Infeasible;return result;}
+        if(!any)return verify_negative(MpcStatus::Infeasible);
         // Preserve the original ascending-index visit order so all DP
         // tie breaks (and therefore benchmark costs) remain identical.
         std::sort(next_active.begin(),next_active.end());
@@ -349,7 +405,7 @@ static MpcResult optimize_quarters(const Parameters& p, const State& initial,
            current[i].temperature>=search_end_min &&
            !terminals.push_back(i))return interrupted(MpcStatus::ResourceLimit);
     }
-    if(terminals.empty()) {result.status=MpcStatus::Infeasible;return result;}
+    if(terminals.empty())return verify_negative(MpcStatus::Infeasible);
     const auto terminal_objective=[&](uint16_t idx) {
         const double usable=std::clamp(double(current[idx].temperature)-end_min,0.0,
                                       controls.terminal_value_cap_c);
@@ -431,8 +487,7 @@ static MpcResult optimize_quarters(const Parameters& p, const State& initial,
         candidate.starts=starts;
         return candidate;
     }
-    result.status=MpcStatus::ReplayFailed;
-    return result;
+    return verify_negative(MpcStatus::ReplayFailed);
 }
 namespace {
 

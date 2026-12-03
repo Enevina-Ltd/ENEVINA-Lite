@@ -6,6 +6,7 @@
 
 namespace enevina::cottage {
 constexpr size_t max_horizon_slots = 192;
+constexpr size_t exact_fixed_horizon_slots = 8;
 enum class MpcStatus : uint8_t {
     Ok, InvalidInput, UnsafeStart, Infeasible, ResourceLimit, ReplayFailed,
     Timeout, Cancelled
@@ -65,6 +66,8 @@ struct MpcRunControls {
     bool evaluate_first_quarter_switches=false;
     // The live schedule holds the measured request until its one timed change.
     bool hold_initial_first_quarter_request=false;
+    // Verify a negative quantized result with bounded exact HEAT/OFF search.
+    bool verify_short_fixed_feasibility=false;
 };
 // Exact replay of the selected quarter model, including its optional phase
 // switch. The remaining horizon is replayed with advance_setpoint().

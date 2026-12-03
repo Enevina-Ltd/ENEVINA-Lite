@@ -18,6 +18,14 @@
 #include "cottage_wifi.hpp"
 #include "cottage/history_persist.hpp"
 #include "cottage/history_query.hpp"
+// No private measurements in the public source or default firmware.
+#if __has_include("cottage_learning_recovery_private.hpp")
+#include "cottage_learning_recovery_private.hpp"
+#define ENEVINA_LOCAL_VALIDATION_RECOVERY 1
+#else
+#define ENEVINA_LOCAL_VALIDATION_RECOVERY 0
+#endif
+
 #include "../../main/market.hpp"
 
 namespace enevina_firmware {
@@ -133,6 +141,8 @@ constexpr char kMaintenanceTrialsPath[]="/mtrial1.bin";
 LfsFile maintenance_trials_file(kMaintenanceTrialsPath);
 LfsFile open_slot_file("/histopen1.bin"),baseload_file("/base1.bin");
 LfsFile learning_trace_file("/mpcobs1.bin");
+// Separate file: old images keep using their unchanged 48 h replay journal.
+LfsFile learning_validation_file("/mpcval1.bin");
 struct OpenSlotFile {HistoryOpenSlot slot;uint16_t crc;};
 bool ota_history_frozen=false; // protected by guard
 HistoryPersistence* persistence=nullptr;
@@ -224,6 +234,7 @@ void history_initialize() {
     open_slot_file.remove_stale_temp();
     baseload_file.remove_stale_temp();
     learning_trace_file.remove_stale_temp();
+    learning_validation_file.remove_stale_temp();
     persistence=new(std::nothrow) HistoryPersistence(records_file,events_file);
     if(!persistence) {persistent=false;return;}
     const LoadResult r=persistence->load(*store,events);
@@ -498,6 +509,29 @@ bool history_learning_trace_append(const LearningTraceRecord& record) {
         ok=append_learning_trace(learning_trace_file,internal);
     }
     xSemaphoreGive(guard);return ok;
+}
+bool history_learning_trace_snapshot(LearningTraceRecord* out,size_t cap,size_t& used) {
+    used=0;
+    if(!persistent || !guard || !out || cottage_ota_network_maintenance() ||
+       xSemaphoreTake(guard,pdMS_TO_TICKS(100))!=pdTRUE)return false;
+    // Optional archive must leave room for the original history reserve and
+    // a verified atomic replacement; never evict history or OTA staging.
+    // Preserve enough free flash for a subsequent size-optimized signed
+    // image as well as the existing history reserve. No archive growth
+    // while an OTA owns the history freeze; larger updates may still
+    // require the documented migration-size build.
+    const size_t next_release_reserve=std::max<size_t>(2u*1024u*1024u,ESP.getSketchSize()+128u*1024u);
+    const bool persist_archive=spool_has_space(learning_validation_bytes) &&
+        spool_has_space(next_release_reserve+learning_trace_bytes);
+    const uint8_t* recovery=nullptr;size_t recovery_bytes=0;
+#if ENEVINA_LOCAL_VALIDATION_RECOVERY
+    recovery=enevina_learning_recovery;recovery_bytes=sizeof(enevina_learning_recovery);
+#endif
+    const bool ok=!ota_history_frozen &&
+        merge_learning_validation(learning_validation_file,learning_trace_file,out,cap,used,
+                                  persist_archive,recovery,recovery_bytes);
+    xSemaphoreGive(guard);
+    return ok;
 }
 void history_learning_trace_http(CottageWebServer& web) {
     web.sendHeader("Cache-Control","no-store");

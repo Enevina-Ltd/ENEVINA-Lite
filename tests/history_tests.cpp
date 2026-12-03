@@ -940,7 +940,12 @@ static void exact_learning_trace_is_bounded_and_repairs_torn_tail() {
     size_t n=0;CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
     CHECK(n>learning_trace_capacity-16 && n<=learning_trace_capacity);
     CHECK(recovered[n-1].slot_utc==record.slot_utc && recovered[n-1].thermal_before[0]==record.thermal_before[0]);
+    CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n,true));
+    file.data.push_back(0);
+    CHECK(!read_learning_trace(file,recovered.data(),recovered.size(),n,true) && n==0);
+    file.data.pop_back();
     file.data.back()^=1;
+    CHECK(!read_learning_trace(file,recovered.data(),recovered.size(),n,true) && n==0);
     CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
     CHECK(recovered[n-1].slot_utc==record.slot_utc-900);
     // A corrupted interior record must not hide newer intact evidence.
@@ -949,7 +954,87 @@ static void exact_learning_trace_is_bounded_and_repairs_torn_tail() {
     CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
     CHECK(n+1==before && recovered[n-1].slot_utc==record.slot_utc-900);
 }
+static void durable_validation_archive() {
+    MemFile journal,archive;
+    std::vector<LearningTraceRecord> scratch(learning_validation_scratch_capacity);
+    size_t used=0;
+    LearningTraceRecord r{};r.identity=42;
+    r.slot_utc=1800000000;
+    r.reason=uint32_t(LearningObservation::Accepted);
+    // Exact observed records remain independent across repeated snapshots,
+    // compaction and simulated restart. The 48h export stays bounded.
+    for(unsigned i=0;i<learning_validation_capacity+100;++i) {
+        r.slot_utc=1800000000+900LL*i;
+        r.revision_before=i;r.revision_after=i+1;r.seal();
+        CHECK(append_learning_trace(journal,r));
+        CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+        CHECK(used<=learning_validation_capacity && used>0);
+        CHECK(scratch[used-1].slot_utc==r.slot_utc);
+        CHECK(scratch[used-1].valid());
+        if(i>=learning_validation_capacity)CHECK(used>=14*96);
+        CHECK(journal.size()<=learning_trace_bytes);
+    }
+    const auto bytes=archive.data;
+    const auto count=used;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(used==count && archive.data==bytes);
+    for(size_t i=1;i<used;++i) {
+        CHECK(scratch[i].slot_utc==scratch[i-1].slot_utc+900);
+        CHECK(scratch[i].revision_before==scratch[i-1].revision_after);
+    }
+    // A cut in the append cannot invent or duplicate evidence.
+    r.slot_utc+=900;r.revision_before++;r.revision_after++;r.seal();
+    CHECK(append_learning_trace(journal,r));
+    archive.torn_append=true;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(archive.size()%sizeof(r)!=0 && scratch[used-1].slot_utc==r.slot_utc);
+    archive.torn_append=false;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(archive.size()%sizeof(r)==0 && scratch[used-1].slot_utc==r.slot_utc);
+    const auto intact=archive.data;
+    // A valid but conflicting overlapping record is not silently accepted.
+    const size_t last=archive.size()-sizeof(r);
+    LearningTraceRecord conflict{};std::memcpy(&conflict,archive.data.data()+last,sizeof(r));
+    conflict.indoor_end_c+=1;conflict.seal();
+    std::memcpy(archive.data.data()+last,&conflict,sizeof(r));
+    const auto conflicting=archive.data;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(used<=learning_trace_capacity && archive.data==conflicting);
+    archive.data=intact;
+    archive.data[sizeof(r)+5]^=1;
+    const auto corrupt=archive.data;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(used<=learning_trace_capacity && archive.data==corrupt);
+    archive.data=intact;
+    // No disk reserve: locally verified merge remains usable without a write.
+    r.slot_utc+=900;r.revision_before++;r.revision_after++;r.seal();
+    CHECK(append_learning_trace(journal,r));
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,false));
+    CHECK(scratch[used-1].slot_utc==r.slot_utc && archive.data==intact);
+    // Signed migration seed: exact local overlap is mandatory; an existing
+    // archive cannot be replaced by even an otherwise valid bundle.
+    MemFile recovered;
+    CHECK(merge_learning_validation(recovered,journal,scratch.data(),scratch.size(),used,true,
+                                    intact.data(),intact.size()));
+    CHECK(used>learning_trace_capacity && recovered.size()==used*sizeof(r));
+    const auto recovered_bytes=recovered.data;
+    CHECK(merge_learning_validation(recovered,journal,scratch.data(),scratch.size(),used,true,
+                                    conflicting.data(),conflicting.size()));
+    CHECK(recovered.data==recovered_bytes);
+    MemFile wrong_seed;
+    CHECK(merge_learning_validation(wrong_seed,journal,scratch.data(),scratch.size(),used,true,
+                                    conflicting.data(),conflicting.size()));
+    CHECK(used<=learning_trace_capacity);
+    // Model reset/rollback without overlap: seed from a genuinely newer
+    // journal, never reuse records from the old model identity.
+    MemFile newer;
+    r.identity=43;r.revision_before=0;r.revision_after=1;r.slot_utc+=900;r.seal();
+    CHECK(append_learning_trace(newer,r));
+    CHECK(merge_learning_validation(archive,newer,scratch.data(),scratch.size(),used,true));
+    CHECK(used==1 && scratch[0].identity==43 && archive.size()==sizeof(r));
+}
 int main() {
+    durable_validation_archive();
     exact_learning_trace_is_bounded_and_repairs_torn_tail();
     ota_open_slot_restores_samples_without_bridging_reboot();
     room_temperature_history_preserves_the_source_change();

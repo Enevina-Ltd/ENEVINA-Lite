@@ -1,6 +1,8 @@
 #pragma once
 // Bounded, read-only replay evidence for the actual identifier input.
-// Little-endian binary schema; never used to restore/authorize control.
+// Little-endian binary schema. The owner task may reconstruct short
+// validation only from the local journal with matching checkpoint anchors.
+// The HTTP export remains read-only; there is no remote import path.
 // Exact doubles and pre-update coefficients, not rounded dashboard means.
 #include "cottage/building_identification.hpp"
 #include "cottage/history_persist.hpp"
@@ -77,6 +79,14 @@ static_assert(sizeof(double)==8 && offsetof(LearningTraceRecord,fingerprint)==29
               sizeof(LearningTraceRecord)==304,"trace schema layout");
 inline constexpr size_t learning_trace_capacity=192; // at most 48 h of quarter records
 inline constexpr size_t learning_trace_bytes=learning_trace_capacity*sizeof(LearningTraceRecord);
+// The public/rollback-compatible 48 h journal is unchanged. The optimizer
+// keeps a separate local validation archive for the existing 14-day evidence
+// lifetime. One extra daily batch permits compaction without aging evidence
+// earlier than the configured horizon.
+inline constexpr size_t learning_validation_capacity=14*96+96;
+inline constexpr size_t learning_validation_bytes=learning_validation_capacity*sizeof(LearningTraceRecord);
+inline constexpr size_t learning_validation_scratch_capacity=learning_validation_capacity+learning_trace_capacity;
+
 // Append one small record per closed slot. Atomic compaction retains the
 // valid prefix after a torn tail and bounded recent records at capacity.
 // Never overwrite an unknown schema or treat an I/O failure as absence.
@@ -112,17 +122,156 @@ inline bool append_learning_trace(FileBackend& file,const LearningTraceRecord& r
 }
 // Export only complete integrity-checked records. No interpolation or replay
 // across gaps. Caller owns the bounded PSRAM output.
-inline bool read_learning_trace(FileBackend& file,LearningTraceRecord* out,size_t cap,size_t& used) {
+inline bool read_learning_trace(FileBackend& file,LearningTraceRecord* out,size_t cap,size_t& used,
+                                bool strict=false,size_t file_capacity=learning_trace_capacity) {
     used=0;
     if(!file.exists())return true;
     const size_t bytes=file.size(),count=bytes/sizeof(LearningTraceRecord);
-    if(!out || bytes>learning_trace_bytes || count>cap)return false;
+    if(!out || !file_capacity || file_capacity>learning_validation_capacity ||
+       bytes>file_capacity*sizeof(LearningTraceRecord) || count>cap ||
+       (strict && bytes%sizeof(LearningTraceRecord)))return false;
     if(count && !file.read(0,out,count*sizeof(LearningTraceRecord)))return false;
     for(size_t i=0;i<count;++i) {
-        if(!out[i].valid())continue;
+        if(!out[i].valid()) {if(strict){used=0;return false;}continue;}
         if(used!=i)out[used]=out[i];
         ++used;
     }
     return used>0 || count==0;
+}
+
+// Archive maintenance is optional and entirely local. The current short
+// journal is the source of truth for new records. Only exact overlapping
+// records may join an older archive, or a gap with provably unchanged
+// revision/identity. A clock rollback, conflicting overlap, invalid file,
+// or I/O error cannot confer additional validation authority.
+inline bool merge_learning_validation(FileBackend& archive,FileBackend& recent,
+                                      LearningTraceRecord* out,size_t capacity,
+                                      size_t& used,bool allow_persist,
+                                      const uint8_t* signed_recovery=nullptr,size_t recovery_bytes=0) {
+    used=0;
+    if(!out || capacity<learning_validation_scratch_capacity)return false;
+    auto* tail=out+learning_validation_capacity;
+    size_t nr=0;
+    if(!read_learning_trace(recent,tail,learning_trace_capacity,nr,true) || !nr)return false;
+    const auto chronological=[](const LearningTraceRecord* rows,size_t n) {
+        for(size_t i=1;i<n;++i)if(rows[i].slot_utc<=rows[i-1].slot_utc)return false;
+        return true;
+    };
+    if(!chronological(tail,nr))return false;
+    const auto fallback=[&]() {
+        std::memmove(out,tail,nr*sizeof(*out));used=nr;return true;
+    };
+    const bool present=archive.exists();
+    size_t na=0;
+    bool replace=false;
+    // A torn final append must not permanently disable archival. Keep only
+    // complete checksum-valid records; unknown schema/interior corruption
+    // still fails closed, without overwriting the old file.
+    if(present) {
+        const size_t bytes=archive.size();
+        if(!bytes || bytes>learning_validation_bytes)return fallback();
+        na=bytes/sizeof(*out);
+        if(!na || !archive.read(0,out,na*sizeof(*out)))return fallback();
+        for(size_t i=0;i<na;++i)if(!out[i].valid())return fallback();
+        if(!chronological(out,na))return fallback();
+        replace=bytes%sizeof(*out)!=0;
+    }
+    // Optional recovery is compiled into an explicitly signed device
+    // migration image, never accepted over a runtime network endpoint.
+    // It may only initialize an absent archive. Require a substantial
+    // exact local overlap, one identity and an unbroken revision chain.
+    if(!present && signed_recovery && recovery_bytes &&
+       recovery_bytes<=learning_validation_bytes && recovery_bytes%sizeof(*out)==0) {
+        const size_t n=recovery_bytes/sizeof(*out);
+        std::memcpy(out,signed_recovery,recovery_bytes);
+        bool paired=n>=12 && chronological(out,n);
+        for(size_t i=0;paired && i<n;++i) {
+            paired=out[i].valid() && out[i].identity==tail[nr-1].identity &&
+                (!i || out[i-1].revision_after==out[i].revision_before);
+        }
+        size_t i=0,j=0,common=0,expected=0;
+        while(paired && i<n && j<nr) {
+            if(out[i].slot_utc<tail[j].slot_utc){++i;continue;}
+            if(out[i].slot_utc>tail[j].slot_utc){++j;continue;}
+            paired=std::memcmp(&out[i],&tail[j],sizeof(*out))==0;
+            ++common;++i;++j;
+        }
+        if(paired)for(size_t k=0;k<nr;++k)
+            if(tail[k].slot_utc>=out[0].slot_utc && tail[k].slot_utc<=out[n-1].slot_utc)++expected;
+        if(paired && common>=12 && common==expected &&
+           out[n-1].slot_utc<=tail[nr-1].slot_utc) {
+            // Last seed row must be an exact local row, not a future or
+            // unobserved endpoint. Replay additionally checks the current
+            // primary checkpoint, model epoch and latest revision.
+            bool endpoint=false;
+            for(size_t k=0;k<nr;++k)
+                if(tail[k].slot_utc==out[n-1].slot_utc &&
+                   std::memcmp(&tail[k],&out[n-1],sizeof(*out))==0)endpoint=true;
+            if(endpoint)na=n;
+        }
+    }
+    size_t first_new=0;
+    if(na) {
+        if(out[na-1].slot_utc>tail[nr-1].slot_utc)return fallback();
+        // Compare every available common timestamp, not just the join.
+        size_t i=0,j=0,common=0;
+        while(i<na && j<nr) {
+            if(out[i].slot_utc<tail[j].slot_utc){++i;continue;}
+            if(out[i].slot_utc>tail[j].slot_utc){++j;continue;}
+            if(std::memcmp(&out[i],&tail[j],sizeof(*out))!=0)return fallback();
+            ++common;++i;++j;
+        }
+        while(first_new<nr && tail[first_new].slot_utc<=out[na-1].slot_utc)++first_new;
+        // The archive must agree with the entire overlapping recent suffix;
+        // missing interior records are not silently bridged.
+        size_t expected=0;
+        for(size_t k=0;k<first_new;++k)if(tail[k].slot_utc>=out[0].slot_utc)++expected;
+        if(common!=expected)return fallback();
+        if(!common && (out[na-1].identity!=tail[0].identity ||
+           out[na-1].revision_after!=tail[0].revision_before)) {
+            // A fully newer journal after reset/rollback may seed a new
+            // archive; no older unpaired evidence enters that model.
+            if(first_new)return fallback();
+            na=0;replace=true;
+        }
+        if(first_new && (!na || tail[first_new-1].slot_utc!=out[na-1].slot_utc))return fallback();
+    }
+    const size_t added=nr-first_new;
+    // Keep at least the latest 14 days of records even during a normal
+    // daily compaction. Time/identity/revision gates in replay still apply.
+    size_t drop=0;
+    if(na+added>learning_validation_capacity)
+        drop=na+added-(learning_validation_capacity-96);
+    if(drop>na)return fallback();
+    if(drop)std::memmove(out,out+drop,(na-drop)*sizeof(*out));
+    const size_t retained=na-drop;
+    if(added)std::memcpy(out+retained,tail+first_new,added*sizeof(*out));
+    const size_t total=retained+added;
+    if(!total || total>learning_validation_capacity)return fallback();
+    // A transient read-only storage condition must not turn a successfully
+    // read, verified archive into unavailable evidence. The next local
+    // journal snapshot can repeat the synchronization without double count.
+    if(allow_persist && (added || !present || replace)) {
+        bool ok=true;
+        if(!present || drop || replace) {
+            ok=archive.replace_begin();
+            for(size_t k=0;ok && k<total;++k) {
+                const LearningTraceRecord internal=out[k];
+                ok=archive.replace_write(&internal,sizeof(internal));
+            }
+            if(ok)ok=archive.replace_commit();
+            if(!ok)archive.replace_abort();
+        } else {
+            for(size_t k=retained;ok && k<total;++k) {
+                const LearningTraceRecord internal=out[k];
+                ok=archive.append(&internal,sizeof(internal));
+            }
+        }
+        // Never rely on records that failed durable write in a future boot.
+        // This call may still use the verified current in-memory local inputs.
+        (void)ok;
+    }
+    used=total;
+    return true;
 }
 } // namespace enevina::cottage
