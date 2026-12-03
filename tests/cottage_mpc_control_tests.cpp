@@ -623,6 +623,45 @@ void test_short_horizon_economic_reference() {
     std::printf("Economic reference: %u feasible trajectories, optimum %.6f, MPC %.6f EUR\n",
                 feasible,best,r.cost_eur);
 }
+void test_short_fixed_search_recovers_pruned_trajectory() {
+    Parameters p{};
+    p.loss_kw_per_c=.02;p.thermal_mass_kwh_per_c=.12;
+    p.heat_kw_at_zero_c=1.38;p.minimum_heat_kw=1.38;p.cop_at_zero_c=1.1;
+    p.minimum_cop=1;p.maximum_cop=1.2;p.planning_min_c=11.5;p.maximum_indoor_c=15.3;
+    p.min_heat_minutes=p.min_off_minutes=15;p.identified_response=p.identified_electric=true;
+    p.start_effect_c=-.55;p.stop_effect_c=.535;p.electric_on_kw=1.2;p.switching_penalty_eur=0;
+    const State initial{12.3784541,false,60};
+    const std::array<Period,8> periods{{
+        {5.340467,.147163,.15,1,.409882,.157112},
+        {5.970779,.092343,.15,1,.218934,.118747},
+        {1.458251,.128046,.15,1,.368985,.019522},
+        {5.250258,.225613,.15,1,.066226,.110290},
+        {2.336597,.201609,.15,1,.550146,.058003},
+        {6.101115,.202304,.15,1,.205588,.228965},
+        {4.384649,.163084,.15,1,.583401,.725241},
+        {6.114825,.090994,.15,1,.218892,.823222}
+    }};
+    MpcRunControls controls{};
+    controls.terminal_min_c=12.689595;
+    const auto solve=[&]() {return optimize(p,initial,periods.data(),periods.size(),3*1024*1024,controls);};
+    CHECK(solve().status==MpcStatus::Infeasible);
+    controls.verify_short_fixed_feasibility=true;
+    const auto proof=solve();
+    CHECK(proof.status==MpcStatus::Ok && proof.count==periods.size() && proof.heat_16_c[0]);
+    State state=initial;
+    for(size_t i=0;i<proof.count;++i) {
+        CHECK(proof.heat_16_c[i]==(i==0));
+        state=advance(p,state,periods[i],proof.heat_16_c[i]).next;
+        CHECK(state.indoor_c>=p.planning_min_c+periods[i].lower_margin_c);
+        CHECK(state.indoor_c<=p.maximum_indoor_c-periods[i].upper_margin_c);
+    }
+    CHECK(state.indoor_c>=controls.terminal_min_c);
+    controls.permit_off=false;
+    CHECK(solve().status==MpcStatus::Infeasible);
+    controls.runtime_budget_ms=0;
+    CHECK(solve().status==MpcStatus::Timeout);
+}
+
 void test_equal_price_tie_keeps_existing_off_request() {
     Parameters p=closed_loop::true_cottage();
     p.planning_min_c=10.0;p.maximum_indoor_c=15.0;
@@ -952,6 +991,17 @@ void test_stable_off_coast() {
     const auto result=optimize_stable_off_coast(p,initial,d.data(),4,c,now0,12);
     CHECK(result.status==MpcStatus::Ok && result.count==4 && result.cost_eur==0 && result.electric_kwh==0);
     CHECK(result.final_c>=12 && result.starts==0);
+    // A verified OFF prefix can remain safe when the fourth quarter can
+    // no longer reach the terminal target. Use its own three-lead bounds.
+    auto short_periods=periods;
+    for(auto& period:short_periods)period.outdoor_c=1.5;
+    const State cooling{12.57,false,60};
+    const auto full_coast=optimize_stable_off_coast(p,cooling,short_periods.data(),4,c,now0,12);
+    CHECK(full_coast.status==MpcStatus::Infeasible);
+    const auto shorter=optimize_stable_off_coast(p,cooling,short_periods.data(),3,c,now0,12);
+    CHECK(shorter.status==MpcStatus::Ok && shorter.count==3 && shorter.final_c>=12);
+    for(size_t i=0;i<shorter.count;++i)CHECK(!shorter.heat_16_c[i]);
+
     State s=initial;
     for(unsigned i=0;i<4;++i) {
         CHECK(!result.heat_16_c[i] && !result.setpoint_c100[i]);
@@ -1016,6 +1066,14 @@ void test_stable_off_coast() {
     CHECK(mpc_comfort_band(12,in.plan.band,{},false,true));
     CHECK(arbitrate(in).source==ProposalSource::Mpc);
     CHECK(arbitrate(in).proposal.action==BootstrapAction::Hold);
+    in.plan.count=3;
+    CHECK(arbitrate(in).source==ProposalSource::Mpc);
+    CHECK(arbitrate(in).proposal.action==BootstrapAction::Hold);
+    in.plan.count=1;
+    CHECK(arbitrate(in).source!=ProposalSource::Mpc);
+    in.plan.count=3;in.stable_off_validated_slots=3;
+    CHECK(arbitrate(in).source!=ProposalSource::Mpc);
+    in.plan.count=4;in.stable_off_validated_slots=4;
     // OFF-only evidence must never validate an ordinary switching plan.
     auto unauthorized=in;unauthorized.plan.stable_off_conditioned=false;
     unauthorized.plan.first_heat=true;unauthorized.plan.first_setpoint_c=16;
@@ -1292,6 +1350,7 @@ int main() {
     test_planner();
     test_terminal_stock_value_is_bounded_and_not_billed();
     test_short_horizon_economic_reference();
+    test_short_fixed_search_recovers_pruned_trajectory();
     test_equal_price_tie_keeps_existing_off_request();
     test_timed_first_quarter_reference();
     test_timed_midea_dispatch_phases_and_receipt();

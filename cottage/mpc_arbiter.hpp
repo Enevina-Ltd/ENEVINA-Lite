@@ -23,7 +23,7 @@ enum class MpcFallback : uint8_t {
     SolverTimeout, PlanStale, PlanInputsChanged, BelowComfortFloor,
     AboveComfortCeiling, ResourceLimit, SyntheticModelOnly, ComfortLimitsInvalid, DefrostHold,
     LowTargetReached, LowTemperatureBand, MaintenanceElectricLearning, TimedActuationUnavailable,
-    PumpElectricLearning, PriceControlDominates
+    PumpElectricLearning, PriceControlDominates, NoFeasiblePlan
 };
 
 // Exact revisions of the forecast inputs used for this decision.
@@ -194,7 +194,8 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(p.stable_off_conditioned &&
        (!p.maintenance_storage || !p.low_temperature_cycle || p.variable_setpoints ||
         p.forced_off_recovery || p.initial_heat || p.first_heat || in.pump_heat ||
-        p.count!=4 || p.first_setpoint_c!=0 || p.initial_mode_minutes<slot_minutes ||
+        p.count<2 || p.count>4 || in.stable_off_validated_slots<4 ||
+        p.first_setpoint_c!=0 || p.initial_mode_minutes<slot_minutes ||
         p.within_first_quarter.minute))
         return MpcFallback::PlanInputsChanged;
     if(p.stable_off_conditioned && in.indoor_c<p.target_c)
@@ -428,6 +429,7 @@ inline const char* mpc_fallback_name(MpcFallback f) {
     case MpcFallback::PumpStateUnknown:return "PUMP_STATE_UNKNOWN";
     case MpcFallback::TemperatureStale:return "TEMPERATURE_STALE";
     case MpcFallback::SolverFailed:return "SOLVER_FAILED";
+    case MpcFallback::NoFeasiblePlan:return "NO_FEASIBLE_PLAN";
     case MpcFallback::SolverTimeout:return "SOLVER_TIMEOUT";
     case MpcFallback::PlanStale:return "PLAN_STALE";
     case MpcFallback::PlanInputsChanged:return "PLAN_INPUTS_CHANGED";

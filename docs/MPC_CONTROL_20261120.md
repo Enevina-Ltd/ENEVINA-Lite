@@ -524,20 +524,21 @@ indoor domain. The existing outdoor extrapolation limit applies, plus an
 extra conservative directional margin from the affine OFF response for
 weather outside the narrower OFF evidence range.
 
-Only after an infeasible strict four-quarter solve, the already-OFF
-maintenance controller may accept the independently certified zero
-incremental electricity trajectory, when the measured room is at/above
-target, OFF dwell is complete, the shared-meter electrical fit is valid,
-all prices are nonnegative, every predicted endpoint satisfies its own
-conditional robust band, and the final nominal room remains at/above
-target. The general switching envelope, any feasible strict plan, the
-heating/transition permissions and the Midea policy are unchanged. The
-alternative produces HOLD only, with the existing live state, forecast,
-model, freshness and owner-limit revocation gates. It cannot authorize
-a new HEAT or OFF command, invent heat savings or override a lower
-room temperature. The API identifies stable_off_conditioned; the FI/EN
-dashboard identifies the actual validation basis. Negative tariffs and
-unqualified evidence still use the ordinary controller.
+For short fixed-setpoint CN105 maintenance searches, a negative quantized
+result is checked against every admissible binary trajectory on up to eight
+quarters, under the same deadline, dwell, terminal and comfort constraints.
+The planner can re-solve shorter validated leads down to the existing
+dwell-derived minimum. A completed search with no admissible plan is
+reported as NO_FEASIBLE_PLAN and counted separately from solver failures.
+
+An already-OFF controller can use a shorter OFF trajectory when the strict
+search fails. It still needs the complete four-lead OFF certificate, a room
+at or above target, completed OFF dwell, a qualified shared-meter model and
+nonnegative prices. Each used lead must satisfy its own conditional robust
+band, and the final nominal room must reach the target. An accepted trajectory
+produces HOLD only. Its existing live state, forecast freshness, model revision
+and owner-limit revocation checks still apply. The stable_off_conditioned
+field identifies the actual validation basis.
 
 ### Durable short-horizon validation archive
 
