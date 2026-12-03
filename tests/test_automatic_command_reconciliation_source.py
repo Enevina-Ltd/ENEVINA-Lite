@@ -36,8 +36,8 @@ class CommandReconciliationWiring(unittest.TestCase):
     def test_learning_rejects_unresolved_dispatches(self):
         main=(FW/'src/main.cpp').read_text()
         self.assertIn('!state.command_unconfirmed',main)
-        self.assertIn('quiet_common_learning_request(slot.pump_start,view)',main)
-        self.assertIn('slot.pump_start=optimizer_pump_state',main)
+        self.assertIn('common_request_history.interval(slot.pump_start,view)',main)
+        self.assertIn('slot.pump_start=view;',main)
         for name in ('echonet','gree','daikin','wf_rac','midea'):
             with self.subTest(adapter=name):
                 s=(FW/'src'/f'cottage_{name}_service.cpp').read_text()
@@ -66,6 +66,11 @@ class CommandReconciliationWiring(unittest.TestCase):
         self.assertEqual(midea.count('reconciliation.observe('),1)
         self.assertIn('const bool reconciled=!action && reconciliation.observe(',midea)
         self.assertIn('!reconciled && fresh_locked(',midea)
+        self.assertIn('observed_request.observe(mode,sample.setpoint_c,sampled_ms,\n                        !reconciled && fresh_locked(',midea)
+        self.assertIn('learning_request.observe(mode,sample.setpoint_c,sampled_ms,',midea)
+        self.assertIn('(!action && recovered)',midea)
+        self.assertIn('read_continuity.invalidate();',midea)
+        self.assertIn('last_success.store(0);',midea)
         main=(FW/'src/main.cpp').read_text()
         room=main.split('static enevina::PumpRoomState cn105_room_state()',1)[1].split('void cottage_midea_automatic_cancel()',1)[0]
         self.assertEqual(main.count('cn105_reconciliation.observe('),1)

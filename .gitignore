@@ -27,3 +27,6 @@ firmware/cottage/include/cottage_ota_private.hpp
 **/*.key
 **/cottage_local_config.hpp
 **/cottage_ota_private.hpp
+
+# Device-specific signed local validation recovery bundle (never publish)
+**/cottage_learning_recovery_private.hpp

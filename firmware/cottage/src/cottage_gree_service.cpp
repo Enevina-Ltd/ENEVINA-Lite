@@ -1,4 +1,5 @@
 #ifndef COTTAGE_BENCH_MODE
+#include "cottage_request_receipt.hpp"
 #include "cottage_gree_service.hpp"
 #include "cottage/automatic_command_reconciliation.hpp"
 #include "cottage_air_service.hpp"
@@ -95,7 +96,7 @@ struct State {
     Job queued{};
     bool busy=false;
     bool write_active=false;
-    uint32_t write_generation=0;
+    uint32_t write_generation=0,confirmed_write_generation=0,request_continuity_generation=0;
     const char* result="not_tested";
     const char* draft_result="not_tested";
     uint32_t pilot_revision=0,pilot_endpoint=0;
@@ -127,6 +128,7 @@ bool same_request(const Reading& a,const Reading& b) {
 void publish_reading(const std::optional<Reading>& reading,const Link& link) {
     const uint32_t now=millis();
     const bool continuous=fresh(state.sample,state.revision);
+    if(!continuous || !reading)++state.request_continuity_generation;
     if(!reading || !continuous || !same_request(*reading,*state.sample.reading)) {
         ++state.request_generation;
         state.request_since_ms=now;
@@ -677,6 +679,8 @@ enevina::PumpRoomState cottage_gree_room_state() {
     out.request_generation=state.request_generation;
     out.command_unconfirmed=state.reconciliation.awaiting(cottage_control_authorization_generation());
     out.write_generation=state.write_generation;
+    out.confirmed_write_generation=state.confirmed_write_generation;
+    out.request_continuity_generation=state.request_continuity_generation;
     out.write_in_progress=state.write_active || state.queued.work==Work::Write;
     const auto now=millis();
     out.mode_minutes=static_cast<uint32_t>(now-state.mode_since_ms)/60000;
@@ -686,6 +690,7 @@ enevina::PumpRoomState cottage_gree_room_state() {
     xSemaphoreGive(guard);
     if(!fresh(s,revision))return out;
     out.source=PumpStateSource::DirectLan;
+    out.request_observed_ms=cottage_request_receipt_ms(s.received_ms);
     out.protocol=cipher==Cipher::Gcm?PumpRoomProtocol::GreeGcm:PumpRoomProtocol::GreeEcb;
     out.type=HeatPumpType::AirToAir;
     out.endpoint_generation=s.link.endpoint;
@@ -779,6 +784,7 @@ void cottage_gree_tick() {
             if(command.observed)publish_reading(command.reading,job.link);
             if(command.confirmed) {
                 state.confirmed={job.request.patch,command.confirmed_utc};
+                state.confirmed_write_generation=state.write_generation;
                 if(job.request.automatic) {
                     state.automatic_queued_utc=job.request.queued;
                     state.automatic_confirmed_utc=command.confirmed_utc;

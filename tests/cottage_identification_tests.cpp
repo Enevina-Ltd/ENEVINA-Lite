@@ -1,7 +1,9 @@
 // Building identification: parameter recovery, honest calibration states,
 // meter-scope rule, walk-forward validation, degradation and persistence.
 #include "cottage/building_identification.hpp"
+#include "cottage/learning_trace.hpp"
 #include "cottage/model_persistence.hpp"
+#include "cottage/mpc_planner.hpp"
 #include "cottage/cn105_gateway_request.hpp"
 #include "cottage/optimization_profile.hpp"
 #include "tests/cottage_closed_loop.hpp"
@@ -86,6 +88,455 @@ void test_last_observation_reason() {
     CHECK(id.report(o.slot_utc).last_observation==LearningObservation::OutsideDomain);
 }
 
+void test_stable_request_recovers_without_invented_transition() {
+    BuildingIdentifier id;
+    SlotObservation o{};
+    o.slot_utc=t_start;
+    o.indoor_start_c=12;o.indoor_end_c=11.95;o.outdoor_c=-2;
+    o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+    o.request_initial_stable=true;o.request_initial_heat=false;
+    CHECK(id.add(o)); // verified already-stable OFF, no prior RLS sample needed
+    CHECK(id.report(o.slot_utc).starts==0 && id.report(o.slot_utc).stops==0);
+    o.slot_utc+=1800; // missing slot: next observed interval is sufficient
+    CHECK(id.add(o));
+    o.slot_utc+=1800;
+    o.heat_requested=true;o.transition_before_fraction=0.25;
+    o.indoor_end_c=12.4;o.setpoint_c=16;
+    CHECK(id.add(o)); // stable OFF + independently bracketed HEAT
+    auto r=id.report(o.slot_utc);
+    CHECK(r.samples==3 && r.starts==1 && r.stops==0);
+    o.slot_utc+=900;o.transition_before_fraction=-1;
+    o.request_initial_heat=false; // inconsistent with quiet HEAT
+    CHECK(!id.add(o));
+    CHECK(id.report(o.slot_utc).last_observation==LearningObservation::InvalidTransition);
+    o.slot_utc+=1800;o.request_initial_stable=false;
+    CHECK(!id.add(o)); // unverified gap still rejected
+    CHECK(id.report(o.slot_utc).last_observation==LearningObservation::NeedPrevious);
+}
+
+void test_multiple_request_transitions() {
+    BuildingIdentifier id;
+    SlotObservation o{};
+    o.slot_utc=t_start;
+    o.indoor_start_c=12;o.indoor_end_c=11.95;o.outdoor_c=-2;
+    o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+    o.setpoint_c=16;
+    CHECK(!id.add(o)); // previous mode required by legacy RLS
+    o.slot_utc+=900;
+    o.indoor_end_c=12.1;
+    o.request_heat_fraction=0.5;
+    o.request_initial_heat=false;
+    o.request_starts=o.request_stops=1;
+    CHECK(id.add(o));
+    auto r=id.report(o.slot_utc);
+    CHECK(r.samples==1 && r.heating_slots==1 && r.starts==1 && r.stops==1);
+    CHECK(r.observation_counts_this_boot[static_cast<size_t>(LearningObservation::Accepted)]==1);
+    o.slot_utc+=900;
+    o.request_initial_heat=true; // does not match previous OFF
+    CHECK(!id.add(o));
+    r=id.report(o.slot_utc);
+    CHECK(r.observation_counts_this_boot[static_cast<size_t>(LearningObservation::InvalidTransition)]==1);
+    CHECK(r.samples==1);
+}
+
+void test_independent_horizon_validation() {
+    Sim sim;
+    BuildingIdentifier id;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    const auto base=id.report(sim.utc);
+    CHECK(base.state==CalibrationState::Calibrated);
+    for(const auto& h:base.horizons) {
+        CHECK(h.completed>0 && h.recent.count<=48);
+        CHECK(h.completed<=1152/h.slots);
+        CHECK((h.slots>1)==(h.overlapping_this_boot>0));
+        CHECK(h.recent.count==h.heating.count+h.cooling.count+h.mixed.count);
+        CHECK(h.recent.rms_c>=h.recent.mae_c-1e-10);
+        CHECK(h.recent.max_abs_c>=h.recent.rms_c-1e-10);
+        CHECK(h.recent.mae_c>=std::fabs(h.recent.bias_c)-1e-10);
+        CHECK(h.last_end_utc<=sim.utc);
+    }
+    // A gap interrupts long validation only; short completed windows survive.
+    auto missing=sim.step();missing.indoor_valid=false;id.add(missing);
+    const auto gap=id.report(sim.utc);
+    for(size_t i=0;i<gap.horizons.size();++i)
+        CHECK(gap.horizons[i].completed==base.horizons[i].completed);
+    for(int i=0;i<3;++i)id.add(sim.step());
+    const auto short_run=id.report(sim.utc);
+    CHECK(short_run.horizons[0].completed>gap.horizons[0].completed);
+    for(size_t i=1;i<short_run.horizons.size();++i)
+        CHECK(short_run.horizons[i].completed==gap.horizons[i].completed);
+    // Model compatibility: old blob format and legacy state are unchanged.
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> blob{};
+    size_t used=0;CHECK(id.save(1234,blob.data(),blob.size(),used));
+    BuildingIdentifier restored;
+    CHECK(restored.load(1234,blob.data(),used));
+    const auto r=restored.report(sim.utc);
+    CHECK(r.samples==short_run.samples && r.revision==short_run.revision);
+    for(const auto& h:r.horizons)CHECK(h.completed==0);
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    const auto crc=BuildingIdentifier::checkpoint_fingerprint(blob.data(),used);
+    size_t vused=0;
+    CHECK(id.save_validation(1234,crc,validation.data(),validation.size(),vused));
+    CHECK(!restored.load_validation(1234,crc^1,validation.data(),vused));
+    CHECK(!restored.load_validation(1235,crc,validation.data(),vused));
+    CHECK(restored.load_validation(1234,crc,validation.data(),vused));
+    const auto saved=restored.report(sim.utc);
+    for(size_t i=0;i<saved.horizons.size();++i) {
+        const auto& a=short_run.horizons[i];const auto& b=saved.horizons[i];
+        CHECK(a.completed==b.completed && a.recent.count==b.recent.count);
+        CHECK(a.last_end_utc==b.last_end_utc);
+        CHECK(b.overlapping_this_boot==0);
+        CHECK(a.recent.rms_c==b.recent.rms_c && a.recent.bias_c==b.recent.bias_c);
+    }
+    validation[vused/2]^=1;
+    CHECK(!restored.load_validation(1234,crc,validation.data(),vused));
+    CHECK(restored.report(sim.utc).horizons[0].completed==saved.horizons[0].completed);
+}
+
+void test_sparse_heating_validation_retention() {
+    Sim sim;
+    BuildingIdentifier id;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    // Four disjoint heating-containing intervals really occurred. Do not
+    // manufacture heat from the lifetime counters or the current OFF state.
+    auto before=id.report(sim.utc);
+    CHECK(before.horizons[0].heating.count+before.horizons[0].mixed.count>=4);
+    // Sustained mild weather/internal gains can eliminate heating for hours.
+    // 48 consecutive OFF endpoints used to erase every heating endpoint.
+    sim.always_off=true;
+    for(int i=0;i<64;++i) {
+        auto o=sim.step();
+        // Keep valid thermal-domain input instead of cooling the simulated
+        // building out of its operating range during the long OFF stretch.
+        o.indoor_start_c=11.6;o.indoor_end_c=11.6;o.outdoor_c=8.0;
+        id.add(o);
+    }
+    const auto after=id.report(sim.utc);
+    const auto& h=after.horizons[0];
+    CHECK(h.completed>=before.horizons[0].completed+48);
+    CHECK(h.recent.count<=48);
+    CHECK(h.heating.count+h.mixed.count>=4);
+    CHECK(h.cooling.count+h.mixed.count>=24);
+    CHECK(h.recent.count==h.heating.count+h.cooling.count+h.mixed.count);
+    // The existing checkpoint layout must accept the non-FIFO but still
+    // chronological disjoint evidence, without changing sample counts.
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> model{};
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    size_t n=0,v=0;
+    CHECK(id.save(42,model.data(),model.size(),n));
+    const auto fingerprint=BuildingIdentifier::checkpoint_fingerprint(model.data(),n);
+    CHECK(id.save_validation(42,fingerprint,validation.data(),validation.size(),v));
+    BuildingIdentifier restored;
+    CHECK(restored.load(42,model.data(),n));
+    CHECK(restored.load_validation(42,fingerprint,validation.data(),v));
+    const auto r=restored.report(sim.utc);
+    CHECK(r.samples==after.samples);
+    CHECK(r.horizons[0].heating.count==h.heating.count);
+    CHECK(r.horizons[0].mixed.count==h.mixed.count);
+    CHECK(r.horizons[0].recent.rms_c==h.recent.rms_c);
+    CHECK(r.horizons[0].recent.bias_c==h.recent.bias_c);
+    // Evidence from an earlier regime is never qualified after expiry.
+    CHECK(restored.report(sim.utc+CalibrationLimits::stale_validation_s+900)
+        .horizons[0].recent.count==0);
+    CHECK(qualify_horizon(r,sim.utc+CalibrationLimits::stale_validation_s+900).slots==0);
+}
+
+
+void test_sparse_local_prefit_journal_qualifies_without_double_count() {
+    Sim sim;
+    BuildingIdentifier trained;
+    for(int i=0;i<12*96;++i)trained.add(sim.step());
+    // Reproduce a valid old model whose horizon checkpoint has not yet
+    // accumulated long validation. No current learned parameters are reset.
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> blob{};
+    size_t n=0;CHECK(trained.save(42,blob.data(),blob.size(),n));
+    BuildingIdentifier id;CHECK(id.load(42,blob.data(),n));
+    std::vector<LearningTraceRecord> records;
+    const auto record=[&](SlotObservation o) {
+        LearningTraceRecord r{};r.identity=42;r.set_observation(o);
+        r.revision_before=id.revision();
+        int previous=-1;
+        id.replay_coefficients(r.thermal_before,r.electric_before,r.previous_slot_utc,previous);
+        r.set_previous_mode(previous);
+        id.add(o);
+        r.reason=static_cast<uint32_t>(id.last_observation());
+        r.revision_after=id.revision();r.seal();records.push_back(r);
+    };
+    // Two heat quarters at the end of three distinct primary hours.
+    // The alternate UTC lane separates the two actual quarters; the
+    // five/six heat-containing windows do not claim five/six cycles.
+    for(unsigned i=0;i<88;++i) {
+        const bool want=i==10 || i==11 || i==30 || i==31 || i==50 || i==51;
+        const Period d{8.0,0.12,sim.gain_kw,1.0};
+        SlotObservation o{};o.slot_utc=sim.utc;
+        o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+        o.indoor_start_c=sim.st.indoor_c;o.outdoor_c=d.outdoor_c;
+        o.heat_requested=want;o.setpoint_c=16;
+        o.request_initial_heat=sim.st.heat_requested;
+        o.request_initial_stable=want==sim.st.heat_requested && sim.st.minutes_in_mode>=15;
+        sim.st=advance(sim.truth,sim.st,d,want).next;
+        o.indoor_end_c=sim.st.indoor_c;
+        record(o);sim.utc+=900;
+    }
+    const auto before=id.report(sim.utc);
+    std::printf("sparse journal before: samples=%u quarter=%u/%u hour=%u/%u qualified=%u\n",
+        before.samples,before.horizons[0].recent.count,before.horizons[0].mixed.count+before.horizons[0].heating.count,
+        before.horizons[1].recent.count,before.horizons[1].mixed.count+before.horizons[1].heating.count,
+        qualify_horizon(before,sim.utc).slots);
+    CHECK(before.horizons[1].recent.count>=12);
+    CHECK(before.horizons[1].heating.count+before.horizons[1].mixed.count==3);
+    CHECK(qualify_horizon(before,sim.utc).slots<4);
+    CHECK(id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    const auto after=id.report(sim.utc);
+    std::printf("sparse journal after: hour=%u/%u phase=%u primary=%u all=%u rms=%.3f qualified=%u\n",
+        after.horizons[1].recent.count,after.horizons[1].mixed.count+after.horizons[1].heating.count,
+        after.short_trace[1].phase,after.short_trace[1].primary.count,
+        after.short_trace[1].all_replay.count,after.horizons[1].recent.rms_c,
+        qualify_horizon(after,sim.utc).slots);
+    CHECK(after.samples==before.samples && after.revision==before.revision);
+    CHECK(after.short_trace[1].selected);
+    CHECK(after.horizons[1].recent.count<=records.size()/4);
+    CHECK(after.horizons[1].heating.count+after.horizons[1].mixed.count>=4);
+    CHECK(qualify_horizon(after,sim.utc).slots>=4);
+    // Stable OFF windows are also disjoint by lead; every overlapping
+    // valid no-transition endpoint remains an error guard.
+    for(unsigned lead=1;lead<=4;++lead) {
+        const auto& e=after.stable_off[lead-1];
+        CHECK(e.independent.count>=12 && e.independent.count<=records.size()/lead);
+        CHECK(e.all.count>=e.independent.count);
+        CHECK(qualify_stable_off(after,sim.utc,lead,(e.indoor_min_c+e.indoor_max_c)/2).slots==lead);
+    }
+    // Primary and all overlapping errors are NOT counted as independent.
+    CHECK(after.short_trace[1].all_replay.count>=after.horizons[1].recent.count);
+    auto guarded=after;guarded.short_trace[1].all_replay.max_abs_c=1.6;
+    CHECK(qualify_horizon(guarded,sim.utc).slots<4);
+    guarded=after;guarded.short_trace[1].primary.bias_c=.26;
+    CHECK(qualify_horizon(guarded,sim.utc).slots<4);
+    CHECK(!id.refresh_short_trace(43,records.data(),records.size(),sim.utc));
+    CHECK(!id.report(sim.utc).short_trace[1].selected);
+    auto corrupt=records;corrupt.back().fingerprint^=1;
+    CHECK(!id.refresh_short_trace(42,corrupt.data(),corrupt.size(),sim.utc));
+    corrupt=records;corrupt.back().indoor_end_c+=.1;corrupt.back().seal();
+    CHECK(!id.refresh_short_trace(42,corrupt.data(),corrupt.size(),sim.utc));
+    CHECK(id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    CHECK(!qualify_horizon(id.report(sim.utc+3*3600),sim.utc+3*3600).slots);
+    // 60 hours of continuous, genuinely observed OFF operation. The old
+    // diagnostic journal cannot supply the prior mixed-hour lane, but
+    // the local archive must retain it without manufacturing heat samples.
+    for(unsigned i=0;i<240;++i) {
+        const Period d{11.0,0.12,sim.gain_kw,1.0};
+        SlotObservation o{};o.slot_utc=sim.utc;
+        o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+        o.indoor_start_c=sim.st.indoor_c;o.outdoor_c=d.outdoor_c;
+        o.heat_requested=false;o.setpoint_c=16;
+        o.request_initial_heat=sim.st.heat_requested;
+        o.request_initial_stable=!sim.st.heat_requested && sim.st.minutes_in_mode>=15;
+        sim.st=advance(sim.truth,sim.st,d,false).next;
+        o.indoor_end_c=sim.st.indoor_c;
+        record(o);sim.utc+=900;
+    }
+    const auto short_only=records.size()-learning_trace_capacity;
+    CHECK(id.refresh_short_trace(42,records.data()+short_only,learning_trace_capacity,sim.utc));
+    CHECK(qualify_horizon(id.report(sim.utc),sim.utc).slots<4);
+    CHECK(id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    auto long_report=id.report(sim.utc);
+    std::printf("60h sparse archive: records=%zu qualified=%u mixed=%u/%u fresh=%u\n",
+        records.size(),qualify_horizon(long_report,sim.utc).slots,
+        long_report.horizons[0].mixed.count,long_report.horizons[1].mixed.count,
+        long_report.short_trace[1].fresh_replay.count);
+    CHECK(qualify_horizon(long_report,sim.utc).slots>=4);
+    auto no_fresh=long_report;no_fresh.short_trace[1].fresh_replay={};
+    CHECK(qualify_horizon(no_fresh,sim.utc).slots<4);
+    auto bias=long_report;bias.short_trace[1].fresh_replay.bias_c=.26;
+    CHECK(qualify_horizon(bias,sim.utc).slots<4);
+    // Persist the original model and its paired v3 validation, restore
+    // them on a new identifier and replay the same local archive.
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> sidecar{};
+    size_t v=0;
+    CHECK(id.save(42,blob.data(),blob.size(),n));
+    const auto fp=BuildingIdentifier::checkpoint_fingerprint(blob.data(),n);
+    CHECK(id.save_validation(42,fp,sidecar.data(),sidecar.size(),v));
+    BuildingIdentifier restored;
+    CHECK(restored.load(42,blob.data(),n));
+    CHECK(restored.load_validation(42,fp,sidecar.data(),v));
+    CHECK(restored.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    CHECK(qualify_horizon(restored.report(sim.utc),sim.utc).slots>=4);
+    CHECK(restored.samples()==id.samples() && restored.revision()==id.revision());
+    // An updated model with no matching journal endpoint cannot reuse
+    // an older supplement. A reset must not resurrect its earlier evidence.
+    auto next=sim.step();id.add(next);
+    CHECK(!id.report(sim.utc).short_trace[1].selected);
+    CHECK(!id.report(sim.utc).stable_off[0].all.count);
+    id.reset();
+    CHECK(!id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    CHECK(!qualify_horizon(id.report(sim.utc),sim.utc).slots);
+}
+
+void test_stable_off_planner_retries_shorter_leads() {
+    Sim sim;
+    sim.gain_kw=0.17;
+    BuildingIdentifier trained;
+    trained.select_electric_meter(23,true);
+    CHECK(trained.note_baseload_regime(169));
+    for(unsigned i=0;i<12*96;++i) {
+        auto o=sim.step();
+        o.meter_incremental=true;
+        o.electric_kwh=std::max(0.0,o.electric_kwh-sim.truth.off_standby_kw*0.25);
+        trained.add(o);
+    }
+    CHECK(trained.report(sim.utc).state==CalibrationState::Calibrated);
+    // Restore the existing model without its separate validation checkpoint.
+    // The local journal then contains only new, stable OFF evidence.
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> blob{};
+    size_t n=0;
+    CHECK(trained.save(42,blob.data(),blob.size(),n));
+    BuildingIdentifier id;
+    CHECK(id.load(42,blob.data(),n));
+    constexpr double outdoor=8.0;
+    sim.st={13.0,false,60};
+    std::vector<LearningTraceRecord> records;
+    for(unsigned i=0;i<88;++i) {
+        SlotObservation o{};
+        o.slot_utc=sim.utc;
+        o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+        o.indoor_start_c=sim.st.indoor_c;
+        o.outdoor_c=outdoor;
+        o.setpoint_c=16;
+        o.request_initial_stable=true;
+        sim.st=advance(sim.truth,sim.st,{outdoor,0.12,sim.gain_kw,1.0},false).next;
+        o.indoor_end_c=sim.st.indoor_c;
+        LearningTraceRecord row{};
+        row.identity=42;
+        row.set_observation(o);
+        row.revision_before=id.revision();
+        int previous=-1;
+        id.replay_coefficients(row.thermal_before,row.electric_before,row.previous_slot_utc,previous);
+        row.set_previous_mode(previous);
+        id.add(o);
+        row.reason=static_cast<uint32_t>(id.last_observation());
+        row.revision_after=id.revision();
+        row.seal();
+        records.push_back(row);
+        sim.utc+=900;
+    }
+    CHECK(id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    const auto cal=id.report(sim.utc);
+    CHECK(qualify_horizon(cal,sim.utc).slots<4);
+    CHECK(cal.model.electric_trusted && cal.model.electric_incremental);
+    HorizonResult horizon{};
+    horizon.bridge.status=BridgeStatus::Ready;
+    horizon.bridge.first_utc=sim.utc;
+    horizon.bridge.count=horizon.price_slots=horizon.weather_slots=4;
+    for(size_t i=0;i<4;++i)horizon.bridge.periods[i]={outdoor,0.12,0,1.0};
+    PlannerInput input{};
+    input.now_utc=sim.utc;
+    input.identifier=&id;
+    input.horizon=&horizon;
+    input.pump_limits={16,26,0.5,true,true};
+    input.heating_allowed=input.low_temperature_cycle=input.maintenance_storage=true;
+    input.target_valid=input.temperature_fresh=input.pump_state_known=input.meter_incremental=true;
+    input.indoor_c=12.14;
+    input.target_c=12;
+    input.minutes_in_mode=60;
+    CHECK(qualify_stable_off_horizon(cal,sim.utc,input.indoor_c)==4);
+    const auto original_horizon=horizon;
+    const auto plan=plan_mpc(input,nullptr);
+    CHECK(plan.record.has_plan && plan.record.stable_off_conditioned);
+    CHECK(plan.record.count==3 && !plan.record.first_heat);
+    CHECK(plan.result.final_c>=input.target_c && plan.energy_kwh==0);
+    CHECK(horizon.limit==HorizonLimit::ModelValidation);
+    horizon=original_horizon;
+    input.min_slots=4;
+    const auto blocked=plan_mpc(input,nullptr);
+    CHECK(!blocked.record.has_plan && blocked.record.planning_fallback==MpcFallback::ModelValidating);
+}
+
+void test_midea_legacy_key_preserves_model_and_validation() {
+    Sim sim;
+    BuildingIdentifier previous;
+    for(int i=0;i<1152;++i)previous.add(sim.step());
+    const uint32_t stable=midea_model_identity(3,"123456789");
+    const uint32_t old=midea_model_identity(3,"123456789","192.0.2.10");
+    const uint32_t moved=midea_model_identity(3,"123456789","192.0.2.20");
+    CHECK(stable!=old && stable!=moved && old!=moved);
+    CHECK(midea_model_identity(2,"123456789")!=stable);
+    CHECK(midea_model_identity(3,"123456788")!=stable);
+    const auto legacy=model_store_identity(old,7);
+    const auto current=model_store_identity(stable,7);
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> blob{};
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    size_t used=0,vused=0;
+    CHECK(previous.save(legacy,blob.data(),blob.size(),used));
+    const auto fingerprint=BuildingIdentifier::checkpoint_fingerprint(blob.data(),used);
+    CHECK(previous.save_validation(legacy,fingerprint,validation.data(),validation.size(),vused));
+    BuildingIdentifier restored;
+    const auto decode=[&](uint32_t key){return restored.load(key,blob.data(),used);};
+    CHECK(restore_model_binding(current,model_store_identity(old,8),decode)==0);
+    CHECK(restore_model_binding(current,model_store_identity(moved,7),decode)==0);
+    CHECK(restore_model_binding(current,legacy,decode)==legacy);
+    CHECK(restored.load_validation(legacy,fingerprint,validation.data(),vused));
+    CHECK(restored.report(sim.utc).horizons[0].completed==previous.report(sim.utc).horizons[0].completed);
+    CHECK(restored.samples()==previous.samples());
+    CHECK(restored.save(current,blob.data(),blob.size(),used));
+    BuildingIdentifier rebooted;
+    const auto verify=[&](uint32_t key){return rebooted.load(key,blob.data(),used);};
+    CHECK(restore_model_binding(current,model_store_identity(moved,7),verify)==current);
+    CHECK(rebooted.samples()==previous.samples());
+}
+
+void test_validation_pairing_after_rejected_observation() {
+    // A rejected measurement can change sample time/validation state
+    // without advancing the model parameter revision. Do not revive the
+    // old validation sidecar from the alternate checkpoint slot.
+    Sim sim;
+    BuildingIdentifier id;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    const auto before=id.report(sim.utc);
+    CHECK(qualify_horizon(before,sim.utc).slots>0);
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> first{},second{};
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> old_evidence{},new_evidence{};
+    size_t n=0,m=0,v=0,w=0;
+    CHECK(id.save(42,first.data(),first.size(),n));
+    const auto f1=BuildingIdentifier::checkpoint_fingerprint(first.data(),n);
+    CHECK(id.save_validation(42,f1,old_evidence.data(),old_evidence.size(),v));
+    auto rejected=sim.step();
+    rejected.indoor_end_c=rejected.indoor_start_c+2.9;
+    CHECK(!id.add(rejected));
+    CHECK(id.revision()==before.revision);
+    CHECK(qualify_horizon(id.report(sim.utc),sim.utc).slots==0);
+    CHECK(id.save(42,second.data(),second.size(),m) && m==n);
+    const auto f2=BuildingIdentifier::checkpoint_fingerprint(second.data(),m);
+    CHECK(f1!=f2);
+    CHECK(id.save_validation(42,f2,new_evidence.data(),new_evidence.size(),w));
+    BuildingIdentifier restored;
+    CHECK(restored.load(42,second.data(),m));
+    CHECK(!restored.load_validation(42,f2,old_evidence.data(),v));
+    CHECK(qualify_horizon(restored.report(sim.utc),sim.utc).slots==0);
+    CHECK(restored.load_validation(42,f2,new_evidence.data(),w));
+    CHECK(restored.report(sim.utc).horizons[0].completed==id.report(sim.utc).horizons[0].completed);
+    CHECK(qualify_horizon(restored.report(sim.utc),sim.utc).slots==0);
+}
+
+void test_native_thermostat_outage_not_trained() {
+    BuildingIdentifier id;id.select_electric_meter(17,false);
+    Sim sim;sim.pump_meter=true;
+    for(int i=0;i<12*96;++i)id.add(sim.step());
+    const auto before=id.report(sim.utc);
+    CHECK(before.model.electric_samples>100);
+    auto o=sim.step();
+    o.heat_requested=true;o.setpoint_c=16;o.indoor_valid=false;
+    o.electric_kwh=.4;
+    CHECK(!id.add(o));
+    CHECK(id.report(sim.utc).model.electric_samples==before.model.electric_samples);
+    o.slot_utc+=900;o.indoor_valid=true;
+    o.indoor_start_c=15.6;o.indoor_end_c=15.7;
+    CHECK(!id.add(o));o.slot_utc+=900;CHECK(!id.add(o));
+    CHECK(id.report(o.slot_utc).model.electric_samples==before.model.electric_samples);
+    o.slot_utc+=900;o.indoor_start_c=12;o.indoor_end_c=12.2;
+    CHECK(!id.add(o));o.slot_utc+=900;id.add(o);
+    CHECK(id.report(o.slot_utc).model.electric_samples>before.model.electric_samples);
+}
+
 void test_defrost_slots_not_trained() {
     BuildingIdentifier id;
     SlotObservation o{};
@@ -165,6 +616,55 @@ void test_standard_gateway_can_calibrate_without_uart_extension_or_meter() {
     bool kwh=true;
     CHECK(id.build_parameters(sim.utc,band,false,1.0,model,kwh)==ModelBuildError::None);
     CHECK(!kwh && valid(model));
+}
+
+// Compare the previous blanket invalidation with the new bounded
+// transport-only recovery on the SAME independent room response. Every
+// slot has a single missed read; the real neighboring GETs are 120 s
+// apart. Do not invent a compressor or room measurement.
+void test_gateway_transport_misses_preserve_learning() {
+    Sim sim;
+    BuildingIdentifier recovered,old_policy;
+    CN105GatewayRequestHistory current,previous;
+    uint64_t ms=10000;
+    unsigned eligible=0,old_eligible=0;
+    for(int i=0;i<12*96;++i) {
+        auto o=sim.step();
+        CHECK(current.note(o.heat_requested,16,o.slot_utc,ms,1,1));
+        CHECK(previous.note(o.heat_requested,16,o.slot_utc,ms,1,1));
+        const auto start=current.snapshot(o.slot_utc,ms,1,1);
+        const auto old_start=previous.snapshot(o.slot_utc,ms,1,1);
+        for(unsigned minute=1;minute<=15;++minute) {
+            const auto t=o.slot_utc+minute*60;
+            const auto stamp=ms+minute*60000;
+            if(minute==6) {
+                current.missed_poll(t,stamp,1,1);
+                previous.invalidate();
+                CHECK(current.snapshot(t,stamp,1,1).source==enevina::PumpStateSource::None);
+            } else {
+                CHECK(current.note(o.heat_requested,16,t,stamp,1,1));
+                CHECK(previous.note(o.heat_requested,16,t,stamp,1,1));
+            }
+        }
+        o.heat_valid=cn105_learning_request(current,start,
+            current.snapshot(o.slot_utc+900,ms+900000,1,1),{}).valid;
+        o.electric_valid=false;o.meter_pump_only=false;
+        eligible+=o.heat_valid;
+        recovered.add(o);
+        o.heat_valid=cn105_learning_request(previous,old_start,
+            previous.snapshot(o.slot_utc+900,ms+900000,1,1),{}).valid;
+        old_eligible+=o.heat_valid;
+        old_policy.add(o);
+        ms+=900000;
+    }
+    const auto r=recovered.report(sim.utc);
+    const auto old=old_policy.report(sim.utc);
+    std::printf("Bounded missed-poll simulation: eligible=%u vs %u, accepted=%u vs %u, qualified=%u slots\n",
+        eligible,old_eligible,r.samples,old.samples,qualify_horizon(r,sim.utc).slots);
+    CHECK(eligible==12*96 && old_eligible==0);
+    CHECK(r.samples>1000 && old.samples==0);
+    CHECK(r.state==CalibrationState::Calibrated);
+    CHECK(qualify_horizon(r,sim.utc).slots>0);
 }
 
 // Independent minute-level plant, switches at irregular times, not at
@@ -306,6 +806,7 @@ void test_recovers_truth_and_calibrates() {
     Parameters p{};bool kwh=true;
     CHECK(id.build_parameters(sim.utc,band,false,1.0,p,kwh)==ModelBuildError::None);
     CHECK(!kwh && valid(p));
+    CHECK(p.switching_penalty_eur==0);
     State a{12.0,false,120},b=a;
     double worst=0;
     for(int k=0;k<32;++k) {
@@ -371,7 +872,8 @@ ResidentialRun residential_run(const Sim& sim,const BuildingIdentifier& id,
             const auto plan=plan_mpc(input,nullptr);
             ArbiterInput current{};current.pump_limits={16,26,0.5,true,true};
             current.now_utc=now;current.plan=plan.record;current.limits=limits;
-            current.calibrated=id.calibrated(now);
+            const auto rep=id.report(now);
+            current.validated_slots=qualify_horizon(rep,now).slots;current.model_revision=rep.revision;
             current.temperature_fresh=current.pump_state_known=true;
             current.pump_heat=state.heat_requested;current.pump_setpoint_c=setpoint;
             current.indoor_c=state.indoor_c;current.bootstrap=decision;
@@ -440,6 +942,11 @@ void test_residential_identification_and_planning() {
     CHECK(id.save(42,blob,sizeof(blob),used));
     BuildingIdentifier restored(true),legacy;
     CHECK(restored.load(42,blob,used) && restored.calibrated(sim.utc));
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> validation{};
+    const auto model_crc=BuildingIdentifier::checkpoint_fingerprint(blob,used);
+    size_t vused=0;
+    CHECK(id.save_validation(42,model_crc,validation.data(),validation.size(),vused));
+    CHECK(restored.load_validation(42,model_crc,validation.data(),vused));
     CHECK(!legacy.load(42,blob,used));
 
     HorizonResult forecast{};
@@ -464,7 +971,9 @@ void test_residential_identification_and_planning() {
     }
     ArbiterInput current{};current.pump_limits={16,26,0.5,true,true};
     current.now_utc=sim.utc;current.plan=plan.record;current.limits=input.limits;current.pump_limits=input.pump_limits;
-    current.calibrated=current.temperature_fresh=current.pump_state_known=current.pump_heat=true;
+    current.validated_slots=qualify_horizon(restored.report(sim.utc),sim.utc).slots;
+    current.model_revision=restored.report(sim.utc).revision;
+    current.temperature_fresh=current.pump_state_known=current.pump_heat=true;
     current.pump_setpoint_c=21;current.indoor_c=21;
     current.bootstrap.requested_room_c=21;
     CHECK(arbitrate(current).source==ProposalSource::Mpc);
@@ -541,6 +1050,7 @@ void test_meter_scope_rule() {
         Parameters p{};bool kwh=false;
         CHECK(id.build_parameters(sim.utc,band,true,1.0,p,kwh)==ModelBuildError::None);
         CHECK(kwh);
+        CHECK(p.switching_penalty_eur==0);
         // Meter confirmation withdrawn -> back to normalised units.
         CHECK(id.build_parameters(sim.utc,band,false,1.0,p,kwh)==ModelBuildError::None);
         CHECK(!kwh);
@@ -941,10 +1451,20 @@ int main() {
     test_transition_continuity();
     test_no_data_is_honest();
     test_last_observation_reason();
+    test_multiple_request_transitions();
+    test_stable_request_recovers_without_invented_transition();
+    test_independent_horizon_validation();
+    test_sparse_heating_validation_retention();
+    test_sparse_local_prefit_journal_qualifies_without_double_count();
+    test_stable_off_planner_retries_shorter_leads();
+    test_midea_legacy_key_preserves_model_and_validation();
+    test_validation_pairing_after_rejected_observation();
+    test_native_thermostat_outage_not_trained();
     test_defrost_slots_not_trained();
     test_comfort_band();
     test_recovers_truth_and_calibrates();
     test_standard_gateway_can_calibrate_without_uart_extension_or_meter();
+    test_gateway_transport_misses_preserve_learning();
     test_gateway_mid_slot_switches_can_calibrate();
     test_gateway_requests_without_physical_response_do_not_calibrate();
     test_residential_identification_and_planning();

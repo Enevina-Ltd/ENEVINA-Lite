@@ -112,6 +112,32 @@ const active={...learning,state:'ACTIVE',fallback:'NONE',source:'MPC',armed:true
     assert.ok(r.card.textContent.includes(language==='fi'?'ei normaalia oppimisnäytettä':'excluded from ordinary learning'));
     assert.ok(!r.card.textContent.includes('kWh ·'));
   }
+  for(const language of ['fi','en']){
+    const sample={...learning,calibration:{...learning.calibration,
+      observation_counts_this_boot:{ACCEPTED:20,REQUEST_INVALID:3},
+      validation_horizons:[{minutes:15,completed:20,aborted:0,
+        recent:{count:20,mae_c:.1,rms_c:.12,bias_c:.02,max_abs_c:.3},
+        heat_request:{count:5,rms_c:.15},off_request:{count:15,rms_c:.1}},
+        {minutes:60,completed:0,aborted:2,recent:{count:0,rms_c:null}}]}};
+    r=await run(sample,language);
+    assert.ok(r.card.textContent.includes(language==='fi'?'Riippumaton validointi horisonteittain':'Independent validation by horizon'));
+    assert.ok(r.card.textContent.includes(language==='fi'?'Hylkäyssyyt käynnistyksestä':'Rejected observations since boot'));
+    assert.ok(r.card.textContent.includes('15 min'));
+    assert.ok(r.card.textContent.includes('n=5'));
+  }
+  for(const language of ['fi','en']){
+    const recovery={...active,plan:{...active.plan,forced_off_recovery:true,fully_robust:false,
+      recovery_robust_deficit_c:0.6,first_heat:false,slots:[{...slots[0],heat:false},...slots.slice(1)]}};
+    r=await run(recovery,language);
+    assert.ok(r.card.textContent.includes(language==='fi'?'Lepoajan palautumissuunnitelma':'Dwell recovery'));
+    assert.ok(r.card.textContent.includes(language==='fi'?'epävarmuusvara ei täyty':'robust margin is not met'));
+    r=await run({...recovery,plan:{...recovery.plan,valid:false,slots:[]}},language);
+    assert.ok(!r.card.textContent.includes(language==='fi'?'Lepoajan palautumissuunnitelma':'Dwell recovery'));
+  }
+  for(const language of ['fi','en']){
+    r=await run({...active,plan:{...active.plan,stable_off_conditioned:true}},language);
+    assert.ok(r.card.textContent.includes(language==='fi'?'Validoitu OFF-jakso':'Validated OFF coast'));
+  }
   // Learning, English.
   r=await run(learning,'en');
   text=r.card.textContent;

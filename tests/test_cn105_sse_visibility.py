@@ -34,7 +34,9 @@ class Cn105SseVisibilityTests(unittest.TestCase):
             self.assertIn(f'"{k}"',status)
         self.assertIn('"SSE_SNAPSHOT_UART_UNVERIFIED"',status)
         self.assertIn("valid_cn105(cp,now)",status)
-        self.assertRegex(status,r'if\(valid_cn105\(cp,now\)\).*?\{')
+        self.assertIn("const bool valid=valid_cn105(cp,now);",status)
+        self.assertIn('if(adapter_request_fresh && pump_evidence.source_time_verified && request.compressor_hz)',status)
+        self.assertIn('cJSON_AddNumberToObject(root,"pump_indoor_c",request.indoor_c);',status)
 
     def test_dashboard_labels_observed_values_and_age(self):
         self.assertIn("Mitsubishi CN105 · vastaanotettu data", PREMIUM)

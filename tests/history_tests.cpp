@@ -1,6 +1,7 @@
 // History ring, recorder, range queries and flash persistence (torn writes,
 // corruption, compaction, wear bounds). Memory-backed files stand in for LittleFS.
 #include "cottage/history_persist.hpp"
+#include "cottage/learning_trace.hpp"
 #include "cottage/ota_history_policy.hpp"
 #include "cottage/history_query.hpp"
 #include "forecast/met_norway.hpp"      // strict JSON validator for the output
@@ -885,7 +886,157 @@ static void room_temperature_history_preserves_the_source_change() {
     CHECK(store.get(T0/900+1)->indoor_c100==2200);
 }
 
+static void ota_open_slot_restores_samples_without_bridging_reboot() {
+    HistoryStore store;EventLog events;HistoryRecorder before;
+    before.observe(meter_reading(T0+10,1000,1),store,events);
+    before.observe(meter_reading(T0+70,1000,1),store,events);
+    HistoryOpenSlot state{};before.snapshot_open(state);
+    CHECK(store.empty());
+    HistoryRecorder after;
+    CHECK(after.restore_open(state,store));
+    // Replay from the old meter must not be counted again.
+    auto old=meter_reading(T0+100,1000,1);old.power_sample_utc=T0+70;
+    after.observe(old,store,events);
+    after.observe(meter_reading(T0+150,1000,1),store,events);
+    after.observe(meter_reading(T0+210,1000,1),store,events);
+    CHECK(after.observe(sample(T0+901),store,events));
+    const auto* r=store.get(T0/900);
+    CHECK(r&&r->power_w==1000&&history_power_coverage_minutes(r->flags)==2);
+    HistoryRecorder stale;
+    CHECK(!stale.restore_open(state,store));
+    HistoryStore empty;HistoryRecorder bad;
+    state.counts[0]=state.samples+1;
+    CHECK(!bad.restore_open(state,empty));
+}
+
+static void exact_learning_trace_is_bounded_and_repairs_torn_tail() {
+    MemFile file;LearningTraceRecord record{};
+    SlotObservation o{};
+    o.slot_utc=1800000000;o.indoor_start_c=12.123456789;o.indoor_end_c=11.987654321;
+    o.indoor_valid=o.outdoor_valid=o.heat_valid=o.request_initial_stable=true;
+    o.outdoor_c=-2.345678901;o.request_initial_heat=false;o.heat_requested=true;
+    o.transition_before_fraction=.00054321;o.request_timing_uncertainty_fraction=.003;
+    o.electric_valid=o.meter_incremental=true;o.electric_kwh=.07890123456;o.setpoint_c=16;
+    record.set_observation(o);record.identity=42;record.revision_before=10;record.revision_after=11;
+    record.reason=static_cast<uint32_t>(LearningObservation::Accepted);
+    record.set_previous_mode(0);record.thermal_before[0]=.987654321;record.seal();
+    CHECK(record.valid());
+    const auto decoded=record.observation();
+    CHECK(decoded.indoor_start_c==o.indoor_start_c && decoded.electric_kwh==o.electric_kwh &&
+          decoded.transition_before_fraction==o.transition_before_fraction &&
+          decoded.request_initial_stable && decoded.heat_requested && decoded.meter_incremental);
+    CHECK(append_learning_trace(file,record));
+    file.torn_append=true;record.slot_utc+=900;record.seal();
+    CHECK(!append_learning_trace(file,record));
+    file.torn_append=false;file.fail_replace=true;
+    const auto torn=file.data;CHECK(!append_learning_trace(file,record)&&file.data==torn);
+    file.fail_replace=false;CHECK(append_learning_trace(file,record));
+    for(unsigned i=0;i<learning_trace_capacity+20;++i) {
+        record.slot_utc+=900;record.seal();
+        CHECK(append_learning_trace(file,record));
+        CHECK(file.size()<=learning_trace_bytes);
+    }
+    std::vector<LearningTraceRecord> recovered(learning_trace_capacity);
+    size_t n=0;CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
+    CHECK(n>learning_trace_capacity-16 && n<=learning_trace_capacity);
+    CHECK(recovered[n-1].slot_utc==record.slot_utc && recovered[n-1].thermal_before[0]==record.thermal_before[0]);
+    CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n,true));
+    file.data.push_back(0);
+    CHECK(!read_learning_trace(file,recovered.data(),recovered.size(),n,true) && n==0);
+    file.data.pop_back();
+    file.data.back()^=1;
+    CHECK(!read_learning_trace(file,recovered.data(),recovered.size(),n,true) && n==0);
+    CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
+    CHECK(recovered[n-1].slot_utc==record.slot_utc-900);
+    // A corrupted interior record must not hide newer intact evidence.
+    const auto before=n;
+    file.data[sizeof(record)+sizeof(record)/2]^=1;
+    CHECK(read_learning_trace(file,recovered.data(),recovered.size(),n));
+    CHECK(n+1==before && recovered[n-1].slot_utc==record.slot_utc-900);
+}
+static void durable_validation_archive() {
+    MemFile journal,archive;
+    std::vector<LearningTraceRecord> scratch(learning_validation_scratch_capacity);
+    size_t used=0;
+    LearningTraceRecord r{};r.identity=42;
+    r.slot_utc=1800000000;
+    r.reason=uint32_t(LearningObservation::Accepted);
+    // Exact observed records remain independent across repeated snapshots,
+    // compaction and simulated restart. The 48h export stays bounded.
+    for(unsigned i=0;i<learning_validation_capacity+100;++i) {
+        r.slot_utc=1800000000+900LL*i;
+        r.revision_before=i;r.revision_after=i+1;r.seal();
+        CHECK(append_learning_trace(journal,r));
+        CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+        CHECK(used<=learning_validation_capacity && used>0);
+        CHECK(scratch[used-1].slot_utc==r.slot_utc);
+        CHECK(scratch[used-1].valid());
+        if(i>=learning_validation_capacity)CHECK(used>=14*96);
+        CHECK(journal.size()<=learning_trace_bytes);
+    }
+    const auto bytes=archive.data;
+    const auto count=used;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(used==count && archive.data==bytes);
+    for(size_t i=1;i<used;++i) {
+        CHECK(scratch[i].slot_utc==scratch[i-1].slot_utc+900);
+        CHECK(scratch[i].revision_before==scratch[i-1].revision_after);
+    }
+    // A cut in the append cannot invent or duplicate evidence.
+    r.slot_utc+=900;r.revision_before++;r.revision_after++;r.seal();
+    CHECK(append_learning_trace(journal,r));
+    archive.torn_append=true;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(archive.size()%sizeof(r)!=0 && scratch[used-1].slot_utc==r.slot_utc);
+    archive.torn_append=false;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(archive.size()%sizeof(r)==0 && scratch[used-1].slot_utc==r.slot_utc);
+    const auto intact=archive.data;
+    // A valid but conflicting overlapping record is not silently accepted.
+    const size_t last=archive.size()-sizeof(r);
+    LearningTraceRecord conflict{};std::memcpy(&conflict,archive.data.data()+last,sizeof(r));
+    conflict.indoor_end_c+=1;conflict.seal();
+    std::memcpy(archive.data.data()+last,&conflict,sizeof(r));
+    const auto conflicting=archive.data;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(used<=learning_trace_capacity && archive.data==conflicting);
+    archive.data=intact;
+    archive.data[sizeof(r)+5]^=1;
+    const auto corrupt=archive.data;
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,true));
+    CHECK(used<=learning_trace_capacity && archive.data==corrupt);
+    archive.data=intact;
+    // No disk reserve: locally verified merge remains usable without a write.
+    r.slot_utc+=900;r.revision_before++;r.revision_after++;r.seal();
+    CHECK(append_learning_trace(journal,r));
+    CHECK(merge_learning_validation(archive,journal,scratch.data(),scratch.size(),used,false));
+    CHECK(scratch[used-1].slot_utc==r.slot_utc && archive.data==intact);
+    // Signed migration seed: exact local overlap is mandatory; an existing
+    // archive cannot be replaced by even an otherwise valid bundle.
+    MemFile recovered;
+    CHECK(merge_learning_validation(recovered,journal,scratch.data(),scratch.size(),used,true,
+                                    intact.data(),intact.size()));
+    CHECK(used>learning_trace_capacity && recovered.size()==used*sizeof(r));
+    const auto recovered_bytes=recovered.data;
+    CHECK(merge_learning_validation(recovered,journal,scratch.data(),scratch.size(),used,true,
+                                    conflicting.data(),conflicting.size()));
+    CHECK(recovered.data==recovered_bytes);
+    MemFile wrong_seed;
+    CHECK(merge_learning_validation(wrong_seed,journal,scratch.data(),scratch.size(),used,true,
+                                    conflicting.data(),conflicting.size()));
+    CHECK(used<=learning_trace_capacity);
+    // Model reset/rollback without overlap: seed from a genuinely newer
+    // journal, never reuse records from the old model identity.
+    MemFile newer;
+    r.identity=43;r.revision_before=0;r.revision_after=1;r.slot_utc+=900;r.seal();
+    CHECK(append_learning_trace(newer,r));
+    CHECK(merge_learning_validation(archive,newer,scratch.data(),scratch.size(),used,true));
+    CHECK(used==1 && scratch[0].identity==43 && archive.size()==sizeof(r));
+}
 int main() {
+    durable_validation_archive();
+    exact_learning_trace_is_bounded_and_repairs_torn_tail();
+    ota_open_slot_restores_samples_without_bridging_reboot();
     room_temperature_history_preserves_the_source_change();
     legacy_event_log_migration_preserves_old_entries();
     mount_failure_never_formats_nonblank_partition();

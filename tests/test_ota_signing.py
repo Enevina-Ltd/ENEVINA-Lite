@@ -145,8 +145,9 @@ class SignedPullReleaseCapabilityTests(unittest.TestCase):
         generator=(root/"tools/cottage_ota_generate_header.py").read_text()
         cpp=(root/"firmware/cottage/src/cottage_secure_ota.cpp").read_text()
         self.assertIn('COTTAGE_OTA_CHANNEL_MARKER',generator)
-        self.assertIn('static const volatile char signed_channel_marker[]',cpp)
-        self.assertIn("signed_channel_marker[0]=='E'",cpp)
+        self.assertIn('static const char signed_channel_marker[] __attribute__((used,aligned(4),section(".rodata.enevina_ota")))',cpp)
+        self.assertIn("const volatile char* channel=signed_channel_marker;",cpp)
+        self.assertIn("channel[0]=='E'",cpp)
 
     def test_real_publisher_accepts_matching_channel_and_refuses_wrong_channel(self):
         from unittest.mock import patch
@@ -206,7 +207,9 @@ class SignedPullReleaseCapabilityTests(unittest.TestCase):
         self.assertIn("const bool healthy=cottage_ota_configured() &&",source)
         cpp=(root/"firmware/cottage/src/cottage_secure_ota.cpp").read_text()
         self.assertIn('ENEVINA_C24_SIGNED_PULL_OTA_CAPABLE_V1',cpp)
-        self.assertIn("signed_pull_marker[0]=='E'",cpp)
+        self.assertIn("const volatile char* pull=signed_pull_marker;",cpp)
+        self.assertIn("pull[0]=='E'",cpp)
+        self.assertIn('section(".rodata.enevina_ota")',cpp)
 
 class ArduinoRollbackSourceGuardTests(unittest.TestCase):
     def test_arduino_early_confirmation_must_be_overridden(self):

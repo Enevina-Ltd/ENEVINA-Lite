@@ -28,6 +28,7 @@ struct Config {char host[16]{};char device_id[22]{};char token_hex[129]{};char k
 struct PairingJob { Config candidate{};uint32_t id=0,revision=0,link=0,endpoint=0,started=0,received=0;State sample{};bool pending=false,succeeded=false,recovering=false;const char* code="not_tested";};
 PairingJob pairing;
 Config saved;
+uint32_t legacy_calibration_identity=77;
 struct {bool enabled=false;} pilot;
 bool configured=true,control_busy=false,config_updating=false,selected=true;
 int mutex=0;
@@ -44,6 +45,8 @@ int pending_patch=0,confirmed_command=0;
 struct {void reset(uint32_t){}} midea_mode_history;
 State observed;
 uint32_t observed_wifi_generation=0,observed_endpoint_generation=0;
+uint64_t observed_receipt_ms=0;
+struct {unsigned invalidations=0; void invalidate(){++invalidations;}} read_continuity;
 uint32_t tick=100,link=1,endpoint=1;
 uint32_t millis(){return tick;}
 uint32_t cottage_wifi_link_generation(){return link;}
@@ -77,6 +80,7 @@ void setup(bool recovery=false){
  pairing.candidate=saved;strcpy(pairing.candidate.host,"10.0.0.3");
  reads=persists=cancels=0;response=ReadStatus::Ok;lease_held=true;persist_ok=true;change_link=false;
  pilot.enabled=recovery;
+ observed_receipt_ms=100;read_continuity.invalidations=0;legacy_calibration_identity=77;
 }
 int main(){
  setup();response=ReadStatus::AuthenticationFailed;
@@ -96,6 +100,9 @@ int main(){
  setup(true);prior=revision.load();
  assert(process_pairing());assert(persists==1 && pilot.enabled && cancels==0);
  assert(revision.load()==prior && string(saved.host)=="10.0.0.3" && last_success.load()==0);
+ assert(observed_receipt_ms==0 && read_continuity.invalidations==1 && legacy_calibration_identity==77);
+ setup();pilot.enabled=true;
+ assert(process_pairing());assert(persists==0 && !pairing.succeeded);
  setup(true);strcpy(pairing.candidate.device_id,"456");
  assert(process_pairing());assert(persists==0 && string(saved.host)=="10.0.0.2");
 }
@@ -119,6 +126,9 @@ class MideaPairingWorker(unittest.TestCase):
         self.assertIn("site_confirm_pump",confirmation)
         self.assertIn("pilot={}",confirmation)
         self.assertIn("pending_patch={}",confirmation)
+        self.assertIn("pilot.enabled",route)
+        self.assertIn("!pilot.enabled",confirmation)
+        self.assertIn("read_continuity.invalidate()",confirmation)
     def test_recovery_requires_same_unambiguous_identity(self):
         recovery=SERVICE.split("void cottage_midea_recovery_tick()",1)[1]
         for item in ("hit.id!=device_id","hit.protocol!=saved.protocol","hit.conflicted","discovery_job.truncated()","revision.load()==scan_revision","rediscovery_needed(last_result.load())"):

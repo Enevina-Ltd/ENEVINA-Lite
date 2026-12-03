@@ -213,11 +213,22 @@ public:
                 proposal=mpc_proposal(id,i,now,t_meas,sensor_ok,weather_ok,prices_ok,
                                       st,since_change,boot,m);
             }
+            if(!sensor_ok && kind!=Kind::Mpc) {
+                ArbiterInput fallback{};
+                fallback.temperature_fresh=false;fallback.native_fallback_allowed=true;
+                fallback.native_fallback_target_c=s_.target_c;
+                fallback.pump_state_known=true;fallback.pump_gateway_request=true;
+                fallback.pump_heat=st.heat_requested;fallback.pump_limits=bi.heating;
+                fallback.bootstrap=proposal;
+                proposal=arbitrate(fallback).proposal;
+            }
             bool want=st.heat_requested;
             if(proposal.action==BootstrapAction::HeatSetpoint) want=true;
             else if(proposal.action==BootstrapAction::Off) want=false;
             // Owner rule: >= 30 min between HEAT<->OFF changes.
-            if(want!=st.heat_requested && since_change<30) want=st.heat_requested;
+            const unsigned dwell=native_thermostat_fallback(proposal)?
+                cn105_low_temperature_dwell_minutes:30;
+            if(want!=st.heat_requested && since_change<dwell) want=st.heat_requested;
             const bool started=want && !st.heat_requested;
             // --- plant step (truth) ---
             const double solar=s_.solar_peak_kw*std::max(0.0,
@@ -321,7 +332,9 @@ private:
         pi.minutes_in_mode=since_change;
         pi.horizon=(prices.empty()||weather.size()<2)?nullptr:&hz;
         pi.controls.runtime_budget_ms=60000;
-        const bool calibrated=id.calibrated(now);
+        const auto rep=id.report(now);
+        const auto qualification=qualify_horizon(rep,now);
+        const bool calibrated=qualification.slots>=mpc_min_horizon_slots;
         PlannerOutput po{};
         double ms=0;
         if(calibrated) {
@@ -343,12 +356,13 @@ private:
         }
         ArbiterInput ai{};ai.pump_limits={16,26,0.5,true,true};
         ai.now_utc=now;ai.temperature_fresh=sensor_ok;ai.indoor_c=t_meas;
-        const auto rep=id.report(now);
-        ai.calibrated=rep.state==CalibrationState::Calibrated;
+        ai.validated_slots=qualification.slots;ai.model_revision=rep.revision;
         ai.calibration=rep.state;
         ai.plan=po.record;
         ai.pump_state_known=true;ai.pump_heat=st.heat_requested;
         ai.bootstrap=boot;
+        ai.native_fallback_allowed=true;ai.native_fallback_target_c=s_.target_c;
+        ai.pump_gateway_request=!sensor_ok;
         if(!calibrated) ai.plan.has_plan=false;
         const ArbiterOutput out=arbitrate(ai);
         if(out.source==ProposalSource::Mpc) {

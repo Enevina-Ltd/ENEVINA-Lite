@@ -20,8 +20,11 @@
 #include <new>
 #include <cJSON.h>
 #include "cottage_midea_service.hpp"
+#include "cottage_request_receipt.hpp"
+#include "cottage/model_persistence.hpp"
 #include "cottage/automatic_command_reconciliation.hpp"
 #include "cottage/mode_timing.hpp"
+#include "cottage/midea_read_continuity.hpp"
 #include <esp_timer.h>
 #include "cottage_midea.hpp"
 #include "cottage_air_service.hpp"
@@ -76,7 +79,7 @@ std::atomic<bool> polling{false};
 std::atomic<TaskHandle_t> poll_task{nullptr};
 std::atomic<bool> control_pending{false};
 bool control_busy=false; // guarded by mutex
-uint32_t write_generation=0; // guarded by mutex
+uint32_t write_generation=0,confirmed_write_generation=0,request_continuity_generation=0; // guarded by mutex
 std::atomic<bool> config_updating{false}; // held through NVS persistence
 // One bounded, read-only enrollment job, owned by the existing LAN worker.
 // The previously verified configuration stays intact until the new read succeeds.
@@ -116,6 +119,9 @@ bool pending_is_automatic=false;
 MitsubishiModeHistory midea_mode_history{};
 enevina::cottage::AutomaticCommandReconciliation reconciliation{};
 enevina::cottage::ObservedHeatingRequest observed_request{};
+enevina::cottage::ObservedHeatingRequest learning_request{};
+enevina::cottage::MideaReadContinuity read_continuity{}; // guarded by mutex
+uint32_t clean_read_misses=0,read_continuity_recoveries=0,budget_read_deferrals=0;
 uint32_t automatic_confirmation_generation=0;
 int64_t automatic_confirmed_utc=0,automatic_queued_utc=0;
 std::atomic<int64_t> control_sent_utc{0};
@@ -131,6 +137,7 @@ std::atomic<int64_t> control_success{0};
 std::atomic<int64_t> control_queued_utc{0};
 enevina::midea::State observed{};
 uint32_t observed_wifi_generation=0,observed_endpoint_generation=0;
+uint64_t observed_receipt_ms=0;
 bool configured=false;
 bool is_midea_selected() {
     const auto s=site_settings_snapshot();
@@ -438,16 +445,22 @@ enevina::PumpRoomState room_state_locked(int64_t now) {
     // The completed paired LAN exchange is fresh. The module did not report
     // a pump-origin timestamp for the underlying sensor measurements.
     out.evidence.received_utc=last_success.load();
+    out.request_observed_ms=observed_receipt_ms;
     out.mode=!observed.power?PumpRoomMode::Off:
         observed.mode==4?PumpRoomMode::Heat:PumpRoomMode::Other;
     out.setpoint_c=observed.setpoint_c;
     out.request_generation=observed_request.generation();
     out.command_unconfirmed=reconciliation.awaiting(cottage_control_authorization_generation());
     out.write_generation=write_generation;
+    out.confirmed_write_generation=confirmed_write_generation;
+    out.request_continuity_generation=request_continuity_generation;
     out.write_in_progress=control_busy || control_pending.load();
     const uint64_t monotonic_ms=static_cast<uint64_t>(esp_timer_get_time()/1000);
     out.mode_minutes=observed_request.mode_minutes(monotonic_ms);
     out.request_minutes=observed_request.request_minutes(monotonic_ms);
+    out.learning_request_valid=true;
+    out.learning_request_generation=learning_request.generation();
+    out.learning_request_minutes=learning_request.request_minutes(monotonic_ms);
     if(automatic_confirmation_generation==out.request_generation) {
         out.automatic_confirmed_utc=automatic_confirmed_utc;
         out.automatic_queued_utc=automatic_queued_utc;
@@ -594,7 +607,9 @@ void send_status(WebServer& web) {
     uint8_t selected_protocol=3;
     int64_t last=0,attempted=0,requested_utc=0,sent_utc=0,confirmed_utc=0;
     int status=-1,write_status=-1;
-    uint32_t sample_link=0,sample_endpoint=0;
+    uint32_t sample_link=0,sample_endpoint=0,request_generation=0,request_minutes=0;
+    uint32_t read_misses=0,read_recoveries=0,read_deferrals=0;
+    uint32_t learning_generation=0,learning_minutes=0;
     double pilot_min=0,pilot_max=0;
     enevina::midea::ControlPatch requested{};
     ConfirmedCommand confirmed{};
@@ -615,6 +630,11 @@ void send_status(WebServer& web) {
     requested_utc=control_queued_utc.load();sent_utc=control_sent_utc.load();
     confirmed_utc=control_success.load();write_status=control_result.load();
     sample_link=observed_wifi_generation;sample_endpoint=observed_endpoint_generation;
+    request_generation=observed_request.generation();
+    request_minutes=observed_request.request_minutes(static_cast<uint64_t>(esp_timer_get_time()/1000));
+    read_misses=clean_read_misses;read_recoveries=read_continuity_recoveries;read_deferrals=budget_read_deferrals;
+    learning_generation=learning_request.generation();
+    learning_minutes=learning_request.request_minutes(static_cast<uint64_t>(esp_timer_get_time()/1000));
     pilot_ok=selected && pilot.enabled && pilot.config_revision==revision.load() &&
             pilot.endpoint_generation==site_settings_endpoint_generation() &&
             pilot.protocol==saved.protocol &&
@@ -681,6 +701,13 @@ void send_status(WebServer& web) {
     cJSON_AddBoolToObject(root,"polling",busy);
     cJSON_AddStringToObject(root,"read_code",code);
     cJSON_AddNumberToObject(root,"read_status",status);
+    cJSON_AddNumberToObject(root,"request_generation",request_generation);
+    cJSON_AddNumberToObject(root,"request_minutes",fresh?request_minutes:0);
+    cJSON_AddNumberToObject(root,"learning_request_generation",learning_generation);
+    cJSON_AddNumberToObject(root,"learning_request_minutes",fresh?learning_minutes:0);
+    cJSON_AddNumberToObject(root,"read_connection_misses",read_misses);
+    cJSON_AddNumberToObject(root,"read_continuity_recoveries",read_recoveries);
+    cJSON_AddNumberToObject(root,"read_budget_deferrals",read_deferrals);
     cJSON_AddNumberToObject(root,"read_detail",selected && selected_protocol==3?enevina::midea::last_v3_read_detail():0);
     cJSON_AddNumberToObject(root,"read_opcode",selected && selected_protocol==3?enevina::midea::last_v3_reply_opcode():0);
     cJSON_AddBoolToObject(root,"power",fresh && reading.power);
@@ -768,7 +795,8 @@ enevina::cottage::ControlBlock cottage_midea_submit_automatic(
         if(control_request_error(observed,patch))return ControlBlock::UnsupportedCommand;
         const AutomaticWriteContext context{authorization_generation,config_generation,
             site_generation,observed.power,observed.mode,observed.setpoint_c,
-            proposed.action,proposed.heat_setpoint_c};
+            proposed.action,proposed.heat_setpoint_c,
+            proposed.timed_switch_utc,proposed.timed_plan_computed_utc};
         queue_locked(patch,now,current.link_generation,current.endpoint_generation,&context);
         return ControlBlock::Ready;
     };
@@ -1045,7 +1073,7 @@ void cottage_midea_service_register_routes(WebServer& web) {
         // the strength of a discovery packet or untested credentials.
         xSemaphoreTake(mutex,portMAX_DELAY);
         const bool writing=control_busy || config_updating || pairing.pending ||
-                           control_pending.load();
+                           control_pending.load() || pilot.enabled;
         uint32_t job=0;
         if(!writing) {
             job=pairing.id+1;
@@ -1082,7 +1110,7 @@ void cottage_midea_service_register_routes(WebServer& web) {
         xSemaphoreTake(mutex,portMAX_DELAY);
         uint64_t unit=0,previous=0;
         const bool matched=pairing_fresh() && draft==String(pairing.id) &&
-            !control_busy && !control_pending.load() && !config_updating &&
+            !control_busy && !control_pending.load() && !config_updating && !pilot.enabled &&
             enevina::midea::decode_device_id(pairing.candidate.device_id,unit);
         const bool same=configured && enevina::midea::decode_device_id(saved.device_id,previous) &&
             unit==previous;
@@ -1108,6 +1136,8 @@ void cottage_midea_service_register_routes(WebServer& web) {
             observed={};
             observed_wifi_generation=0;
             observed_endpoint_generation=0;
+            observed_receipt_ms=0;
+            read_continuity.invalidate();
             last_success.store(0);
             last_attempt.store(0);
             last_result.store(0);
@@ -1368,7 +1398,7 @@ static bool process_pairing() {
         return true;
     }
     const bool valid=attempted && result==ReadStatus::Ok && current() &&
-                     !control_busy && !control_pending.load() &&
+                     (job.recovering || !pilot.enabled) && !control_busy && !control_pending.load() &&
                      (!job.recovering || (configured && is_midea_selected() &&
                        saved.protocol==job.candidate.protocol &&
                        !std::strcmp(saved.device_id,job.candidate.device_id)));
@@ -1409,6 +1439,8 @@ static bool process_pairing() {
         observed={};
         observed_wifi_generation=0;
         observed_endpoint_generation=0;
+        observed_receipt_ms=0;
+        read_continuity.invalidate();
     }
     xSemaphoreGive(mutex);
     return true;
@@ -1422,6 +1454,7 @@ bool cottage_midea_service_needs_worker() {
 }
 void cottage_midea_service_worker(void*) {
     poll_task.store(xTaskGetCurrentTaskHandle());
+    bool fast_read_retry_used=false;
     for(;;) {
         if(process_pairing())continue;
         const uint32_t read_link=cottage_wifi_link_generation();
@@ -1471,7 +1504,7 @@ void cottage_midea_service_worker(void*) {
             enevina::midea::ReadStatus::ResourceBusy;
         enevina::midea::State sample{};
         bool attempted=false;
-        bool deferred_for_budget=false;
+        bool deferred_for_budget=false,read_deferred=false;
         // A momentary Wi-Fi disconnection must NEVER lead to a delayed
         // command firing later when the connection returns.
         const auto now=static_cast<int64_t>(time(nullptr));
@@ -1492,6 +1525,7 @@ void cottage_midea_service_worker(void*) {
             enevina_firmware::NetworkBudgetLease lease(
                 action?2500u:300u,60*1024,16*1024);
             if(!lease.held() && action)deferred_for_budget=true;
+            if(!lease.held() && !action)read_deferred=true;
             const int64_t after_lease=static_cast<int64_t>(time(nullptr));
             if(lease.held() && (!action ||
                 (queued>0 && after_lease>=queued &&
@@ -1535,6 +1569,8 @@ void cottage_midea_service_worker(void*) {
             (action?expected_link:read_link)==cottage_wifi_link_generation() &&
             (action?expected_endpoint:read_endpoint)==site_settings_endpoint_generation();
         if(action) {
+            // Never bridge a command or uncertain dispatch as a quiet read.
+            read_continuity.invalidate();
             if(automatic && receipt.attempted && (!same_identity || result!=enevina::midea::ReadStatus::Ok) &&
                before==revision.load()) {
                 const bool off=(patch.changed&enevina::midea::ControlPower) && !patch.power;
@@ -1574,12 +1610,16 @@ void cottage_midea_service_worker(void*) {
             if(result==enevina::midea::ReadStatus::Ok && same_identity) {
                 control_success.store(time(nullptr));
                 confirmed_command={true,sample.power,sample.mode,sample.setpoint_c};
+                confirmed_write_generation=write_generation;
             }
             control_busy=false;
             deferred_for_budget=repeat;
         }
         if(connected && selected && ready && within_window && same_identity) {
-            if(action || attempted) {
+            // A requeued action that never acquired the network budget made
+            // no transport observation. Keep the existing timestamp and
+            // bracket until the same pending action is actually tried.
+            if((action || attempted) && !deferred_for_budget) {
                 last_result.store(static_cast<int>(result));
                 if(result==enevina::midea::ReadStatus::Ok) {
                     const auto sample_link=action?expected_link:read_link;
@@ -1591,9 +1631,18 @@ void cottage_midea_service_worker(void*) {
                     const bool reconciled=!action && reconciliation.observe(
                         cottage_control_authorization_generation(),pilot_current_locked(sample_endpoint),
                         mode,sample.setpoint_c);
-                    observed_request.observe(mode,sample.setpoint_c,
-                        static_cast<uint64_t>(esp_timer_get_time()/1000),
+                    const uint64_t sampled_ms=static_cast<uint64_t>(esp_timer_get_time()/1000);
+                    const bool recovered=read_continuity.observe(sampled_utc,sampled_ms,
+                        sample_link,sample_endpoint,before);
+                    if(recovered && !action && !reconciled)++read_continuity_recoveries;
+                    // Control generation and dwell remain conservative:
+                    // a failed read invalidates an old plan even after recovery.
+                    observed_request.observe(mode,sample.setpoint_c,sampled_ms,
                         !reconciled && fresh_locked(sampled_utc,sample_link,sample_endpoint));
+                    const bool learning_continuous=!reconciled &&
+                        (fresh_locked(sampled_utc,sample_link,sample_endpoint) || (!action && recovered));
+                    if(!learning_continuous)++request_continuity_generation;
+                    learning_request.observe(mode,sample.setpoint_c,sampled_ms,learning_continuous);
                     if(reconciled)automatic_queued_utc=automatic_confirmed_utc=0;
                     if(action && automatic && receipt.sent) {
                         automatic_confirmation_generation=observed_request.generation();
@@ -1609,15 +1658,39 @@ void cottage_midea_service_worker(void*) {
                     else midea_mode_history.reset(sampled_at_ms);
                     observed_wifi_generation=sample_link;
                     observed_endpoint_generation=sample_endpoint;
-                    last_success.store(time(nullptr));
-                } else last_success.store(0);
+                    observed_receipt_ms=sampled_ms;
+                    last_success.store(sampled_utc);
+                } else {
+                    if(!action && result==enevina::midea::ReadStatus::ConnectionFailed) {
+                        ++clean_read_misses;
+                        read_continuity.missed_connection(time(nullptr),
+                            static_cast<uint64_t>(esp_timer_get_time()/1000),
+                            read_link,read_endpoint,before);
+                    } else read_continuity.invalidate();
+                    // A miss must immediately withdraw all live measurements.
+                    last_success.store(0);
+                }
             }
-        } else last_success.store(0);
+            if(read_deferred)++budget_read_deferrals;
+        } else {
+            read_continuity.invalidate();
+            last_success.store(0);
+        }
         xSemaphoreGive(mutex);
-        // A user action or settings change wakes the worker immediately.
-        // Normal read polling remains every 30 seconds.
+        if(same_identity && (action || attempted))
+            cottage_record_learning_request(cottage_midea_room_state());
+        // Reobserve the same pump promptly after an unconfirmed V3 OFF.
+        // The normal read cannot acknowledge or resend the command.
+        const bool unconfirmed_off=action && attempted && cfg.protocol==3 &&
+            receipt.sent && patch.changed==enevina::midea::ControlPower && !patch.power &&
+            result==enevina::midea::ReadStatus::ControlNotConfirmed;
+        const bool poll_missed=!action && !fast_read_retry_used &&
+            (read_deferred || (attempted && result==enevina::midea::ReadStatus::ConnectionFailed));
+        const bool fast_read_retry=same_identity && connected && selected && ready &&
+            within_window && (unconfirmed_off || poll_missed);
+        fast_read_retry_used=fast_read_retry;
         ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(
-            deferred_for_budget?500u:30000u));
+            deferred_for_budget?500u:fast_read_retry?5000u:30000u));
     }
 }
 

@@ -80,10 +80,21 @@ class MpcControlWiring(unittest.TestCase):
 
     def test_plan_bound_to_its_slot_and_calibration(self):
         self.assertIn("record.first_utc+900", MAIN)
-        self.assertIn("calibration_snapshot.state==CalibrationState::Calibrated", MAIN)
+        self.assertIn("in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;", MAIN)
+        self.assertIn("const unsigned validated=in.plan.stable_off_conditioned?", ARB)
+        self.assertIn("in.stable_off_validated_slots:in.validated_slots;", ARB)
+        self.assertIn("in.stable_off_validated_slots=qualify_stable_off_horizon(calibration_snapshot,now,in.indoor_c);", MAIN)
+        self.assertIn("p.count>validated || p.model_revision!=in.model_revision", ARB)
+        self.assertIn("p.forced_off_recovery || p.initial_heat || p.first_heat || in.pump_heat", ARB)
+        self.assertIn("p.count<2 || p.count>4 || in.stable_off_validated_slots<4", ARB)
+        self.assertIn("p.first_setpoint_c!=0", ARB)
         self.assertIn("in.now_utc>=p.first_utc+900", ARB)
         self.assertIn("pi.controls.runtime_budget_ms=1800;", WORKER)
         self.assertIn("pi.controls.cancel_requested=cottage_cancel;", WORKER)
+        self.assertIn("pi.forecast=plan_forecast_identity(ms,ws);",WORKER)
+        self.assertIn("future_weather(weather,64,&ws)",WORKER)
+        self.assertIn("record.has_plan && forecast_changed",WORKER)
+        self.assertIn("!in.forecast_current || !(p.forecast==in.forecast)",ARB)
 
     def test_no_nan_or_untrusted_energy_in_json(self):
         plan = MAIN.split("static void plan_endpoint() {", 1)[1].split("static void mpc_endpoint() {", 1)[0]
@@ -109,7 +120,11 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("cn105-gateway-request-v2", MAIN)
         self.assertIn("cn105_gateway_requests.note_mode(observed_mode,target,utc,ms,link.endpoint,link.wifi)", MAIN)
         self.assertIn("cn105_gateway_requests.invalidate()", MAIN)
-        self.assertIn("slot.pump_start=optimizer_pump_state(time(nullptr),false)", WORKER)
+        self.assertIn("slot.pump_start=view;", WORKER)
+        self.assertIn("commands.sent_ms=cn105_command_readback.sent.monotonic_ms",WORKER)
+        self.assertLess(WORKER.index("if(boundary)open_learning_slot();"),
+                        WORKER.index("cottage_control_tick(bridge);"))
+        self.assertIn("initial_age>=slot_minutes",WORKER)
         self.assertLess(WORKER.index("cn105_room_state()"),WORKER.index("const auto request=optimizer_pump_state(now,midea)"))
         self.assertLess(WORKER.index("const auto request=optimizer_pump_state(now,midea)"),WORKER.index("cottage_control_tick(bridge);"))
         self.assertIn("if(midea)return cottage_midea_room_state();", view)
@@ -125,7 +140,7 @@ class MpcControlWiring(unittest.TestCase):
         self.assertLess(TICK.index("cottage_panasonic_submit_automatic("), TICK.index("cn105_bridge_post("))
         self.assertNotIn("cn105_bridge_get", view)
         self.assertNotIn("cn105_bridge_get", WORKER)
-        self.assertIn("quiet_common_learning_request(slot.pump_start,view)", WORKER)
+        self.assertIn("common_request_history.interval(slot.pump_start,view)", WORKER)
         self.assertIn("o.heat_requested=view_heat;", WORKER)
         arb = MAIN.split("static ArbiterInput build_arbiter_input(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("const auto state=optimizer_pump_state(now,midea);", arb)
@@ -152,8 +167,18 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn('pi.defrost_reports=defrost.generation', WORKER)
         self.assertIn('in.pump_defrost_hold=cn105_defrost_defer_write', MAIN)
         self.assertIn('p.defrost_reports!=in.defrost_reports', ARB)
-        self.assertIn('cn105_defrost_uart_verified",false', MAIN)
+        self.assertIn('cn105_defrost_uart_verified",defrost.source_verified', MAIN)
+        self.assertIn('cn105_defrost.note(CN105DefrostSource::VerifiedPoll,', MAIN)
+        self.assertIn("verified.defrost.has_value()", MAIN)
+        self.assertIn("maintenance_cycles->observe(collect_cycles || keep_trial_evidence", WORKER)
         self.assertIn('mitsubishi_min_mode_dwell_ms', POST)
+
+    def test_explicit_cycle_trial_accepts_a_standard_gateway(self):
+        route = MAIN.split('web.on("/api/control/cycle-trial"', 1)[1].split('web.on("/api/ota/install"', 1)[0]
+        self.assertIn('if(strategy=="automatic")', route)
+        self.assertNotIn('PUMP_PHASE_UNVERIFIED', route)
+        self.assertIn('valid_temperature(room,now)', route)
+        self.assertIn('const bool still_at_cycle_end=!phase_stop ||', POST)
 
     def test_panasonic_requires_explicit_pump_bus_evidence(self):
         source = (ROOT / "firmware/cottage/src/cottage_panasonic_service.cpp").read_text(encoding="utf-8")
@@ -261,15 +286,42 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("incremental_slot_energy(slot.baseload,base,shared_id",WORKER)
         self.assertIn("pi.meter_incremental=shared_id!=0 && baseload_current",WORKER)
 
+    def test_failed_boundary_read_is_retried_inside_existing_minute(self):
+        self.assertIn("bool retry_learning_boundary=boundary && observe_bridge",WORKER)
+        self.assertIn("boundary && midea && !known_heating_mode(request) && now-slot_start<=25",WORKER)
+        self.assertIn("bridge.source==enevina::PumpStateSource::None",WORKER)
+        self.assertIn("(now-slot_start)<=25",WORKER)
+        self.assertIn("if(retry_learning_boundary)boundary=false;",WORKER)
+        self.assertLess(WORKER.index("if(retry_learning_boundary)boundary=false;"),
+                        WORKER.index("last_boundary=slot_start;"))
+        self.assertIn("if(retry_learning_boundary)sleep_s=5;",WORKER)
+        self.assertIn("cottage_control_tick(bridge);",WORKER)
+    def test_room_gap_revokes_control_without_discarding_measured_slot_endpoints(self):
+        outage = WORKER.split("if(!valid_temperature(ts,now)) {", 1)[1]
+        outage = outage.split("const auto ms=", 1)[0]
+        self.assertIn("mpc_plan.has_plan=false;", outage)
+        self.assertIn("mpc_plan.planning_fallback=MpcFallback::TemperatureStale;", outage)
+        self.assertNotIn("slot.indoor_ok", outage)
+        opening = WORKER.split("const auto open_learning_slot=", 1)[1]
+        self.assertIn("slot.indoor_ok=valid_temperature(ts,now) &&",
+                      opening)
+        self.assertIn("learning_room_boundary(slot_start,ts.captured_utc,now)", opening)
+        self.assertIn("o.indoor_valid=slot.indoor_ok && valid_temperature(ts,now) &&", WORKER)
+        self.assertIn("ts.captured_utc-slot.indoor_utc>=840", WORKER)
+        self.assertIn("slot.config_generation==c23_config_generation()", WORKER)
+        self.assertIn("slot.site_generation==optimizer_site_generation", WORKER)
+
     def test_learning_is_read_only_and_persisted_hourly(self):
         self.assertIn('nvs_open("cottage_mdl",NVS_READWRITE,&handle)', MAIN)
-        self.assertIn("checkpoint.due(learned.samples,revision!=saved_revision)", WORKER)
+        self.assertIn("checkpoint.due(learned_samples,revision!=saved_revision || learned_utc!=saved_sample)", WORKER)
         self.assertIn("learning_room_boundary(slot_start,ts.captured_utc,now)", WORKER)
         self.assertIn("learning_interval_span(slot.observed_utc,now,slot.observed_ms,observation_ms)", WORKER)
         self.assertIn("slot.site_generation==optimizer_site_generation", WORKER)
         self.assertIn("stats.free_entries<2*entries+128", MAIN)
         self.assertIn("enevina_firmware::history_model_write(id.variable_setpoints(),buf,used)",MAIN)
-        self.assertIn("if(file!=CheckpointRead::Missing)return false;",MAIN)
+        self.assertIn("if(file!=CheckpointRead::Missing)return 0;",MAIN)
+        self.assertIn("restore_model_binding(identity,legacy",MAIN)
+        self.assertIn("identifier_load_validation(id,restored,model_fingerprint)",MAIN)
         self.assertIn("enevina_firmware::history_model_erase(variable)",MAIN)
         self.assertIn("enevina_firmware::history_model_present(variable)",MAIN)
         self.assertIn("identifier_identity()", WORKER)

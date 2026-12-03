@@ -14,6 +14,8 @@ static uint32_t configuration_generation=1;
 static bool configuration_updating=false;
 static uint32_t automatic_generation=7;
 static bool cancel_automatic_on_preflight=false;
+static int64_t accepted_switch_utc=0,accepted_plan_utc=0;
+static bool replace_timed_plan_during_read=false;
 bool cottage_midea_automatic_write_current(uint32_t authorization,uint32_t control,uint32_t site) {
     return authorization==automatic_generation && control==8 && site==9;
 }
@@ -21,9 +23,11 @@ uint32_t cottage_midea_configuration_generation(){return configuration_generatio
 bool cottage_midea_configuration_current(uint32_t expected) {
     return !configuration_updating && configuration_generation==expected;
 }
-bool cottage_midea_automatic_proposal_current(enevina::cottage::BootstrapAction action,double target_c) {
-    return action==enevina::cottage::BootstrapAction::Off ||
-        (action==enevina::cottage::BootstrapAction::HeatSetpoint && target_c==23);
+bool cottage_midea_automatic_proposal_current(enevina::cottage::BootstrapAction action,double target_c,
+        int64_t switch_utc,int64_t computed_utc) {
+    return switch_utc==accepted_switch_utc && computed_utc==accepted_plan_utc &&
+        (action==enevina::cottage::BootstrapAction::Off ||
+         (action==enevina::cottage::BootstrapAction::HeatSetpoint && target_c==23));
 }
 uint32_t cottage_wifi_link_generation(){return midea_test::link_generation;}
 uint32_t site_settings_endpoint_generation(){return midea_test::endpoint_generation;}
@@ -45,7 +49,8 @@ static Bytes bb_frame(uint8_t kind,const Bytes& data) {
     f.push_back(-sum);return f;
 }
 static double target=22;
-static bool classic_power=true;
+static bool classic_power=true,disconnect_on_off_readback=false;
+static unsigned delayed_off_reads=0;
 static unsigned sets=0,cap_queries=0,state_queries=0;
 static bool caps_only=false,change_endpoint=false,wrong_id=false,set_echo_only=false;
 static bool change_link=false;
@@ -96,10 +101,14 @@ static Bytes server(const Bytes& packet) {
         if(change_link)++midea_test::link_generation;
         if(change_configuration)++configuration_generation;
         if(cancel_automatic_on_preflight)++automatic_generation;
+        if(replace_timed_plan_during_read)++accepted_plan_utc;
         midea_test::now_ms+=query_delay;
         if(caps_only)reply=frame({0xb5,1,0x14,0x02,1,1});
         else {
-            Bytes body(25,0);body[0]=0xc0;body[1]=classic_power?1:0;
+            const bool stale_off=sets && !classic_power && delayed_off_reads>0;
+            if(stale_off)--delayed_off_reads;
+            if(stale_off && disconnect_on_off_readback)++midea_test::link_generation;
+            Bytes body(25,0);body[0]=0xc0;body[1]=(classic_power || stale_off)?1:0;
             body[2]=0x80|uint8_t(int(target)-16)|(target-int(target)>0.1?0x10:0);
             body[3]=102;body[11]=92;body[12]=80;body[19]=40;
             if(a0_model) {
@@ -253,6 +262,8 @@ static void reset() {
     metadata_backlog=short_classic=optional_request_pending=false;
     backlog_connection=late_state_replies=0;delayed_state.clear();
     automatic_generation=7;cancel_automatic_on_preflight=false;classic_power=true;
+    delayed_off_reads=0;disconnect_on_off_readback=false;
+    accepted_switch_utc=accepted_plan_utc=0;replace_timed_plan_during_read=false;
 }
 static void basic_read_survives_optional_metadata(bool v3) {
     reset();metadata_backlog=true;short_classic=true;
@@ -350,7 +361,56 @@ static void automatic_off_preserves_remote_target_outside_pilot_range(bool v3) {
     assert(!observed.power && observed.setpoint_c==18);
 }
 
+static void delayed_off_is_rechecked_without_resending(bool v3,unsigned stale_reads,
+        bool disconnect,ReadStatus expected,unsigned expected_queries) {
+    reset();
+    if(v3)midea_test::server=v3_server;
+    const auto auth=v3_credentials();
+    const auto link=midea_test::link_generation,endpoint=midea_test::endpoint_generation;
+    State observed{};
+    const auto read=v3?read_device("10.0.0.2",auth,observed,configuration_generation):
+        read_device_v2("10.0.0.2",123456,observed,configuration_generation);
+    assert(read==ReadStatus::Ok && observed.power);
+    delayed_off_reads=stale_reads;
+    disconnect_on_off_readback=disconnect;
+    const unsigned before=state_queries;
+    ControlPatch off{};off.changed=ControlPower;off.power=false;
+    WriteReceipt receipt{};
+    const auto result=v3?write_device("10.0.0.2",auth,off,observed,link,endpoint,
+        configuration_generation,time(nullptr)+15,20,26,nullptr,&receipt):
+        write_device_v2("10.0.0.2",123456,off,observed,link,endpoint,
+        configuration_generation,time(nullptr)+15,20,26,nullptr,&receipt);
+    assert(result==expected && receipt.sent && sets==1);
+    assert(state_queries-before==expected_queries && !classic_power);
+    assert(observed.power==(expected!=ReadStatus::Ok));
+}
+
+static void timed_request_rechecks_the_same_plan_after_fresh_read() {
+    reset();
+    midea_test::server=v3_server;
+    const auto auth=v3_credentials();
+    const auto link=midea_test::link_generation,endpoint=midea_test::endpoint_generation;
+    State observed{};
+    assert(read_device("10.0.0.2",auth,observed,configuration_generation)==ReadStatus::Ok);
+    accepted_switch_utc=time(nullptr);
+    accepted_plan_utc=accepted_switch_utc-400;
+    const AutomaticWriteContext request{automatic_generation,8,9,true,4,22,
+        enevina::cottage::BootstrapAction::Off,0,accepted_switch_utc,accepted_plan_utc};
+    ControlPatch off{};off.changed=ControlPower;off.power=false;
+    WriteReceipt receipt{};
+    replace_timed_plan_during_read=true;
+    const auto result=write_device("10.0.0.2",auth,off,observed,link,endpoint,
+        configuration_generation,time(nullptr)+15,20,26,&request,&receipt);
+    assert(result==ReadStatus::ResourceBusy && !receipt.attempted && sets==0);
+}
+
 int main() {
+    timed_request_rechecks_the_same_plan_after_fresh_read();
+    delayed_off_is_rechecked_without_resending(false,1,false,ReadStatus::ControlNotConfirmed,2);
+    delayed_off_is_rechecked_without_resending(true,0,false,ReadStatus::Ok,2);
+    delayed_off_is_rechecked_without_resending(true,1,false,ReadStatus::Ok,3);
+    delayed_off_is_rechecked_without_resending(true,2,false,ReadStatus::ControlNotConfirmed,3);
+    delayed_off_is_rechecked_without_resending(true,1,true,ReadStatus::ControlNotConfirmed,2);
     automatic_off_preserves_remote_target_outside_pilot_range(false);
     automatic_off_preserves_remote_target_outside_pilot_range(true);
     automatic_transport_requires_current_permission_and_fresh_state(false);

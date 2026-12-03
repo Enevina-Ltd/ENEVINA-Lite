@@ -1,4 +1,5 @@
 #include "cottage/mode_timing.hpp"
+#include "cottage/midea_read_continuity.hpp"
 #include "cottage/mpc.hpp"
 #include <array>
 #include <cstdio>
@@ -22,6 +23,26 @@ int main() {
     request.observe(PumpRoomMode::Heat,22,1980000,false);
     check(request.mode_minutes(1980000)==0 && request.request_minutes(1980000)==0,
           "a link gap invalidates both ages even when the returned setting matches");
+    // Clean Midea connect failure followed by a fresh same-device read:
+    // allow the already bounded learning bracket, not a cached live state.
+    MideaReadContinuity continuity;
+    check(!continuity.observe(1000,100000,1,2,3),"initial LAN read is not recovery");
+    continuity.missed_connection(1030,130000,1,2,3);
+    check(continuity.observe(1060,160000,1,2,3),"clean miss recovers within 90s");
+    check(!continuity.observe(1090,190000,1,2,3),"normal read is not recovery");
+    for(int fault=0;fault<7;++fault) {
+        continuity.invalidate();
+        continuity.observe(1000,100000,1,2,3);
+        continuity.missed_connection(1030,130000,1,2,3);
+        if(fault==0)continuity.invalidate(); // protocol, auth, write, disconnect
+        check(!continuity.observe(fault==1?1091:fault==2?990:1060,
+              fault==3?90000:fault==4?175000:160000,
+              fault==5?2:1,2,fault==6?4:3),"reject hard error, old/time-shifted or changed identity");
+    }
+    continuity.invalidate();
+    continuity.observe(1000,100000,1,2,3);
+    continuity.missed_connection(1030,130000,1,2,3);
+    check(!continuity.observe(1060,160000,1,3,3),"endpoint change breaks bracket");
     ObservedModeDuration tracker;
     check(tracker.minutes(ObservedPumpMode::Off, 180000, true)==0,
           "initial unknown age is zero");

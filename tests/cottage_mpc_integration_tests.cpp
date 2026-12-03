@@ -94,7 +94,7 @@ void test_fallback_controller_obeys_the_same_limits() {
 ArbiterInput armed_input(const ComfortLimits& limits,bool first_heat,double indoor,double target=13.0) {
     ArbiterInput in{};in.pump_limits={16,26,0.5,true,true};
     in.now_utc=now0+40;in.temperature_fresh=true;in.indoor_c=indoor;
-    in.calibrated=true;in.calibration=CalibrationState::Calibrated;
+    in.validated_slots=192;in.calibration=CalibrationState::Calibrated;
     MpcPlanRecord& p=in.plan;
     p.has_plan=true;p.status=MpcStatus::Ok;p.count=96;
     p.first_utc=now0;p.computed_utc=now0+20;

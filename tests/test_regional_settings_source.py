@@ -239,6 +239,9 @@ class HistoryWiring(unittest.TestCase):
         self.assertIn("in.setpoint_valid=verified;in.setpoint_c=cp.setpoint_c;", body)
         self.assertNotIn("in.setpoint_valid=sse_fresh", body)
         self.assertIn("in.power_scope=", body)
+        self.assertIn("market_matches_site(market,meter_settings)",body)
+        self.assertIn("site_region_total_price(meter_settings,",body)
+        self.assertNotIn("site_slot_total_price(",body.split("// GET /api/freshness",1)[0])
 
     def test_dashboard_defines_the_six_column_card(self):
         # Codex P2 (#60): only the mobile rule had .span6, so the two history cards
