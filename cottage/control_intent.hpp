@@ -17,10 +17,10 @@ struct StoredControlIntent {
     char endpoint[128]{};
     char adapter[40]{};
     uint8_t image_sha256[32]{};
-    uint8_t reserved=0;
+    uint8_t native_fallback_marker=0;
 };
 
-static_assert(offsetof(StoredControlIntent,reserved)==209 && sizeof(StoredControlIntent)==212,"retain intent layout");
+static_assert(offsetof(StoredControlIntent,native_fallback_marker)==209 && sizeof(StoredControlIntent)==212,"retain intent layout");
 
 // v4 binds the same record layout to the durable pump epoch. A delayed
 // re-arm for the old endpoint cannot restore after a completed switch that
@@ -31,10 +31,16 @@ inline uint8_t control_intent_image_byte(const uint8_t image[32],size_t index,ui
 
 inline StoredControlIntent control_intent_for(
         const SiteSettings& settings, bool enabled,
-        const uint8_t firmware_image_sha256[32],uint32_t pump_epoch=0) {
+        const uint8_t firmware_image_sha256[32],uint32_t pump_epoch=0,bool native_fallback=false) {
     StoredControlIntent out{};
     out.enabled=enabled ? 1 : 0;
     if(pump_epoch)out.version=4;
+    // v3 and v5 record explicit native fallback consent. The former
+    // remains compatible with installations that have no pump epoch.
+    if(enabled && native_fallback) {
+        out.version=pump_epoch?5:3;
+        out.native_fallback_marker=0xA6;
+    }
     std::memcpy(out.endpoint,settings.cn105_url,sizeof(out.endpoint));
     std::memcpy(out.adapter,settings.pump_adapter,sizeof(out.adapter));
     if(firmware_image_sha256)
@@ -45,7 +51,11 @@ inline StoredControlIntent control_intent_for(
 inline bool control_intent_restorable(
         const StoredControlIntent& saved,const SiteSettings& now,
         const uint8_t running_image_sha256[32],uint32_t pump_epoch=0) {
-    const bool version=pump_epoch?saved.version==4 && saved.reserved==0:saved.version==2;
+    const bool native=saved.version==(pump_epoch?5:3) &&
+        saved.native_fallback_marker==0xA6 &&
+        std::strcmp(now.pump_adapter,"mitsubishi_cn105_esphome")==0;
+    const bool version=native ||
+        (pump_epoch?saved.version==4 && saved.native_fallback_marker==0:saved.version==2);
     if(!version || !running_image_sha256)return false;
     for(size_t i=0;i<sizeof(saved.image_sha256);++i)
         if(saved.image_sha256[i]!=control_intent_image_byte(running_image_sha256,i,pump_epoch))
@@ -57,5 +67,10 @@ inline bool control_intent_restorable(
         std::memchr(saved.adapter,0,sizeof(saved.adapter))!=nullptr &&
         std::strcmp(saved.endpoint,now.cn105_url)==0 &&
         std::strcmp(saved.adapter,now.pump_adapter)==0;
+}
+inline bool control_intent_native_fallback(const StoredControlIntent& saved,
+        const SiteSettings& now,const uint8_t running_image_sha256[32],uint32_t pump_epoch=0) {
+    return saved.version==(pump_epoch?5:3) &&
+        control_intent_restorable(saved,now,running_image_sha256,pump_epoch);
 }
 } // namespace enevina::cottage

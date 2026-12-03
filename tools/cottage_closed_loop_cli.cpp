@@ -55,6 +55,19 @@ std::string json_metrics(const Metrics& m) {
 
 int main(int argc,char** argv) {
     const auto all=scenarios();
+    // Per-slot traces for diagnosing closed-loop regressions, without
+    // changing a scenario or exposing any field data.
+    if(argc==4 && std::string(argv[1])=="--trace") {
+        for(const auto& scenario:all)if(scenario.name==argv[2]) {
+            const std::string kind=argv[3];
+            if(kind!="mpc" && kind!="price" && kind!="thermostat")return 2;
+            Harness harness(scenario);
+            harness.set_trace(stdout);
+            harness.run(kind=="mpc"?Kind::Mpc:kind=="price"?Kind::Price:Kind::Thermostat);
+            return 0;
+        }
+        return 2;
+    }
     std::string json="{\"evidence\":\"SIMULATED_HOST_ONLY\",\"note\":\"Synthetic building "
         "and prices; not a field result. Equalized cost adds the electricity needed to "
         "return to the common initial temperature (true COP at the final outdoor "

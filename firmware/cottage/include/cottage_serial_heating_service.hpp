@@ -1,4 +1,5 @@
 #pragma once
+#include "cottage_request_receipt.hpp"
 #include "cottage/automatic_command_reconciliation.hpp"
 #include "cottage_air_service.hpp"
 #include "cottage_pump_uart.hpp"
@@ -80,7 +81,7 @@ class SerialHeatingService {
         Job job{};
         bool busy=false;
         bool write_active=false;
-        uint32_t write_generation=0;
+        uint32_t write_generation=0,confirmed_write_generation=0,request_continuity_generation=0;
         uint32_t request_since=0,mode_since=0;
         const char* status="not_tested";
         const char* staged_status="not_tested";
@@ -176,6 +177,7 @@ class SerialHeatingService {
     static void observe(const Sample& sample) {
         if(sample.received) {
             const bool continuous=fresh(state.active) && state.active.bus_generation==sample.bus_generation;
+            if(!continuous)++state.request_continuity_generation;
             const auto& previous=state.active.climate;
             const bool same_mode=sample.climate.power==previous.power && sample.climate.mode==previous.mode;
             if(!continuous || !same_mode) {
@@ -514,6 +516,8 @@ public:
         out.request_generation=state.request_generation;
         out.command_unconfirmed=state.reconciliation.awaiting(cottage_control_authorization_generation());
         out.write_generation=state.write_generation;
+        out.confirmed_write_generation=state.confirmed_write_generation;
+        out.request_continuity_generation=state.request_continuity_generation;
         out.write_in_progress=state.write_active || state.job.command.has_value();
         out.request_minutes=(millis()-state.request_since)/60000;
         out.mode_minutes=(millis()-state.mode_since)/60000;
@@ -523,6 +527,7 @@ public:
         xSemaphoreGive(gate);
         if(!fresh(sample) || sample.bus_generation!=cottage_pump_uart.generation())return out;
         out.source=PumpStateSource::VerifiedBus;
+        out.request_observed_ms=cottage_request_receipt_ms(sample.received_ms);
         out.protocol=Protocol::protocol(sample.climate);
         out.type=HeatPumpType::AirToAir;
         out.endpoint_generation=sample.link.endpoint;out.link_generation=sample.bus_generation;
@@ -530,6 +535,7 @@ public:
         if(sample.climate.target_c)out.setpoint_c=*sample.climate.target_c;
         if(sample.temperature.indoor_c)out.indoor_c=*sample.temperature.indoor_c;
         if(sample.temperature.outdoor_c)out.outdoor_c=*sample.temperature.outdoor_c;
+        if(sample.compressor_hz)out.compressor_hz=*sample.compressor_hz;
         out.local_bus_sample=true;out.local_capture_ms=sample.received_ms;
         if(sample.received_utc>=1700000000)
             out.evidence={sample.received_utc,sample.received_utc,true};
@@ -582,6 +588,7 @@ public:
                     if(outcome.observed)observe(outcome.reading);
                     if(outcome.confirmed) {
                         state.confirmed={job.command->patch,state.active.received_utc};
+                        state.confirmed_write_generation=state.write_generation;
                         if(job.command->automatic) {
                             state.automatic_queued_utc=job.command->queued_utc;
                             state.automatic_confirmed_utc=state.active.received_utc;

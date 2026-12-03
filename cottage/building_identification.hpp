@@ -78,6 +78,15 @@ struct SlotObservation {
     // Qualified whole-house increment above a learned OFF reference.
     // Never assert that this is a direct pump-only meter.
     bool meter_incremental=false;
+    // Explicit, continuously bracketed multiple request transitions.
+    // Negative fraction retains the legacy constant/single-switch input.
+    double request_heat_fraction=-1.0;
+    bool request_initial_heat=false;
+    // A real start GET showed the request stable for >= one full slot.
+    // Allows learning after a gap without inventing a previous transition.
+    bool request_initial_stable=false;
+    uint8_t request_starts=0,request_stops=0;
+    double request_timing_uncertainty_fraction=0; // bounded half-width of request timing evidence
 };
 
 template<size_t N> struct RlsState {
@@ -125,6 +134,38 @@ struct ModelEstimate {
     bool cop_identified=false;              // always false, see header comment
 };
 
+// Disjoint, frozen-parameter validation windows per horizon. The same
+// interval may appear at several horizons; counts must never be summed.
+inline constexpr std::array<unsigned,7> validation_horizon_slots{{1,4,8,16,48,96,192}};
+struct HorizonError {
+    uint32_t count=0;
+    double mae_c=0,rms_c=0,bias_c=0,max_abs_c=0;
+    double over_c=0,under_c=0; // signed extremes as positive magnitudes
+    double timing_bound_c=0;
+};
+struct HorizonValidationReport {
+    unsigned slots=0;
+    uint32_t completed=0,aborted=0; // completed counts only independent windows
+    uint32_t overlapping_this_boot=0;
+    int64_t last_end_utc=0;
+    HorizonError recent{},heating{},cooling{},mixed{}; // recent 48 endpoints per horizon
+};
+// The selected journal lane is an alternative independent evidence set,
+// not additional independent samples. All original and overlapping replay
+// errors remain guards; their counts never contribute to qualification.
+struct ShortTraceGuard {
+    bool selected=false;
+    unsigned phase=0;
+    HorizonError primary{},all_replay{},fresh_replay{};
+};
+// Conditional evidence for a continuously OFF request after a full
+// observed OFF quarter. The independent lane is chosen by count, never
+// by error. All other matching windows contribute to the error guard.
+struct StableOffEvidence {
+    HorizonError independent{},all{};
+    int64_t last_end_utc=0;
+    double indoor_min_c=0,indoor_max_c=0,outdoor_min_c=0,outdoor_max_c=0;
+};
 struct CalibrationReport {
     CalibrationState state=CalibrationState::NoData;
     CalibrationBlock block=CalibrationBlock::TooFewSamples;
@@ -137,8 +178,31 @@ struct CalibrationReport {
     uint32_t revision=0;                    // increments on every model update
     LearningObservation last_observation=LearningObservation::None;
     uint32_t defrost_skipped_this_boot=0;
+    // Legacy persisted aggregate is retained; new reason counters describe
+    // this boot only, since old images did not retain individual causes.
+    std::array<uint32_t,10> observation_counts_this_boot{};
+    std::array<HorizonValidationReport,validation_horizon_slots.size()> horizons{};
+    std::array<ShortTraceGuard,2> short_trace{};
+    std::array<StableOffEvidence,4> stable_off{};
     ModelEstimate model{};
 };
+
+// Current conditional model evidence. The shorter horizons must also pass:
+// an accurate endpoint alone cannot authorize an inaccurate trajectory.
+struct HorizonQualification {
+    unsigned slots=0;
+    double uncertainty_c=0,lower_margin_c=0,upper_margin_c=0;
+};
+HorizonQualification qualify_horizon(const CalibrationReport& report,int64_t now_utc,
+                                     size_t requested_slots=192);
+unsigned horizon_windows_needed(unsigned slots);
+// Only a lead consisting exclusively of already-stable OFF requests.
+// Does not grant HEAT authority or extend general model qualification.
+HorizonQualification qualify_stable_off(const CalibrationReport& report,int64_t now_utc,
+                                         unsigned lead,double initial_c);
+// Contiguous qualified stable-OFF leads; separate from switching authority.
+unsigned qualify_stable_off_horizon(const CalibrationReport& report,int64_t now_utc,
+                                    double initial_c);
 
 struct ComfortBand {
     double target_c=0;
@@ -178,6 +242,8 @@ struct TrendPoint {
     float open_loop_c=0;      // walk-forward window prediction, NaN if none
 };
 
+struct LearningTraceRecord;
+
 class BuildingIdentifier {
 public:
     static constexpr size_t thermal_n=6, electric_n=4;
@@ -204,6 +270,28 @@ public:
     bool add(const SlotObservation& o);
     // Current report; `now_utc` lets a long-unvalidated model fall back.
     CalibrationReport report(int64_t now_utc) const;
+    // Embedded callers supply owner-task PSRAM storage, avoiding multiple
+    // multi-KiB report return temporaries on the FreeRTOS stack.
+    void report_into(CalibrationReport& out,int64_t now_utc) const;
+    uint32_t revision() const {return revision_;}
+    LearningObservation last_observation() const {return last_observation_;}
+    // Owner task only: exact pre-fit coefficients and previous-mode state
+    // for the local read-only replay journal.
+    void replay_coefficients(double (&thermal)[thermal_n],double (&electric)[electric_n],
+                             int64_t& previous_slot,int& previous_heat) const {
+        for(size_t i=0;i<thermal_n;++i)thermal[i]=thermal_.theta[i];
+        for(size_t i=0;i<electric_n;++i)electric[i]=electric_.theta[i];
+        previous_slot=prev_slot_utc_;previous_heat=prev_heat_;
+    }
+    // Reconstruct independent short-window evidence from the controller's
+    // own integrity-checked journal, anchored to the current validation
+    // checkpoint. No external import, model update or accumulated count.
+    // Recompute after a closed slot/restore; missing evidence is harmless.
+    bool refresh_short_trace(uint32_t identity,const LearningTraceRecord* records,
+                             size_t count,int64_t now_utc);
+    void clear_short_trace();
+    uint32_t samples() const {return samples_;}
+    int64_t last_sample_utc() const {return last_sample_utc_;}
     bool calibrated(int64_t now_utc) const {
         return report(now_utc).state==CalibrationState::Calibrated;
     }
@@ -213,7 +301,17 @@ public:
     // requires current qualified shared-meter provenance instead.
     ModelBuildError build_parameters(int64_t now_utc, const ComfortBand& band,
         bool meter_pump_only, double currency_scale, Parameters& out,
-        bool& energy_in_kwh,bool meter_incremental=false) const;
+        bool& energy_in_kwh,bool meter_incremental=false,
+        size_t requested_slots=0) const;
+    ModelBuildError build_parameters_into(int64_t now_utc,const ComfortBand& band,
+        bool meter_pump_only,double currency_scale,Parameters& out,
+        bool& energy_in_kwh,bool meter_incremental,size_t requested_slots,
+        CalibrationReport& scratch) const;
+    // Parameters for the certified already-OFF maintenance trajectory ONLY.
+    // Does not qualify HEAT, a switch, or any general optimizer search.
+    ModelBuildError build_stable_off_parameters_into(int64_t now_utc,const ComfortBand& band,
+        double currency_scale,double initial_c,Parameters& out,bool& energy_in_kwh,
+        CalibrationReport& scratch) const;
     // Room for the UI: measured vs predicted over the last 24 h.
     size_t trend(TrendPoint* out, size_t capacity) const;
 
@@ -222,12 +320,58 @@ public:
     // corrupt image or an unsupported format is rejected. Older supported
     // images lack the meter identity and can restore only the thermal fit.
     static constexpr size_t blob_capacity=2048;
+    // Keep the original thermal model blob byte-for-byte compatible with
+    // older firmware on OTA rollback. New evidence is a separate checkpoint
+    // bound to the exact persisted model, not just its pump identity.
+    static constexpr size_t validation_blob_capacity=8192;
+    bool save_validation(uint32_t identity,uint64_t model_fingerprint,uint8_t* out,size_t cap,size_t& used) const;
+    bool load_validation(uint32_t identity,uint64_t model_fingerprint,const uint8_t* in,size_t size);
+    static uint64_t checkpoint_fingerprint(const uint8_t* data,size_t n);
     bool save(uint32_t identity, uint8_t* out, size_t capacity, size_t& used) const;
     bool load(uint32_t identity, const uint8_t* in, size_t size);
 
 private:
+    ModelBuildError build_qualified_parameters(const ComfortBand& band,bool meter_pump_only,
+        double currency_scale,Parameters& out,bool& energy_in_kwh,bool meter_incremental,
+        const CalibrationReport& report) const;
     ModelEstimate estimate() const;
-    void validation_step(const SlotObservation& o,bool start,bool stop);
+    void validation_step(const SlotObservation& o,unsigned starts,unsigned stops);
+    void horizon_step(const SlotObservation& o,unsigned starts,unsigned stops);
+    void abort_horizons();
+    void clear_horizons();
+    static constexpr size_t horizon_ring=48;
+    struct HorizonSample {
+        float error=0,timing_bound=0;
+        int64_t end_utc=0;
+        uint8_t regime=0; // 1 HEAT request, 2 OFF, 3 mixed
+    };
+    struct HorizonForecast {
+        double theta[thermal_n]{};
+        double pred=0,timing_bound=0;
+        int64_t start_utc=0,next_utc=0;
+        unsigned progress=0;
+        uint8_t regime=0;
+    };
+    struct HorizonState {
+        std::array<HorizonForecast,4> active{};
+        int64_t last_start_utc=0,last_end_utc=0;
+        uint32_t completed=0,aborted=0,overlapping_this_boot=0;
+        unsigned head=0,count=0;
+        std::array<HorizonSample,horizon_ring> recent{};
+    };
+    // Retain a bounded set of disjoint observations, including rare
+    // heating regimes; selection must not depend on prediction error.
+    static void retain_horizon_sample(HorizonState& h,const HorizonSample& sample);
+    std::array<HorizonState,validation_horizon_slots.size()> horizons_{};
+    struct ShortTraceLane {
+        HorizonValidationReport evidence{};
+        HorizonError all_replay{},fresh_replay{};
+        unsigned phase=0;
+    };
+    std::array<ShortTraceLane,2> short_trace_{};
+    std::array<StableOffEvidence,4> stable_off_{};
+    uint32_t short_trace_revision_=0;
+    int64_t short_trace_sample_utc_=0;
     double heat_demand(const SlotObservation& o,double indoor_c) const;
     double requested_heat_fraction(const SlotObservation& o,double indoor_c) const;
     void push_trend(int64_t utc, double measured, double one_step, double open_loop);
@@ -265,6 +409,7 @@ private:
     uint32_t revision_=0;
     LearningObservation last_observation_=LearningObservation::None;
     uint32_t defrost_skipped_this_boot_=0;
+    std::array<uint32_t,10> observation_counts_this_boot_{};
     // Display-only, not persisted.
     std::array<TrendPoint,trend_slots> trend_{};
     uint32_t trend_count_=0, trend_head_=0;

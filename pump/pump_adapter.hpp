@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include "pump/measurement_quality.hpp"
 
 namespace enevina {
@@ -67,11 +68,27 @@ struct PumpRoomState {
     // Independent learning evidence: queued/in-flight writes must not
     // invalidate their own live control preflight or manufacture a quiet slot.
     uint32_t write_generation=0;
+    uint32_t request_continuity_generation=0;
+    uint32_t confirmed_write_generation=0; // successful independent readback
     bool write_in_progress=false;
     // A directly observed UART sample can be locally fresh before NTP.
     // This is not a trusted UTC timestamp or permission to learn a model.
     bool local_bus_sample=false;
     uint32_t local_capture_ms=0;
+    // Only set by an adapter with fresh pump-origin evidence. Missing
+    // defrost is not an observation of normal heating.
+    std::optional<double> compressor_hz;
+    std::optional<bool> defrosting;
+    std::optional<bool> fault;
+    // Local monotonic receipt of an observed request, used for integration.
+    // This does not imply pump-origin timing.
+    uint64_t request_observed_ms=0;
+    // Optional distinct quiet-interval evidence. A bounded missed LAN read
+    // may preserve model-learning continuity after fresh revalidation, but
+    // must not preserve the old command/plan generation or control dwell.
+    bool learning_request_valid=false;
+    uint32_t learning_request_generation=0;
+    unsigned learning_request_minutes=0;
 };
 
 struct PumpDescriptor {

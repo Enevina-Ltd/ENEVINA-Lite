@@ -19,6 +19,8 @@ struct AutomaticWriteContext {
     double target_c=0;
     cottage::BootstrapAction proposal_action=cottage::BootstrapAction::Unavailable;
     double proposal_target_c=0;
+    int64_t timed_switch_utc=0;
+    int64_t timed_plan_computed_utc=0;
 };
 struct WriteReceipt {
     bool attempted=false;

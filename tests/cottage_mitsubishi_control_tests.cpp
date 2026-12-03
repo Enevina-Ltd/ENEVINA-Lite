@@ -33,7 +33,35 @@ static void shared_gate_respects_driver_limits_and_dwell() {
     assert(choose_pump_control(s,no_off,HeatTransition::Combined).gate==ControlBlock::UnsupportedCommand);
 }
 
+static void native_fallback_gate() {
+    auto s=base();s.temperature_fresh=false;s.current_setpoint_c=16;
+    s.proposal.reason=BootstrapReason::NativeThermostatFallback;
+    s.proposal.heat_setpoint_c=16;s.proposal.low_temperature_cycle=true;
+    s.proposal.requested_room_c=12;s.proposal.price_data_valid=false;
+    assert(choose_mitsubishi_control(s).gate==ControlBlock::InputsUnverified);
+    s.native_fallback_authorized=true;
+    assert(choose_mitsubishi_control(s).step==ControlStep::SetHeat);
+    s.ms_since_mode_change=15*60000-1;
+    assert(choose_mitsubishi_control(s).gate==ControlBlock::ModeDwell);
+    s.ms_since_mode_change=15*60000;
+    assert(choose_mitsubishi_control(s).step==ControlStep::SetHeat);
+    auto bad=s;bad.current_other=true;
+    assert(choose_mitsubishi_control(bad).gate==ControlBlock::InputsUnverified);
+    bad=s;bad.armed=false;
+    assert(choose_mitsubishi_control(bad).gate==ControlBlock::Disabled);
+    bad=s;bad.bridge_get_ok=false;
+    assert(choose_mitsubishi_control(bad).gate==ControlBlock::InputsUnverified);
+    bad=s;bad.temperature_fresh=true;
+    assert(choose_mitsubishi_control(bad).gate==ControlBlock::InputsUnverified);
+    bad=s;bad.proposal.action=BootstrapAction::Off;
+    assert(choose_mitsubishi_control(bad).gate==ControlBlock::InputsUnverified);
+    bad=s;bad.proposal.heat_setpoint_c=17;
+    assert(choose_mitsubishi_control(bad).gate==ControlBlock::InputsUnverified);
+    assert(choose_pump_control(s,mitsubishi_heating_limits,HeatTransition::Combined).gate==ControlBlock::InputsUnverified);
+    s.current_heat=true;assert(choose_mitsubishi_control(s).gate==ControlBlock::AlreadyApplied);
+}
 int main() {
+    native_fallback_gate();
     shared_gate_respects_driver_limits_and_dwell();
     {
         using enevina::PumpRoomMode;

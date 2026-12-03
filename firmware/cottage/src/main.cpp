@@ -24,8 +24,7 @@
 #include <cstring>
 #include <string>
 #include "cottage_config.hpp"
-#include "cottage_premium_dashboard.hpp"
-#include "cottage_dashboard_gzip.hpp"
+#include "cottage_dashboard_transport.hpp"
 #include "cottage_air_service.hpp"
 #include "cottage_network_budget.hpp"
 #include "cottage_tls_memory.hpp"
@@ -54,9 +53,12 @@
 #include "cottage/building_identification.hpp"
 #include "cottage/baseload_learning.hpp"
 #include "cottage/maintenance_cycle.hpp"
+#include "cottage/maintenance_phase.hpp"
 #include "cottage/maintenance_tariff.hpp"
 #include "cottage/model_persistence.hpp"
 #include "cottage/learning_observation.hpp"
+#include "cottage/common_request_history.hpp"
+#include "cottage_request_receipt.hpp"
 #include "cottage/mpc_arbiter.hpp"
 #include "cottage/mpc_planner.hpp"
 #include "cottage/ruuvi.hpp"
@@ -230,6 +232,22 @@ static std::atomic<int> cn105_source_proof_status{0};
 static std::atomic<uint32_t> cn105_source_proof_good{0};
 static TaskHandle_t task_sse=nullptr,task_shelly=nullptr;
 static TaskHandle_t task_ruuvi=nullptr,task_optimizer=nullptr;
+// The optimizer owns its live models. OTA asks that task for a verified
+// checkpoint; it never races a raw model pointer from the OTA task.
+static std::atomic<uint32_t> ota_learning_request{0},ota_learning_reply{0};
+static std::atomic<bool> ota_learning_saved{false};
+bool cottage_ota_checkpoint_learning() {
+    if(!task_optimizer)return false;
+    const uint32_t request=ota_learning_request.fetch_add(1)+1;
+    xTaskNotifyGive(task_optimizer);
+    const uint32_t started=millis();
+    while(ota_learning_reply.load()!=request) {
+        if(static_cast<uint32_t>(millis()-started)>=90000u)return false;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return ota_learning_saved.load();
+}
+
 static TaskHandle_t task_ota=nullptr;
 static TaskHandle_t task_history=nullptr,task_midea=nullptr,task_local_lan=nullptr;
 // Small, loop-owned boot trace. SDK minima aggregate region low-water marks;
@@ -253,6 +271,7 @@ static void boot_memory_sample(const char* stage) {
 static bool shelly_relay_on=false;
 // Production control is explicitly ARMED via local setting, never by OTA.
 static std::atomic<bool> control_armed{false};
+static std::atomic<bool> control_native_fallback_approved{false};
 // Pump identity (CN105 URL/adapter) the current arming was given for.
 static std::atomic<uint32_t> control_armed_endpoint{0};
 static std::atomic<uint32_t> control_permission_generation{0};
@@ -291,6 +310,7 @@ static std::atomic<int> control_gate{static_cast<int>(ControlBlock::Disabled)};
 static std::atomic<int> control_last_step{static_cast<int>(ControlStep::None)};
 static std::atomic<uint32_t> control_commands_sent{0};
 static std::atomic<uint32_t> control_commands_confirmed{0};
+static std::atomic<bool> control_last_dispatched_phase_stop{false};
 static std::atomic<uint32_t> control_commands_failed{0};
 static std::atomic<int64_t> control_last_command_utc{0};
 static std::atomic<int64_t> control_last_ack_utc{0};
@@ -306,6 +326,8 @@ static std::atomic<uint32_t> cn105_get_recovered_count{0};
 static std::atomic<uint32_t> cn105_get_timeout_count{0};
 // Distinguish a temporarily busy TLS/BLE network lease from a true shortage
 // of internal RAM, without weakening the existing per-GET memory limits.
+static std::atomic<uint32_t> cn105_get_connection_refused_count{0};
+static std::atomic<uint32_t> cn105_get_transport_missed_count{0};
 static std::atomic<uint32_t> cn105_get_lease_denials{0};
 static std::atomic<uint32_t> cn105_get_lease_low_memory{0};
 static std::atomic<uint32_t> cn105_get_lease_busy{0};
@@ -330,11 +352,16 @@ static bool mpc_energy_in_kwh=false;
 static bool mpc_energy_incremental=false;
 static BaseloadEstimate baseload_snapshot{}; // protected by existing lock_data
 static MaintenanceCycleReport maintenance_cycle_snapshot{}; // same existing lock
+static CycleTrial cycle_trial{}; // RAM-only, protected by lock_data
+static uint32_t next_cycle_trial_revision=0;
+static HeatPhase cycle_phase=HeatPhase::Unknown;
+static int64_t cycle_phase_utc=0;
+static uint32_t cycle_phase_request=0,cycle_phase_endpoint=0,cycle_phase_link=0;
 static MaintenanceTariffAdvice maintenance_tariff_snapshot{}; // same existing lock
 static double mpc_energy_kwh=0,mpc_cost=0,mpc_uncertainty_c=0;
 static size_t horizon_price_slots=0,horizon_weather_slots=0,horizon_slots=0;
 static HorizonLimit horizon_limit=HorizonLimit::None;
-static uint32_t mpc_solve_ms=0,mpc_solve_worst_ms=0,mpc_solves=0,mpc_solver_failures=0;
+static uint32_t mpc_solve_ms=0,mpc_solve_worst_ms=0,mpc_solves=0,mpc_solver_failures=0,mpc_infeasible_solves=0;
 static uint32_t identifier_nvs_saves=0,identifier_nvs_failures=0,identifier_nvs_skipped=0;
 static uint32_t identifier_file_saves=0,identifier_file_failures=0; // lock_data
 static std::atomic<int> identifier_checkpoint_backend{0}; // 0 none, 1 NVS, 2 LittleFS
@@ -509,6 +536,10 @@ static bool parse_cn105_proof_event(const cJSON* root,int64_t now,
         p.boot_epoch=boot;p.completed_poll_sequence=seq;
         p.uart_connected=cJSON_IsTrue(uart);
         p.complete_decoded_poll=cJSON_IsTrue(complete);
+        const auto* defrost=cJSON_GetObjectItemCaseSensitive(doc,"defrost");
+        const auto* fault=cJSON_GetObjectItemCaseSensitive(doc,"fault");
+        if(cJSON_IsBool(defrost))p.defrost=cJSON_IsTrue(defrost);
+        if(cJSON_IsBool(fault))p.fault=cJSON_IsTrue(fault);
         if(strcmp(mode->valuestring,"HEAT")==0) p.mode=ObservedPumpMode::Heat;
         else if(strcmp(mode->valuestring,"OFF")==0) p.mode=ObservedPumpMode::Off;
         else if(strcmp(mode->valuestring,"OTHER")==0) p.mode=ObservedPumpMode::Other;
@@ -536,6 +567,10 @@ static bool parse_cn105_proof_event(const cJSON* root,int64_t now,
             static_cast<uint64_t>(esp_timer_get_time()/1000),continuous);
         pump=verified;
         verified_cn105_link=link;
+        if(link.current() && now-verified.evidence.source_utc<=90 && verified.defrost.has_value())
+            cn105_defrost.note(CN105DefrostSource::VerifiedPoll,
+                *verified.defrost?CN105DefrostSignal::Defrost:CN105DefrostSignal::Other,
+                static_cast<uint64_t>(esp_timer_get_time()/1000),link.endpoint);
         if(cn105_command_link.current() && cn105_command_link.endpoint==link.endpoint &&
            cn105_command_link.wifi==link.wifi)
             cn105_command_readback.observe(verified,now);
@@ -990,13 +1025,19 @@ static BootstrapDecision bootstrap_preview(int64_t now,
            cycle.meter_identity==meter && cycle.target_c==input.desired_room_c)
             candidate=cycle.candidate;
         const auto& tariff=maintenance_tariff_snapshot;
-        if(tariff.valid && tariff.site_generation==sg && tariff.config_generation==cg &&
+        if(tariff.valid && tariff.trial_revision==0 && tariff.site_generation==sg && tariff.config_generation==cg &&
            tariff.price_revision==market.cache_revision &&
            tariff.region_generation==market.region_generation &&
            tariff.computed_utc>0 && now>=tariff.computed_utc &&
            now-tariff.computed_utc<=90 && now/900==tariff.computed_utc/900 &&
            now<tariff.price_end_utc) {
-            if(qualified_baseload) {tariff_action=tariff.action;tariff_ceiling=tariff.ceiling_c;}
+            if(qualified_baseload) {
+                tariff_action=tariff.action;tariff_ceiling=tariff.ceiling_c;
+                if(tariff_action==MaintenanceTariffAction::Coast &&
+                   (now>=tariff.next_start_utc || now>=tariff.deadline_utc ||
+                    tariff.next_start_utc>tariff.deadline_utc))
+                    tariff_action=MaintenanceTariffAction::None;
+            }
             input.maintenance_tariff_cost_priority=tariff.avoid_exploration;
         }
         xSemaphoreGive(lock_data);
@@ -1074,12 +1115,58 @@ static bool wired_pump_selected() {
 static bool uses_common_pump_state() {
     return direct_lan_pump_selected() || wired_pump_selected();
 }
+// Adapter workers offer intermediate receipts without additional I/O.
+static CommonRequestHistory common_request_history;
+void cottage_record_learning_request(const enevina::PumpRoomState& sample) {
+    xSemaphoreTake(lock_data,portMAX_DELAY);
+    common_request_history.observe(sample);
+    xSemaphoreGive(lock_data);
+}
 static bool local_control_transport_ready() {
     return wired_pump_selected() || (wifi_ok.load() && clock_ok());
 }
 static bool known_heating_mode(const enevina::PumpRoomState& state) {
     return !state.command_unconfirmed && (state.mode==enevina::PumpRoomMode::Off ||
         (state.mode==enevina::PumpRoomMode::Heat && std::isfinite(state.setpoint_c)));
+}
+// Caller holds lock_data. This includes proof freshness and the current link,
+// independently of how long the browser has had a status page open.
+static bool current_cycle_pump_proof(int64_t now,const enevina::PumpRoomState& state) {
+    return state.protocol==enevina::PumpRoomProtocol::Cn105EspHome &&
+        verified_cn105_link.current() && verified_cn105_link.endpoint==state.endpoint_generation &&
+        verified_cn105_link.wifi==state.link_generation && valid_cn105(pump,now,90) &&
+        pump.evidence.source_time_verified &&
+        ((pump.mode==ObservedPumpMode::Heat && state.mode==enevina::PumpRoomMode::Heat &&
+          std::fabs(pump.setpoint_c-state.setpoint_c)<0.001) ||
+         (pump.mode==ObservedPumpMode::Off && state.mode==enevina::PumpRoomMode::Off));
+}
+static bool current_bridge_phase_proof(int64_t now,Cn105LinkIdentity link) {
+    return verified_cn105_link.current() && verified_cn105_link.endpoint==link.endpoint &&
+        verified_cn105_link.wifi==link.wifi && valid_cn105(pump,now,90) &&
+        pump.evidence.source_time_verified;
+}
+static bool current_adapter_phase(int64_t now,const enevina::PumpRoomState& state) {
+    return known_heating_mode(state) && (state.source==enevina::PumpStateSource::VerifiedBus || state.source==enevina::PumpStateSource::DirectLan) &&
+        enevina::assess_measurement(state.evidence,now,90)==enevina::MeasurementQuality::VerifiedFresh;
+}
+static uint64_t cycle_monotonic_ms() {return static_cast<uint64_t>(esp_timer_get_time()/1000);}
+static bool current_cycle_trial(int64_t now,const enevina::PumpRoomState& state,
+        uint32_t site,uint32_t config) {
+    return clock_ok() && cycle_trial.current(now,cycle_monotonic_ms(),site,config,
+            control_permission_generation.load()) &&
+        state.endpoint_generation==cycle_trial.endpoint && state.link_generation==cycle_trial.link;
+}
+static PlanForecastIdentity plan_forecast_identity(const enevina_firmware::MarketStatus& price,
+        const enevina_firmware::WeatherStatus& weather) {
+    return {true,price.cache_revision,price.region_generation,weather.cache_revision};
+}
+static bool plan_forecast_current(int64_t now,const enevina_firmware::MarketStatus& price,
+        const enevina_firmware::WeatherStatus& weather) {
+    return price.clock_trusted && price.current_price_valid &&
+        price.last_fetch_utc>0 && price.last_fetch_utc<=now &&
+        now-price.last_fetch_utc<=36*3600 && price.valid_until_utc>=now/900*900+900 &&
+        weather.available && weather.fetched_utc>0 && weather.fetched_utc<=now &&
+        now-weather.fetched_utc<=6*3600 && weather.valid_until_utc>=now/900*900+900;
 }
 // ONE proposal for the physical control path: a calibrated, current MPC
 // plan's first decision, otherwise the price controller, which itself falls
@@ -1095,14 +1182,77 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     const bool midea=cottage_midea_selected();
     const auto state=optimizer_pump_state(now,midea);
     in.bootstrap=bootstrap_preview(now,t,state.heating);
+    const auto trial_market=enevina_firmware::market_status();
+    const auto plan_weather=enevina_firmware::weather_status();
+    in.forecast=plan_forecast_identity(trial_market,plan_weather);
+    in.forecast_current=plan_forecast_current(now,trial_market,plan_weather);
     xSemaphoreTake(lock_data,portMAX_DELAY);
     in.calibration=calibration_snapshot.state;
-    in.calibrated=calibration_snapshot.state==CalibrationState::Calibrated;
+    in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;
+    in.model_revision=calibration_snapshot.revision;
     in.plan=mpc_plan;
+    if(in.plan.maintenance_storage)
+        in.stable_off_validated_slots=qualify_stable_off_horizon(calibration_snapshot,now,in.indoor_c);
+    const bool verified_pump=current_cycle_pump_proof(now,state);
+    const bool adapter_phase=current_adapter_phase(now,state);
+    const bool verified_fault=verified_pump?pump.fault==true:adapter_phase && state.fault==true;
+    const bool verified_interruption=verified_fault ||
+        (verified_pump?pump.defrost==true:adapter_phase && state.defrosting==true);
+    const int64_t source_utc=verified_pump?pump.evidence.source_utc:adapter_phase?state.evidence.source_utc:0;
+    const bool trial_active=current_cycle_trial(now,state,in.settings_generation,in.config_generation);
+    if(trial_active && known_heating_mode(state) && in.temperature_fresh &&
+       in.bootstrap.below_native_minimum_cycle) {
+        in.cycle_trial_revision=cycle_trial.revision;
+        const auto phase=verified_interruption?(verified_fault?HeatPhase::Fault:HeatPhase::Defrost):
+            cycle_phase_utc==source_utc && cycle_phase_utc>0 &&
+            now>=cycle_phase_utc && now-cycle_phase_utc<=90 &&
+            cycle_phase_request==state.request_generation &&
+            cycle_phase_endpoint==state.endpoint_generation && cycle_phase_link==state.link_generation?
+                cycle_phase:HeatPhase::Unknown;
+        const auto native=state.heating.quantized(state.heating.minimum_c);
+        if(cycle_trial.strategy!=CycleStrategy::Forecast || t.indoor_c>=cycle_trial.upper ||
+           t.indoor_c<=cycle_trial.lower || in.bootstrap.maintenance_ceiling_c>cycle_trial.upper) {
+            auto selected=cycle_trial;
+            if(selected.strategy==CycleStrategy::Forecast)selected.strategy=CycleStrategy::Short;
+            TrialStartTiming timing=TrialStartTiming::Normal;
+            const auto& tariff=maintenance_tariff_snapshot;
+            // Only the start of an OFF natural cycle may be price-shifted.
+            // Recheck freshness and the same authorized trial at dispatch.
+            if(natural_trial_strategy(selected.strategy) && tariff.valid && tariff.model_based &&
+               tariff.trial_revision==cycle_trial.revision &&
+               tariff.site_generation==in.settings_generation && tariff.config_generation==in.config_generation &&
+               tariff.price_revision==trial_market.cache_revision && tariff.region_generation==trial_market.region_generation &&
+               now>=tariff.computed_utc && now-tariff.computed_utc<=90 &&
+               now/900==tariff.computed_utc/900 && now<tariff.price_end_utc &&
+               baseload_current(baseload_snapshot,tariff.meter_identity,now)) {
+                if(tariff.action==MaintenanceTariffAction::Preheat)timing=TrialStartTiming::Preheat;
+                if(tariff.action==MaintenanceTariffAction::Coast && now<tariff.deadline_utc &&
+                   tariff.next_start_utc>now)timing=TrialStartTiming::Coast;
+            }
+            in.bootstrap=cycle_trial_proposal(in.bootstrap,selected,t.indoor_c,
+                state.mode==enevina::PumpRoomMode::Heat,native,phase,timing);
+            in.plan={};
+        } else if(in.plan.band.upper_c>cycle_trial.upper || in.plan.band.lower_c<cycle_trial.lower) {
+            in.plan={};
+        }
+    }
+    if(verified_fault) {
+        in.bootstrap.action=BootstrapAction::Hold;
+        in.bootstrap.heat_setpoint_c=0;
+        in.plan={};
+    }
     xSemaphoreGive(lock_data);
     if(!wifi_ok.load() || !clock_ok() || c23_mode_config().mode==CottageMode::Drying)in.plan={};
     in.mode_generation=state.request_generation;
     in.pump_state_known=known_heating_mode(state);
+    in.timed_actuation_ready=midea && state.protocol==enevina::PumpRoomProtocol::MideaV3Ac &&
+        cottage_midea_automatic_enabled() && clock_ok() && !cottage_ota_network_maintenance();
+    in.monotonic_ms=cycle_monotonic_ms();
+    in.pump_endpoint_generation=state.endpoint_generation;
+    in.pump_link_generation=state.link_generation;
+    in.pump_config_generation=state.configuration_generation;
+    in.automatic_queued_utc=state.automatic_queued_utc;
+    in.automatic_confirmed_utc=state.automatic_confirmed_utc;
     in.pump_gateway_request=state.protocol==enevina::PumpRoomProtocol::Cn105EspHome &&
         state.source==enevina::PumpStateSource::Gateway;
     in.pump_heat=state.mode==enevina::PumpRoomMode::Heat;
@@ -1111,8 +1261,23 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
         in.defrost_reports=defrost.generation;
         in.pump_defrost_hold=cn105_defrost_defer_write(defrost,in.pump_heat);
     }
+    in.pump_defrost_hold=in.pump_defrost_hold || verified_interruption;
     in.pump_setpoint_c=state.setpoint_c;
     in.pump_limits=state.heating;
+    const auto hold=c23_mode_config();
+    in.native_fallback_target_c=hold.hold_target_c;
+    // Permission belongs to this image and gateway endpoint. Do not invent
+    // a sensor reading, do not commandeer other modes or other adapters,
+    // and never override a separately approved trial or hard upper limit.
+    in.native_fallback_allowed=control_native_fallback_approved.load() &&
+        control_armed.load() && control_armed_endpoint.load()==site_settings_endpoint_generation() &&
+        wifi_ok.load() && clock_ok() && !cottage_ota_network_maintenance() &&
+        c23_config_storage_verified() && cn105_selected() &&
+        hold.mode==CottageMode::Hold && !trial_active && !verified_fault &&
+        site_room_temperature_config().source==RoomTemperatureSource::Ruuvi && c23_indoor_bound() &&
+        mode_comfort_limits_fit(site_settings_snapshot(),hold) &&
+        in.settings_generation==site_settings_generation() &&
+        in.config_generation==c23_config_generation();
     in.own_transition_confirmed=in.plan.has_plan && (uses_common_pump_state()?
         state.automatic_queued_utc>=in.plan.computed_utc &&
         state.automatic_confirmed_utc>=state.automatic_queued_utc &&
@@ -1123,6 +1288,7 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     return in;
 }
 static bool mpc_state_read_back(const ArbiterInput& in) {
+    if(in.plan.within_first_quarter.minute)return timed_request_confirmed(in);
     return in.own_transition_confirmed && in.pump_state_known &&
         in.pump_heat==in.plan.first_heat &&
         (!in.plan.first_heat ||
@@ -1133,7 +1299,8 @@ static BootstrapDecision active_control_proposal(int64_t now,const TemperatureSa
                                                  bool* fallback_price_valid=nullptr) {
     const ArbiterInput input=build_arbiter_input(now,t);
     if(fallback_price_valid)*fallback_price_valid=input.bootstrap.price_data_valid;
-    const ArbiterOutput out=arbitrate(input);
+    ArbiterOutput out=arbitrate(input);
+    out.proposal.cycle_trial_revision=input.cycle_trial_revision;
     if(detail) *detail=out;
     return out.proposal;
 }
@@ -1219,7 +1386,10 @@ static TemperatureSample selected_room_sample(int64_t now) {
     return selected_room_sample(now,site_room_temperature_config());
 }
 static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target) {
+    static_assert(cn105_http_connection_refused==HTTPC_ERROR_CONNECTION_REFUSED,
+                  "HTTPClient connection error identity");
     const Cn105LinkIdentity link{site_settings_endpoint_generation(),cottage_wifi_link_generation()};
+    bool transport_missed=false;
     const auto perform=[&]()->bool {
     if(!cn105_selected()) return false;
     const String url=cn105_local_url(
@@ -1230,6 +1400,9 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
     // though the CN105 ESPHome gateway stayed healthy. Retry only READS
     // after transport timeouts, never physical POST commands.
     for(unsigned attempt=0;attempt<cn105_read_max_attempts;++attempt) {
+        // Each attempt classifies its own failure. A later invalid reply
+        // must never inherit an earlier transport-only failure classification.
+        transport_missed=false;
         int code=0;
         bool verified=false;
         {
@@ -1244,6 +1417,8 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
                 control_get_http_code.store(0);
                 cn105_get_lease_denials.fetch_add(1);
                 const auto& detail=lease.diagnostic();
+                transport_missed=detail.failure==enevina_firmware::NetworkBudgetFailure::LowMemory ||
+                    detail.failure==enevina_firmware::NetworkBudgetFailure::MutexBusy;
                 cn105_get_last_free_internal.store(detail.free_internal);
                 cn105_get_last_largest_internal.store(detail.largest_internal);
                 if(detail.failure==enevina_firmware::NetworkBudgetFailure::LowMemory)
@@ -1276,6 +1451,8 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
             control_get_http_code.store(code);
             if(code==cn105_http_read_timeout)
                 cn105_get_timeout_count.fetch_add(1);
+            if(code==cn105_http_connection_refused)
+                cn105_get_connection_refused_count.fetch_add(1);
             const int body_size=req.getSize();
             if(code==200 && body_size>0 && body_size<1800 &&
                cottage_cn105_peer_matches(site_settings_snapshot().cn105_url)) {
@@ -1316,8 +1493,10 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
             if(attempt>0)cn105_get_recovered_count.fetch_add(1);
             return true;
         }
-        // Reject malformed/unauthorized/non-200 responses; only -11 (HTTP
-        // read timeout) and -5 (connection lost) are transient retry cases.
+        // A failed TCP connection (-1), lost connection (-5) or read
+        // timeout (-11) is transport-only. Reject all malformed/HTTP
+        // error replies without manufacturing continuity.
+        transport_missed=cn105_read_retryable(code);
         if(!cn105_should_retry_read(code,attempt) || !wifi_ok.load())
             return false;
         cn105_get_retry_count.fetch_add(1);
@@ -1332,8 +1511,13 @@ static bool cn105_bridge_get(enevina::PumpRoomMode& observed_mode,double& target
     const bool current=ok && link.current() && wifi_ok.load() && clock_ok() &&
         !cottage_ota_network_maintenance();
     const bool observed=current && cn105_gateway_requests.note_mode(observed_mode,target,utc,ms,link.endpoint,link.wifi);
-    if(!observed)cn105_gateway_requests.invalidate();
-    else control_last_bridge_read_utc.store(utc);
+    if(!observed) {
+        if(!ok && transport_missed && link.current() && wifi_ok.load() &&
+           clock_ok() && !cottage_ota_network_maintenance()) {
+            cn105_get_transport_missed_count.fetch_add(1);
+            cn105_gateway_requests.missed_poll(utc,ms,link.endpoint,link.wifi);
+        } else cn105_gateway_requests.invalidate();
+    } else control_last_bridge_read_utc.store(utc);
     xSemaphoreGive(lock_data);
     return observed;
 }
@@ -1532,8 +1716,16 @@ static bool expected_control_proposal_current(BootstrapAction expected,double ta
          std::fabs(current.heat_setpoint_c-target_c)<=0.001));
 }
 
-bool cottage_midea_automatic_proposal_current(BootstrapAction expected,double target_c) {
-    return expected_control_proposal_current(expected,target_c);
+bool cottage_midea_automatic_proposal_current(BootstrapAction expected,double target_c,
+        int64_t timed_switch_utc,int64_t timed_plan_computed_utc) {
+    const auto now=time(nullptr);
+    const auto current=active_control_proposal(now,selected_room_sample(now));
+    return current.timed_switch_utc==timed_switch_utc &&
+        current.timed_plan_computed_utc==timed_plan_computed_utc &&
+        (!timed_switch_utc || (now>=timed_switch_utc && now<timed_switch_utc+timed_request_window_s)) &&
+        current.action==expected && (expected==BootstrapAction::Off ||
+        (expected==BootstrapAction::HeatSetpoint &&
+         std::fabs(current.heat_setpoint_c-target_c)<=0.001));
 }
 static bool queued_proposal_current(uint32_t authorization,uint32_t config,
         uint32_t settings,const BootstrapDecision& proposal,bool enabled) {
@@ -1593,7 +1785,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
                               uint32_t authorization_generation,uint32_t config_generation,
                               uint32_t site_generation,Cn105LinkIdentity link,
                               ControlStep step,double required_target,
-                              enevina::PumpRoomMode expected_mode,double expected_setpoint) {
+                              enevina::PumpRoomMode expected_mode,double expected_setpoint,bool native_handoff) {
     control_post_stage.store(1);
     control_post_http_code.store(0);
     if(!cn105_selected())return false;
@@ -1614,8 +1806,11 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
     // A direct CN105 HTTP GET is the live device check. An unrelated SSE
     // heartbeat or a proprietary "Verified Snapshot" is not required.
     const CottageMode current_mode=c23_mode_config().mode;
-    if(current_mode!=CottageMode::Cold &&
-       !valid_temperature(current_temp,now))return false;
+    if(native_handoff) {
+        if(current_mode!=CottageMode::Hold || !control_native_fallback_approved.load() ||
+           valid_temperature(current_temp,now) || required_target!=cn105_minimum_heat_setpoint_c ||
+           step==ControlStep::SetOff)return false;
+    } else if(current_mode!=CottageMode::Cold && !valid_temperature(current_temp,now))return false;
     auto bridge_mode=enevina::PumpRoomMode::Unknown;double bridge_setpoint=0;
     if(!cn105_bridge_get(bridge_mode,bridge_setpoint)) {
         control_post_stage.store(-3);return false;
@@ -1646,6 +1841,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
         control_gate.store(static_cast<int>(ControlBlock::DefrostHold));
         control_post_stage.store(-9);return false;
     }
+    if(native_thermostat_fallback(latest)!=native_handoff)return false;
     if((step==ControlStep::Setpoint || step==ControlStep::SetHeat) &&
        (latest.action!=BootstrapAction::HeatSetpoint ||
         std::fabs(latest.heat_setpoint_c-required_target)>0.001))return false;
@@ -1672,6 +1868,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
         control_gate.store(static_cast<int>(ControlBlock::DefrostHold));
         control_post_stage.store(-9);return false;
     }
+    if(native_thermostat_fallback(refreshed)!=native_handoff)return false;
     if((step==ControlStep::Setpoint || step==ControlStep::SetHeat) &&
        (refreshed.action!=BootstrapAction::HeatSetpoint ||
         std::fabs(refreshed.heat_setpoint_c-required_target)>0.001))
@@ -1693,12 +1890,33 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
     req.addHeader("Content-Length","0");
     control_post_stage.store(5);
     // Last cancellation point after all potentially blocking preparation.
+    // Ruuvi recovery cancels a pending handoff; it is not replaced by a
+    // guessed measurement. No lock is held while selecting the sensor.
+    const int64_t final_now=time(nullptr);
+    const bool final_fresh=valid_temperature(selected_room_sample(final_now),final_now);
+    const bool sensor_policy_current=native_handoff?
+        !final_fresh && control_native_fallback_approved.load():
+        current_mode==CottageMode::Cold || final_fresh;
     xSemaphoreTake(lock_data,portMAX_DELAY);
     // SSE can report defrost after the optional preflight GET. The final
     // authorization check uses that same tracker under the existing lock.
     const bool defrost_hold=cn105_defrost_defer_write(cn105_defrost.view(
         static_cast<uint64_t>(esp_timer_get_time()/1000),link.endpoint),bridge_heat);
-    const bool dispatch=!defrost_hold &&
+    const auto dispatch_utc=time(nullptr);
+    const bool proven=current_bridge_phase_proof(dispatch_utc,link);
+    const bool proven_interruption=proven && (pump.fault==true || (bridge_heat && pump.defrost==true));
+    const bool phase_stop=refreshed.reason==BootstrapReason::ThermostatCycleEnd ||
+        refreshed.reason==BootstrapReason::ModulationCycleEnd;
+    const bool live_trial=cycle_trial.current(dispatch_utc,cycle_monotonic_ms(),
+        site_generation,config_generation,authorization_generation) &&
+        cycle_trial.endpoint==link.endpoint && cycle_trial.link==link.wifi;
+    const bool same_trial=(live_trial?cycle_trial.revision:0)==refreshed.cycle_trial_revision;
+    const bool still_at_cycle_end=!phase_stop ||
+        (proven && pump.defrost==false && cycle_phase_utc==pump.evidence.source_utc &&
+         cycle_phase_endpoint==link.endpoint && cycle_phase_link==link.wifi &&
+         (cycle_phase==HeatPhase::ThermostatStop ||
+          (cycle_phase==HeatPhase::Modulating && refreshed.reason==BootstrapReason::ModulationCycleEnd)));
+    const bool dispatch=!defrost_hold && !proven_interruption && sensor_policy_current && same_trial && still_at_cycle_end &&
         mode_change_allowed(step,control_ms_since_mode_change(),mitsubishi_min_mode_dwell_ms,refreshed,true) &&
         control_armed.load() && c23_config_storage_verified() &&
         control_permission_generation.load()==authorization_generation &&
@@ -1709,11 +1927,13 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
         control_armed_endpoint.load()==cn105_command_link.endpoint;
     if(dispatch) {
         const int64_t sent_utc=time(nullptr);
-        cn105_command_readback.sent={step,required_target,sent_utc};
+        cn105_command_readback.sent={step,required_target,sent_utc,
+            static_cast<uint64_t>(esp_timer_get_time()/1000)};
         cn105_reconciliation.unresolved(authorization_generation,
             step==ControlStep::SetOff?enevina::PumpRoomMode::Off:
             step==ControlStep::SetHeat || bridge_heat?enevina::PumpRoomMode::Heat:enevina::PumpRoomMode::Off,
             step!=ControlStep::SetOff,required_target);
+        control_last_dispatched_phase_stop.store(step==ControlStep::SetOff && phase_stop);
         control_last_step.store(static_cast<int>(step));
         control_last_command_utc.store(sent_utc);
         control_commands_sent.fetch_add(1);
@@ -1724,7 +1944,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
     xSemaphoreGive(lock_data);
     if(!dispatch) {
         req.end();
-        if(defrost_hold) {
+        if(defrost_hold || proven_interruption) {
             control_gate.store(static_cast<int>(ControlBlock::DefrostHold));
             control_post_stage.store(-9);
         }
@@ -1796,6 +2016,7 @@ static bool control_save_user_arm(const StoredControlIntent& record) {
 // endpoint. The current physical command is stopped first, then the previous
 // device-specific NVS authorization is durably revoked.
 bool cottage_control_revoke_saved_intent() {
+    control_native_fallback_approved.store(false);
     control_armed.store(false);
     control_permission_generation.fetch_add(1);
     uint8_t digest[32]{};
@@ -1848,6 +2069,8 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     const auto sample=selected_room_sample(now);
     ArbiterOutput arbitration{};
     const auto proposal=active_control_proposal(now,sample,&arbitration);
+    const bool native_handoff=native_thermostat_fallback(proposal) &&
+        arbitration.source==ProposalSource::NativeThermostat;
     xSemaphoreTake(lock_data,portMAX_DELAY);
     last_arbiter=arbitration;
     xSemaphoreGive(lock_data);
@@ -1857,7 +2080,7 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     // CN105 direct GET is authoritative enough for this local pilot;
     // optional SSE callbacks do not block physical control.
     if((mode.mode!=CottageMode::Cold &&
-        !control_temperature_fresh(sample,now)) ||
+        !control_temperature_fresh(sample,now) && !native_handoff) ||
        proposal.action==BootstrapAction::Unavailable) {
         control_gate.store(static_cast<int>(ControlBlock::InputsUnverified));
         return;
@@ -1871,6 +2094,7 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
           mode.mode==CottageMode::Occupied);
     candidate.temperature_fresh=mode.mode==CottageMode::Cold ||
                                 control_temperature_fresh(sample,now);
+    candidate.native_fallback_authorized=native_handoff;
     candidate.market_fresh=proposal.action!=BootstrapAction::Unavailable;
     candidate.proposal=proposal;
     if(midea) {
@@ -1956,10 +2180,12 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     }
     // Preflight GET can block: old sensor, mode and user authorization
     // snapshots must never be carried into the physical POST.
+    const auto preflight_now=time(nullptr);
+    const bool preflight_fresh=valid_temperature(selected_room_sample(preflight_now),preflight_now);
     if(!control_armed.load() ||
        config_generation!=c23_config_generation() ||
        site_generation!=site_settings_generation() ||
-       (mode.mode!=CottageMode::Cold && !selected_room_sample(time(nullptr)).received)) {
+       (mode.mode!=CottageMode::Cold && (preflight_fresh==native_handoff))) {
         control_gate.store(static_cast<int>(ControlBlock::InputsUnverified));
         return;
     }
@@ -2000,7 +2226,7 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
     cn105_command_readback.requested={decision.step,decision.target_c,now};
     xSemaphoreGive(lock_data);
     const bool sent=cn105_bridge_post(request,authorization_generation,config_generation,
-        site_generation,link,decision.step,decision.target_c,bridge.mode,bridge.setpoint_c);
+        site_generation,link,decision.step,decision.target_c,bridge.mode,bridge.setpoint_c,native_handoff);
     // A protective deferral is not a failed physical command: nothing was sent.
     // A cancelled/preflight-failed request was not a physical write.
     const int post_stage=control_post_stage.load();
@@ -2033,6 +2259,8 @@ static void cottage_control_tick(const enevina::PumpRoomState& bridge) {
         const int64_t ack_utc=time(nullptr);
         xSemaphoreTake(lock_data,portMAX_DELAY);
         cn105_reconciliation.clear();
+        cn105_gateway_requests.note_confirmed_command(decision.step,decision.target_c,
+            cn105_command_readback.sent.utc,ack_utc,cn105_command_readback.sent.monotonic_ms);
         cn105_history_ack={static_cast<uint32_t>(ack_utc),
             static_cast<uint8_t>(decision.step),static_cast<uint8_t>(arbitration.source),
             static_cast<uint16_t>(std::lround(decision.target_c*10))};
@@ -2067,6 +2295,7 @@ static void cottage_control_registration() {
     // A new OTA image (including pending validation) does NOT inherit it.
     // The pump identity AND the full running firmware image must match.
     control_armed.store(false);
+    control_native_fallback_approved.store(false);
     uint8_t running_image_sha256[32]{};
     const bool valid_image=control_current_image_sha256(
         running_image_sha256);
@@ -2080,6 +2309,7 @@ static void cottage_control_registration() {
 
     Preferences prefs;
     bool restore=false;
+    bool restore_native=false;
     bool must_revoke=false;
     if(prefs.begin("cottage_ctl",true)) {
         StoredControlIntent saved{};
@@ -2089,6 +2319,8 @@ static void cottage_control_registration() {
             restore=cn105_selected() && valid_image && !activating_ota &&
                 control_intent_restorable(saved,site_settings_snapshot(),
                                           running_image_sha256,site_pump_epoch());
+            restore_native=restore && control_intent_native_fallback(saved,
+                site_settings_snapshot(),running_image_sha256,site_pump_epoch());
             must_revoke=saved.enabled!=0 && !restore;
         } else if(stored_size!=0) {
             // An older / incompatible authorization is never inherited.
@@ -2103,6 +2335,7 @@ static void cottage_control_registration() {
     if(restore)control_mode_history.reset(millis());
     if(must_revoke && !cottage_control_revoke_saved_intent())
         Serial.println("CONTROL_WARN: stale authorization revoke failed");
+    control_native_fallback_approved.store(restore_native && !must_revoke);
     control_armed.store(restore && !must_revoke);
     web.on("/api/control/arm",HTTP_POST,[]() {
         if(!cottage_wifi_require_home_lan(web))return;
@@ -2117,6 +2350,17 @@ static void cottage_control_registration() {
             return;
         }
         const bool requested=web.arg("enabled")=="true";
+        if(web.hasArg("native_fallback_16") &&
+           web.arg("native_fallback_16")!="true" && web.arg("native_fallback_16")!="false") {
+            web.send(400,"application/json","{\"saved\":false}");return;
+        }
+        const bool native=requested && web.arg("native_fallback_16")=="true";
+        if(native && (!cn105_selected() || !web.hasArg("connection") ||
+           site_room_temperature_config().source!=RoomTemperatureSource::Ruuvi ||
+           !c23_indoor_bound() || owner_comfort_limits().max_c!=0)) {
+            web.send(409,"application/json","{\"saved\":false,\"error\":\"NATIVE_FALLBACK_NOT_ELIGIBLE\"}");
+            return;
+        }
         const bool midea=cottage_midea_selected();
         if(web.hasArg("connection") && web.arg("connection")!=control_connection_key(midea)) {
             web.send(409,"application/json","{\"saved\":false,\"error\":\"CONNECTION_CHANGED\"}");
@@ -2199,17 +2443,19 @@ static void cottage_control_registration() {
                 control_armed_panasonic_revision.store(cottage_panasonic_configuration_generation());
                 control_armed_panasonic_bus.store(cottage_panasonic_bus_generation());
             }
+            control_native_fallback_approved.store(false);
             control_armed.store(requested);
             web.send(200,"application/json","{\"saved\":true}");
             return;
         }
         // Honor a stop immediately, even if NVS cannot save it for reboot.
         if(!requested) {
+            control_native_fallback_approved.store(false);
             control_armed.store(false);
             control_permission_generation.fetch_add(1);
         }
         const auto record=control_intent_for(
-            site_settings_snapshot(),requested && allowed,digest,site_pump_epoch());
+            site_settings_snapshot(),requested && allowed,digest,site_pump_epoch(),native);
         // Exact pump/adapter AND signed/USB image identity together.
         // Reclaim only re-fetchable forecast/price caches on an explicitly
         // authorized user request when durable NVS authorization cannot fit.
@@ -2217,6 +2463,7 @@ static void cottage_control_registration() {
         if(stored && requested) {
             control_armed_endpoint.store(site_settings_endpoint_generation());
             control_permission_generation.fetch_add(1);
+            control_native_fallback_approved.store(native);
             control_armed.store(true);
         }
         web.send(stored?200:500,"application/json",
@@ -2306,37 +2553,64 @@ static uint32_t maintenance_tariff_identity(const SiteSettings& s) {
     return h?h:1;
 }
 static std::atomic<bool> identifier_reset_requested{false};
-static bool identifier_load(BuildingIdentifier& id,uint32_t identity,uint32_t legacy) {
+// Only the optimizer task reads/writes checkpoints. Keep the validation
+// generation paired with the currently durable primary model. Writing the
+// other generation first preserves the old matched pair through power loss.
+static int identifier_validation_slot[2]={-1,-1};
+static void identifier_load_validation(BuildingIdentifier& id,uint32_t identity,uint64_t fingerprint) {
+    constexpr size_t cap=BuildingIdentifier::validation_blob_capacity;
+    auto* v=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    if(!v)return;
+    for(unsigned i=0;i<2;++i) {
+        size_t used=0;
+        if(enevina_firmware::history_validation_read(id.variable_setpoints(),i,v,cap,used)==CheckpointRead::Read &&
+           id.load_validation(identity,fingerprint,v,used)) {
+            identifier_validation_slot[id.variable_setpoints()?1:0]=static_cast<int>(i);break;
+        }
+    }
+    heap_caps_free(v);
+}
+static uint32_t identifier_load(BuildingIdentifier& id,uint32_t identity,uint32_t legacy) {
+    identifier_validation_slot[id.variable_setpoints()?1:0]=-1;
     identifier_checkpoint_backend.store(0);
     constexpr size_t cap=BuildingIdentifier::blob_capacity;
     auto* file_buf=static_cast<uint8_t*>(heap_caps_malloc(cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-    if(!file_buf)return false;
+    if(!file_buf)return 0;
     size_t used=0;
     const auto file=enevina_firmware::history_model_read(id.variable_setpoints(),file_buf,cap,used);
-    const bool restored=file==CheckpointRead::Read &&
-        restore_model_binding(identity,legacy,[&](uint32_t key){return id.load(key,file_buf,used);});
+    const uint32_t restored=file==CheckpointRead::Read?
+        restore_model_binding(identity,legacy,[&](uint32_t key){return id.load(key,file_buf,used);}):0;
+    const uint64_t model_fingerprint=restored?BuildingIdentifier::checkpoint_fingerprint(file_buf,used):0;
     heap_caps_free(file_buf);
-    if(restored) {identifier_checkpoint_backend.store(2);return true;}
+    if(restored) {
+        // Missing/mismatched/corrupt validation must not erase the valid
+        // legacy RLS image. Requalify horizons instead of inventing evidence.
+        identifier_load_validation(id,restored,model_fingerprint);
+        identifier_checkpoint_backend.store(2);return restored;
+    }
     // A present-but-invalid or unreadable authoritative file is not an
     // absent file. Do not resurrect an older NVS model in that case.
-    if(file!=CheckpointRead::Missing)return false;
+    if(file!=CheckpointRead::Missing)return 0;
     // Migration from previously shipped firmware, when no file exists.
     Preferences prefs;
-    if(!prefs.begin("cottage_mdl",true)) return false;
+    if(!prefs.begin("cottage_mdl",true)) return 0;
     const char* key=model_blob_key(id.variable_setpoints());
     const size_t n=prefs.getBytesLength(key);
-    bool ok=false;
+    uint32_t restored_nvs=0;
     if(n>0 && n<=BuildingIdentifier::blob_capacity) {
         auto* buf=static_cast<uint8_t*>(heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
         if(buf) {
-            ok=prefs.getBytes(key,buf,n)==n &&
-                restore_model_binding(identity,legacy,[&](uint32_t binding){return id.load(binding,buf,n);});
+            if(prefs.getBytes(key,buf,n)==n)
+                restored_nvs=restore_model_binding(identity,legacy,[&](uint32_t candidate) {
+                    return id.load(candidate,buf,n);
+                });
+            if(restored_nvs)identifier_load_validation(id,restored_nvs,BuildingIdentifier::checkpoint_fingerprint(buf,n));
             heap_caps_free(buf);
         }
     }
     prefs.end();
-    if(ok)identifier_checkpoint_backend.store(1);
-    return ok;
+    if(restored_nvs)identifier_checkpoint_backend.store(1);
+    return restored_nvs;
 }
 static bool identifier_restore(BuildingIdentifier& id,uint32_t site_identity,uint32_t reset_epoch) {
     const uint32_t current=model_store_identity(site_identity,reset_epoch);
@@ -2360,7 +2634,20 @@ static ModelStore identifier_store(const BuildingIdentifier& id,uint32_t identit
     const bool known=nvs_get_stats(nullptr,&stats)==ESP_OK;
     identifier_nvs_required_entries.store(static_cast<uint32_t>(2*entries+128));
     identifier_nvs_free_entries.store(known?static_cast<int32_t>(stats.free_entries):-1);
-    if(enevina_firmware::history_model_write(id.variable_setpoints(),buf,used)) {
+    constexpr size_t vcap=BuildingIdentifier::validation_blob_capacity;
+    auto* validation=static_cast<uint8_t*>(heap_caps_malloc(vcap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    size_t vused=0;
+    int& durable_slot=identifier_validation_slot[id.variable_setpoints()?1:0];
+    const unsigned next_slot=durable_slot==0?1u:0u;
+    const bool validation_saved=validation &&
+        id.save_validation(identity,BuildingIdentifier::checkpoint_fingerprint(buf,used),validation,vcap,vused) &&
+        enevina_firmware::history_validation_write(id.variable_setpoints(),next_slot,validation,vused);
+    heap_caps_free(validation);
+    if(!validation_saved && enevina_firmware::history_model_present(id.variable_setpoints())) {
+        heap_caps_free(buf);return ModelStore::FileFailed;
+    }
+    if(validation_saved && enevina_firmware::history_model_write(id.variable_setpoints(),buf,used)) {
+        durable_slot=static_cast<int>(next_slot);
         heap_caps_free(buf);identifier_checkpoint_backend.store(2);
         return ModelStore::StoredFile;
     }
@@ -2394,8 +2681,11 @@ static ModelStore identifier_store(const BuildingIdentifier& id,uint32_t identit
         ok=err==ESP_OK;
     }
     heap_caps_free(buf);
-    if(ok)identifier_checkpoint_backend.store(1);
-    return ok?ModelStore::Stored:ModelStore::Failed;
+    if(ok) {
+        identifier_checkpoint_backend.store(1);
+        if(validation_saved)durable_slot=static_cast<int>(next_slot);
+    }
+    return ok?(validation_saved?ModelStore::Stored:ModelStore::FileFailed):ModelStore::Failed;
 }
 // NVS side of the verifiable model reset (cottage/model_persistence.hpp):
 // the learned model is bound to a persistent "reset epoch" so that a failed
@@ -2476,6 +2766,7 @@ struct LearningSlot {
     int64_t indoor_utc=0,observed_utc=0;
     uint64_t observed_ms=0;
     bool outdoor_ok=false;double outdoor_c=0;
+    int64_t weather_fetched_utc=0;
     uint32_t commands_sent=0,commands_confirmed=0,commands_failed=0;
     uint32_t config_generation=0,site_generation=0;
     bool energy_ok=false,energy_relay_on=false;double total_wh=0;int64_t energy_utc=0;
@@ -2521,7 +2812,15 @@ static void optimizer_worker(void*) {
     if(aligned) for(size_t i=0;i<200;++i) new(aligned+i) Spot15();
     if(hz) new(hz) HorizonResult();
     if(rows) for(size_t i=0;i<max_horizon_slots;++i) new(rows+i) PlanRow();
-    if(!prices || !weather || !aligned || !hz || !rows || !trend || !id)
+    struct OptimizerReportScratch {
+        CalibrationReport learned{};
+        PlannerOutput output{};
+        Health health{};
+        LearningTraceRecord replay{};
+    };
+    void* report_mem=heap_caps_malloc(sizeof(OptimizerReportScratch),scratch_caps);
+    auto* report_scratch=report_mem?new(report_mem) OptimizerReportScratch{}:nullptr;
+    if(!prices || !weather || !aligned || !hz || !rows || !trend || !id || !report_scratch)
         Serial.println("OPTIMIZER_WARN: PSRAM scratch unavailable; planning disabled");
     uint32_t identity=identifier_identity();
     // The stored model is bound to site identity AND the persistent reset
@@ -2541,12 +2840,16 @@ static void optimizer_worker(void*) {
     if(id) {
         xSemaphoreTake(lock_data,portMAX_DELAY);
         identifier=id;mpc_rows=rows;mpc_trend=trend;identifier_restored=restored;
-        calibration_snapshot=id->report(time(nullptr));
+        id->report_into(calibration_snapshot,time(nullptr));
         identifier_last_saved_sample_utc=restored?calibration_snapshot.last_sample_utc:0;
         xSemaphoreGive(lock_data);
     }
     LearningSlot slot{};
     BaseloadLearner baseload_learner;
+    BaseloadCheckpoint pending_base{};
+    bool base_restore_pending=false,base_restore_read=false;
+    uint32_t base_restore_last_ms=0;
+    HeatPhaseObserver phase_observer{};
     auto* maintenance_cycles=static_cast<MaintenanceCycleLearner*>(heap_caps_malloc(
         sizeof(MaintenanceCycleLearner),scratch_caps));
     if(maintenance_cycles)new(maintenance_cycles) MaintenanceCycleLearner{};
@@ -2555,6 +2858,10 @@ static void optimizer_worker(void*) {
     auto* cycle_image=static_cast<MaintenanceCycleImage*>(heap_caps_malloc(
         sizeof(MaintenanceCycleImage),scratch_caps));
     if(cycle_image)new(cycle_image) MaintenanceCycleImage{};
+    auto* cycle_trials_image=static_cast<MaintenanceTrialImage*>(heap_caps_malloc(
+        sizeof(MaintenanceTrialImage),scratch_caps));
+    if(cycle_trials_image)new(cycle_trials_image) MaintenanceTrialImage{};
+    static_assert(sizeof(MaintenanceTrialImage)<=BuildingIdentifier::blob_capacity,"trial checkpoint cap");
     static_assert(sizeof(MaintenanceCycleImage)<=BuildingIdentifier::blob_capacity,"checkpoint cap");
     bool cycle_restore_attempted=false;
     uint32_t cycle_restore_failures=0,cycle_last_restore_ms=0;
@@ -2566,7 +2873,8 @@ static void optimizer_worker(void*) {
     uint32_t preheat_site=0,preheat_config=0;
     uint32_t baseload_building_identity=identity;
     int64_t last_boundary=0;
-    uint32_t saved_revision=id?id->report(0).revision:0;
+    uint32_t saved_revision=id?id->revision():0;
+    int64_t saved_sample=id?id->last_sample_utc():0;
     LearningCheckpoint checkpoint;
     checkpoint.reset(restored);
     for(;;) {
@@ -2612,15 +2920,16 @@ static void optimizer_worker(void*) {
                 id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site,site_pump_epoch()),shared!=0);
                 reset_unpersisted=false;reset_by_owner=false;
                 slot=LearningSlot{};
-                saved_revision=id->report(now).revision;
+                saved_revision=id->revision();
+                saved_sample=id->last_sample_utc();
                 checkpoint.reset(domain_restored);
                 xSemaphoreTake(lock_data,portMAX_DELAY);
                 identifier_restored=domain_restored;
-                identifier_last_saved_sample_utc=domain_restored?id->report(now).last_sample_utc:0;
+                identifier_last_saved_sample_utc=domain_restored?id->last_sample_utc():0;
                 mpc_plan=MpcPlanRecord{};
                 plan_count=0;
                 last_plan.status=MpcStatus::InvalidInput;
-                calibration_snapshot=id->report(now);
+                id->report_into(calibration_snapshot,now);
                 xSemaphoreGive(lock_data);
             }
             if(owner_reset || (variable==id->variable_setpoints() && current_identity!=identity)) {
@@ -2632,7 +2941,7 @@ static void optimizer_worker(void*) {
                 reset_unpersisted=persist_model_reset(model_store,model_epoch,epoch_known)!=
                     ModelResetResult::Persisted;
                 slot=LearningSlot{};
-                saved_revision=0;
+                saved_revision=0;saved_sample=0;
                 checkpoint.reset(false);
                 reset_by_owner=owner_reset;
                 if(owner_reset) identifier_reset_state.store(reset_unpersisted?3:2);
@@ -2645,7 +2954,7 @@ static void optimizer_worker(void*) {
                 mpc_plan=MpcPlanRecord{};
                 plan_count=0;
                 last_plan.status=MpcStatus::InvalidInput;
-                calibration_snapshot=id->report(now);
+                id->report_into(calibration_snapshot,now);
                 xSemaphoreGive(lock_data);
             } else if(reset_unpersisted &&
                       static_cast<uint32_t>(millis()-last_reset_retry_ms)>=60000u) {
@@ -2667,11 +2976,18 @@ static void optimizer_worker(void*) {
             baseload_building_identity=identity;
         }
         if(wifi_ok.load() && clock_ok() && prices && weather && aligned && hz && rows &&
-           trend && id && id->variable_setpoints()==variable_setpoint_model_selected()) {
+           trend && id && report_scratch && id->variable_setpoints()==variable_setpoint_model_selected()) {
             // A fresh indoor measurement is not a forecast for an entire
             // unfinished quarter-hour: learn and plan only at the boundary.
             boundary=(now-slot_start)<=60 && slot_start!=last_boundary;
         }
+        // Do not consume a learning boundary on its first missed bridge
+        // read when another fresh GET fits inside the existing jitter window.
+        // Leave the slot open; all other control decisions still run normally.
+        bool retry_learning_boundary=boundary && observe_bridge &&
+            bridge.source==enevina::PumpStateSource::None &&
+            (now-slot_start)<=25;
+        if(retry_learning_boundary)boundary=false;
         CN105Telemetry cp;TemperatureSample ts;ShellyTelemetry meter;
         bool meter_relay=false;
         xSemaphoreTake(lock_data,portMAX_DELAY);
@@ -2684,16 +3000,43 @@ static void optimizer_worker(void*) {
         // boundaries. This uses the existing GET/adapter snapshot, never
         // the stale SSE compressor display and never an additional command.
         const auto request=optimizer_pump_state(now,midea);
+        // A missing Midea read at the boundary may recover through the
+        // existing worker; do not consume the slot before that fresh read.
+        // Preserve the same bounded jitter and never force a pump command.
+        if(boundary && midea && !known_heating_mode(request) && now-slot_start<=25) {
+            retry_learning_boundary=true;
+            boundary=false;
+        }
         const auto view=boundary?request:enevina::PumpRoomState{};
         const bool view_heat=view.mode==enevina::PumpRoomMode::Heat;
         const bool current_meter_scope=
             observed_shelly_meter_identity(site_settings_snapshot(),site_pump_epoch())==observed_id;
         const bool observe_baseload=current_meter_scope && meter_id==0 &&
             wifi_ok.load() && clock_ok() && !cottage_ota_network_maintenance();
-        const bool defrost=request.protocol==enevina::PumpRoomProtocol::Cn105EspHome &&
-            cn105_defrost_view().defer_write;
-        const auto base=baseload_learner.observe(observe_baseload?observed_id:0,
-            now,request,meter,meter_relay,defrost);
+        const auto defrost_view=request.protocol==enevina::PumpRoomProtocol::Cn105EspHome?
+            cn105_defrost_view():CN105DefrostView{};
+        xSemaphoreTake(lock_data,portMAX_DELAY);
+        const bool defrost=defrost_view.defer_write ||
+            (current_cycle_pump_proof(now,request) && pump.defrost==true);
+        xSemaphoreGive(lock_data);
+        const bool ota_installing=cottage_ota_network_maintenance();
+        auto base=ota_installing?baseload_learner.snapshot(observed_id,now):
+            baseload_learner.observe(observe_baseload?observed_id:0,
+                now,request,meter,meter_relay,defrost);
+        if(!base_restore_read && !ota_installing &&
+           (base_restore_last_ms==0 || static_cast<uint32_t>(millis()-base_restore_last_ms)>=60000u)) {
+            base_restore_last_ms=millis();size_t used=0;
+            const auto read=enevina_firmware::history_baseload_read(
+                reinterpret_cast<uint8_t*>(&pending_base),sizeof(pending_base),used);
+            base_restore_read=read!=CheckpointRead::Error;
+            base_restore_pending=read==CheckpointRead::Read && used==sizeof(pending_base);
+        }
+        if(base_restore_pending && !ota_installing && clock_ok() && epoch_known && observe_baseload) {
+            const auto restored_base=baseload_learner.restore_checkpoint(pending_base,
+                model_store_identity(identity,model_epoch),observed_id,now);
+            if(restored_base!=BaseloadRestore::Pending)base_restore_pending=false;
+            if(restored_base==BaseloadRestore::Restored)base=baseload_learner.snapshot(observed_id,now);
+        }
         const bool gain_regime_changed=id && shared_id && base.ready &&
             base.identity==shared_id && id->note_baseload_regime(base.watts);
         xSemaphoreTake(lock_data,portMAX_DELAY);
@@ -2702,28 +3045,44 @@ static void optimizer_worker(void*) {
             mpc_plan=MpcPlanRecord{};plan_count=0;
             last_plan.status=MpcStatus::InvalidInput;
             mpc_energy_in_kwh=false;mpc_energy_incremental=false;
-            if(id)calibration_snapshot=id->report(now);
+            if(id)id->report_into(calibration_snapshot,now);
         }
         xSemaphoreGive(lock_data);
         ts=selected_room_sample(now);
         if(site_settings_generation()!=optimizer_site_generation ||
            c23_config_generation()!=optimizer_config_generation ||
            (id && identifier_identity()!=identity))ts={};
+        // Revoke an old plan even inside its first slot. The existing
+        // bootstrap controls on sensor recovery until a new plan is ready.
+        // Learning measures the room change at the two checked boundaries.
+        if(!valid_temperature(ts,now)) {
+            xSemaphoreTake(lock_data,portMAX_DELAY);
+            mpc_plan.has_plan=false;
+            mpc_plan.planning_fallback=MpcFallback::TemperatureStale;
+            mpc_row_count=0;plan_count=0;
+            last_plan.status=MpcStatus::InvalidInput;
+            xSemaphoreGive(lock_data);
+        }
         const auto ms=enevina_firmware::market_status();
         const auto ws=enevina_firmware::weather_status();
         // Compare complete measured cycles while calibrated monetary MPC
         // is not active. A meter sample must belong to the same known
         // request interval and baseline regime. No new polling task.
         const auto cycle_mode=c23_mode_config();
+        xSemaphoreTake(lock_data,portMAX_DELAY);
+        const auto trial=current_cycle_trial(now,request,optimizer_site_generation,optimizer_config_generation)?
+            cycle_trial:CycleTrial{};
+        xSemaphoreGive(lock_data);
         const bool economy=maintenance_economy_selected(meter_site,cycle_mode.mode,cycle_mode.hold_target_c);
+        const bool natural_trial=natural_trial_strategy(trial.strategy);
         // Reuse the optimizer's existing price and weather scratch. Unlike
         // the short median classifier, read the full available 24h tariff
         // horizon at each economy-control tick (no extra network requests).
-        const size_t pc=(boundary || economy) && prices && aligned &&
+        const size_t pc=(boundary || economy || natural_trial) && prices && aligned &&
             market_matches_site(ms,meter_site)?
             enevina_firmware::future_prices(prices,200,&ms):0;
-        const size_t wc=(boundary || economy) && weather?
-            enevina_firmware::future_weather(weather,64):0;
+        const size_t wc=(boundary || economy || natural_trial) && weather?
+            enevina_firmware::future_weather(weather,64,&ws):0;
         MaintenanceTariffAdvice tariff{};
         size_t tariff_n=0;
         unsigned old_candidate=0;
@@ -2743,7 +3102,7 @@ static void optimizer_worker(void*) {
                 tariff_input->model.plausible=false;
         }
         xSemaphoreGive(lock_data);
-        if(economy && tariff_input && pc && aligned && valid_temperature(ts,now) &&
+        if((economy || natural_trial) && tariff_input && pc && aligned && valid_temperature(ts,now) &&
            known_heating_mode(request) && ms.clock_trusted && ms.current_price_valid &&
            ms.last_fetch_utc<=now && ms.last_fetch_utc>=now-36*3600 &&
            ms.valid_until_utc>now && mode_comfort_limits_fit(meter_site,cycle_mode)) {
@@ -2779,6 +3138,14 @@ static void optimizer_worker(void*) {
             tariff_input->target_c=target;tariff_input->lower_c=std::max(5.0,owner_lo);
             tariff_input->storage_ceiling_c=maintenance_cycle_ceiling(target,owner_hi,2);
             tariff_input->cycle_ceiling_c=maintenance_cycle_ceiling(target,owner_hi,old_candidate);
+            tariff_input->natural_cycle_start_only=natural_trial;
+            if(natural_trial) {
+                tariff_input->lower_c=trial.lower;
+                // Model the approved independent-room limit, not a short
+                // 12 C charge or a change to the pump's native setpoint.
+                tariff_input->storage_ceiling_c=trial.upper;
+                tariff_input->cycle_ceiling_c=trial.upper;
+            }
             tariff_input->outside_c=outside;tariff_input->price_scale=currency_limit_scale(ms.currency);
             tariff_input->heating=request.mode==enevina::PumpRoomMode::Heat;
             tariff_input->minutes_in_mode=request.mode_minutes;
@@ -2791,8 +3158,55 @@ static void optimizer_worker(void*) {
         model_in_use=mpc_plan.has_plan && mpc_plan.maintenance_storage &&
             mpc_energy_in_kwh && mpc_plan.first_utc==slot_start;
         xSemaphoreGive(lock_data);
+        HeatPhaseSample phase_sample{};
+        phase_sample.generation=request.request_generation;
+        phase_sample.endpoint=request.endpoint_generation;
+        phase_sample.link=request.link_generation;
+        phase_sample.heat=known_heating_mode(request) && request.mode==enevina::PumpRoomMode::Heat;
+        phase_sample.off=known_heating_mode(request) && request.mode==enevina::PumpRoomMode::Off;
+        phase_sample.defrost=phase_sample.heat && defrost_view.defer_write &&
+            defrost_view.state!=CN105DefrostState::Recovery;
+        phase_sample.recovery=phase_sample.heat && defrost_view.state==CN105DefrostState::Recovery;
+        xSemaphoreTake(lock_data,portMAX_DELAY);
+        const bool verified_phase=current_cycle_pump_proof(now,request);
+        if(verified_phase) {
+            phase_sample.utc=pump.evidence.source_utc;
+            phase_sample.hz=pump.compressor_hz;
+            phase_sample.pump_room=pump.indoor_c;
+            phase_sample.setpoint=pump.setpoint_c;
+            phase_sample.fault=pump.fault==true;
+            phase_sample.defrost=phase_sample.defrost || pump.defrost==true;
+            phase_sample.clear_of_defrost=pump.defrost==false;
+        } else if(current_adapter_phase(now,request)) {
+            phase_sample.utc=request.evidence.source_utc;
+            phase_sample.hz=request.compressor_hz.value_or(NAN);
+            phase_sample.pump_room=request.indoor_c;
+            phase_sample.setpoint=request.setpoint_c;
+            phase_sample.outdoor=request.outdoor_c;
+            phase_sample.fault=request.fault==true;
+            phase_sample.defrost=request.defrosting==true;
+            phase_sample.clear_of_defrost=request.defrosting==false;
+        }
+        xSemaphoreGive(lock_data);
+        if(valid_temperature(ts,now))phase_sample.room=ts.indoor_c;
+        if(!std::isfinite(phase_sample.outdoor) && ws.available && ws.fetched_utc>0 && ws.fetched_utc<=now && ws.valid_until_utc>now)
+            phase_sample.outdoor=ws.next_temperature_c;
+        if(valid_shelly(meter,now,30) && meter_relay && current_meter_scope &&
+           std::llabs(meter.captured_utc-phase_sample.utc)<=45) {
+            if(shared_id && meter.source_identity==shared_id && baseload_current(base,shared_id,now))
+                phase_sample.watts=std::max(0.0,meter.watts-base.watts);
+            else if(meter_id && meter.meter_identity==meter_id)
+                phase_sample.watts=meter.watts;
+        }
+        const auto phase=phase_observer.observe(phase_sample);
         MaintenanceCycleSample cycle_sample{};
         cycle_sample.utc=meter.captured_utc;
+        cycle_sample.strategy=trial.strategy;
+        cycle_sample.trial_revision=trial.revision;
+        cycle_sample.trial_lower=trial.approved_lower;
+        cycle_sample.trial_upper=trial.approved_upper;
+        cycle_sample.phase=phase;
+        cycle_sample.phase_stop_command=control_last_dispatched_phase_stop.load();
         cycle_sample.room_c=ts.indoor_c;cycle_sample.outdoor_c=ws.next_temperature_c;
         cycle_sample.total_wh=meter.total_wh;cycle_sample.base_w=base.watts;
         cycle_sample.meter_id=meter.source_identity;cycle_sample.base_revision=base.revision;
@@ -2834,10 +3248,12 @@ static void optimizer_worker(void*) {
         const double working_floor=meter_site.comfort_min_c>0?
             std::min(target-0.5,meter_site.comfort_min_c+
                 profile_tuning(meter_site.profile).limit_margin_c):target-0.5;
-        cycle_sample.tariff_adjusted=price_shift ||
+        cycle_sample.tariff_adjusted=natural_trial?
+            (tariff.action!=MaintenanceTariffAction::None || previous_tariff_shift):price_shift ||
             (costly && (old_candidate!=0 || working_floor<target-0.5-0.001)) ||
             (short_class==PriceClass::Unknown && old_candidate!=0);
-        const bool cycle_scope_ok=economy && current_meter_scope &&
+        const bool collect_cycles=economy || trial.strategy!=CycleStrategy::Existing;
+        const bool cycle_scope_ok=collect_cycles && current_meter_scope &&
             active_control_armed(midea) && meter.received && meter_relay && meter.source_identity==shared_id &&
             baseload_current(base,shared_id,now) && ws.available &&
             ws.fetched_utc>0 && ws.fetched_utc<=now && ws.valid_until_utc>now &&
@@ -2845,12 +3261,11 @@ static void optimizer_worker(void*) {
             request.protocol==enevina::PumpRoomProtocol::Cn105EspHome &&
             known_heating_mode(request) && !request.write_in_progress &&
             request.evidence.received_utc>0 && now>=request.evidence.received_utc &&
-            now-request.evidence.received_utc<=30 &&
             (!cycle_sample.heat || std::fabs(request.setpoint_c-16.0)<=0.001) &&
             site_settings_generation()==optimizer_site_generation &&
             c23_config_generation()==optimizer_config_generation;
         const bool cycle_measurements_ok=valid_temperature(ts,now) && valid_shelly(meter,now,30) &&
-            std::llabs(meter.captured_utc-request.evidence.received_utc)<=30;
+            now-request.evidence.received_utc<=30 && std::llabs(meter.captured_utc-request.evidence.received_utc)<=30;
         cycle_sample.valid=cycle_scope_ok && cycle_measurements_ok;
         cycle_sample.measurement_gap_only=cycle_scope_ok && !cycle_measurements_ok;
         const MaintenanceCycleKey cycle_key{
@@ -2866,21 +3281,38 @@ static void optimizer_worker(void*) {
             cycle_restore_attempted=true; // do not overwrite newer completed observations
         if(checkpoint_current && !cycle_restore_attempted && maintenance_cycles->can_restore() &&
            (cycle_restore_failures==0 || static_cast<uint32_t>(millis()-cycle_last_restore_ms)>=60000u)) {
-            size_t used=0;
+            size_t used=0,trial_used=0;
             cycle_last_restore_ms=millis();
-            const auto read=enevina_firmware::history_maintenance_read(
-                reinterpret_cast<uint8_t*>(cycle_image),sizeof(*cycle_image),used);
-            // Busy/unreadable storage may be transient. Retry without
-            // overwriting an open or newly completed observation.
+            // Read the optional phase image BEFORE replacing the learner.
+            // A transient busy read must not silently discard old evidence.
+            const auto tr=cycle_trials_image?enevina_firmware::history_maintenance_trials_read(
+                reinterpret_cast<uint8_t*>(cycle_trials_image),sizeof(*cycle_trials_image),trial_used):
+                CheckpointRead::Error;
+            const auto read=tr==CheckpointRead::Error?CheckpointRead::Error:
+                enevina_firmware::history_maintenance_read(
+                    reinterpret_cast<uint8_t*>(cycle_image),sizeof(*cycle_image),used);
             cycle_restore_attempted=read!=CheckpointRead::Error;
             if(read==CheckpointRead::Error)++cycle_restore_failures;
-            else if(read==CheckpointRead::Read && used==sizeof(*cycle_image) &&
-                !maintenance_cycles->restore(cycle_key,optimizer_site_generation,
-                    optimizer_config_generation,cycle_sample,*cycle_image))++cycle_restore_failures;
-            else if(read==CheckpointRead::Read && used!=sizeof(*cycle_image))++cycle_restore_failures;
+            else if(read==CheckpointRead::Read) {
+                if(used!=sizeof(*cycle_image) ||
+                   !maintenance_cycles->restore(cycle_key,optimizer_site_generation,
+                       optimizer_config_generation,cycle_sample,*cycle_image))++cycle_restore_failures;
+                else if(tr==CheckpointRead::Read &&
+                    (trial_used!=sizeof(*cycle_trials_image) ||
+                     !maintenance_cycles->restore_trials(cycle_key,cycle_sample,*cycle_trials_image)))
+                    ++cycle_restore_failures;
+            }
         }
-        auto cycle_report=maintenance_cycles?maintenance_cycles->observe(economy,shared_id,
-            optimizer_site_generation,optimizer_config_generation,cycle_mode.hold_target_c,cycle_sample):
+        // Retain completed trial observations between runs in the same
+        // configuration, even when the ordinary profile is not Saving.
+        const bool keep_trial_evidence=maintenance_cycles && maintenance_cycles->has_trial_results(now);
+        // A failed/busy restore is not a blank checkpoint: leave the old
+        // evidence untouched until the next qualified read.
+        const bool waiting_cycle_restore=collect_cycles && !cycle_restore_attempted;
+        auto cycle_report=maintenance_cycles?((ota_installing || waiting_cycle_restore)?
+            maintenance_cycles->report(cycle_sample.outdoor_c):
+            maintenance_cycles->observe(collect_cycles || keep_trial_evidence,shared_id,
+                optimizer_site_generation,optimizer_config_generation,cycle_mode.hold_target_c,cycle_sample)):
             MaintenanceCycleReport{};
         // Write at most once per ten minutes, and only after new complete
         // evidence or a material background-regime invalidation. Failure is
@@ -2888,9 +3320,12 @@ static void optimizer_worker(void*) {
         if(checkpoint_current && maintenance_cycles->checkpoint_dirty() &&
            (!cycle_write_attempted || static_cast<uint32_t>(millis()-cycle_last_write_ms)>=600000u)) {
             cycle_write_attempted=true;cycle_last_write_ms=millis();
-            if(maintenance_cycles->save(cycle_key,*cycle_image) &&
+            if(cycle_trials_image && maintenance_cycles->save(cycle_key,*cycle_image) &&
+               maintenance_cycles->save_trials(cycle_key,*cycle_trials_image) &&
                enevina_firmware::history_maintenance_write(
-                   reinterpret_cast<const uint8_t*>(cycle_image),sizeof(*cycle_image))) {
+                   reinterpret_cast<const uint8_t*>(cycle_image),sizeof(*cycle_image)) &&
+               enevina_firmware::history_maintenance_trials_write(
+                   reinterpret_cast<const uint8_t*>(cycle_trials_image),sizeof(*cycle_trials_image))) {
                 maintenance_cycles->checkpoint_saved();++cycle_checkpoint_writes;
             } else ++cycle_checkpoint_failures;
             cycle_report=maintenance_cycles->report(cycle_sample.outdoor_c);
@@ -2900,7 +3335,7 @@ static void optimizer_worker(void*) {
         cycle_report.restore_failures=cycle_restore_failures;
         cycle_report.checkpoint_writes=cycle_checkpoint_writes;
         cycle_report.checkpoint_failures=cycle_checkpoint_failures;
-        if(tariff.valid && tariff_input && cycle_report.candidate!=old_candidate) {
+        if(!natural_trial && tariff.valid && tariff_input && cycle_report.candidate!=old_candidate) {
             tariff_input->cycle_ceiling_c=maintenance_cycle_ceiling(cycle_mode.hold_target_c,
                 tariff_input->storage_ceiling_c,cycle_report.candidate);
             tariff=maintenance_tariff_decision(*tariff_input);
@@ -2911,12 +3346,12 @@ static void optimizer_worker(void*) {
         // start is inferred from a failed/unconfirmed command.
         const bool heating_now=known_heating_mode(request) &&
             request.mode==enevina::PumpRoomMode::Heat;
-        if(!economy || !tariff.valid || preheat_site!=optimizer_site_generation ||
+        if(natural_trial || !economy || !tariff.valid || preheat_site!=optimizer_site_generation ||
            preheat_config!=optimizer_config_generation) {
             previous_preheat=false;preheat_latched=false;
         }
         if(!heating_now)preheat_latched=false;
-        if(heating_now && tariff.valid && previous_preheat) {
+        if(!natural_trial && heating_now && tariff.valid && previous_preheat) {
             preheat_latched=true;
             preheat_latched_ceiling=previous_preheat_ceiling;
         }
@@ -2926,15 +3361,22 @@ static void optimizer_worker(void*) {
             tariff.ceiling_c=std::clamp(preheat_latched_ceiling,
                 tariff_input->target_c,tariff_input->storage_ceiling_c);
         }
-        previous_preheat=tariff.action==MaintenanceTariffAction::Preheat;
+        previous_preheat=!natural_trial && tariff.action==MaintenanceTariffAction::Preheat;
         previous_preheat_ceiling=tariff.ceiling_c;
         preheat_site=optimizer_site_generation;preheat_config=optimizer_config_generation;
         tariff.site_generation=optimizer_site_generation;
         tariff.config_generation=optimizer_config_generation;
         tariff.price_revision=ms.cache_revision;tariff.region_generation=ms.region_generation;
+        tariff.trial_revision=natural_trial?trial.revision:0;
+        tariff.meter_identity=shared_id;
         previous_tariff_shift=tariff.action!=MaintenanceTariffAction::None;
         xSemaphoreTake(lock_data,portMAX_DELAY);
         maintenance_cycle_snapshot=cycle_report;
+        cycle_phase=phase;
+        cycle_phase_utc=phase_sample.utc;
+        cycle_phase_request=request.request_generation;
+        cycle_phase_endpoint=request.endpoint_generation;
+        cycle_phase_link=request.link_generation;
         maintenance_tariff_snapshot=tariff;
         xSemaphoreGive(lock_data);
         if(boundary) {
@@ -2952,16 +3394,13 @@ static void optimizer_worker(void*) {
                     learning_interval_span(slot.observed_utc,now,slot.observed_ms,observation_ms);
                 o.indoor_start_c=slot.indoor_c;o.indoor_end_c=ts.indoor_c;
                 o.outdoor_valid=slot.outdoor_ok;o.outdoor_c=slot.outdoor_c;
-                // For the standard CN105 bridge this is an observed REQUEST,
-                // not actual compressor activity. Accept a constant request
-                // or one continuously bracketed mode transition; reject
-                // unknown intervals. Independent room response validates it.
-                const bool no_command=control_commands_sent.load()==slot.commands_sent;
-                o.heat_valid=known_heating_mode(view) && no_command &&
-                    quiet_common_learning_request(slot.pump_start,view);
+                // The input is the observed request; room and meter
+                // readings measure its physical response independently.
                 o.heat_requested=view_heat;
                 o.setpoint_c=view.setpoint_c;
-                if(view.protocol==enevina::PumpRoomProtocol::Cn105EspHome) {
+                ObservedLearningRequest input{};
+                const bool gateway=view.protocol==enevina::PumpRoomProtocol::Cn105EspHome;
+                if(gateway) {
                     CN105SlotCommands commands{};
                     commands.sent=control_commands_sent.load()-slot.commands_sent;
                     commands.confirmed=control_commands_confirmed.load()-slot.commands_confirmed;
@@ -2970,30 +3409,52 @@ static void optimizer_worker(void*) {
                     if(cn105_command_link.current()) {
                         commands.step=static_cast<ControlStep>(cn105_history_ack.step);
                         commands.sent_utc=cn105_command_readback.sent.utc;
+                        commands.sent_ms=cn105_command_readback.sent.monotonic_ms;
                         commands.ack_utc=cn105_history_ack.utc;
                         commands.target_c=cn105_history_ack.target_c10/10.0;
                         // Both records must refer to the same dispatched step.
                         if(commands.step!=cn105_command_readback.sent.step)
                             commands.step=ControlStep::None;
                     }
-                    const auto input=cn105_learning_request(cn105_gateway_requests,
+                    input=cn105_learning_request(cn105_gateway_requests,
                         slot.pump_start,view,commands);
                     xSemaphoreGive(lock_data);
-                    o.heat_valid=input.valid;
                     const auto defrost=cn105_defrost_view();
                     o.defrost_observed=slot.defrost_at_start || defrost.defer_write ||
                         defrost.generation!=slot.defrost_reports;
-                    o.transition_before_fraction=input.before_fraction;
-                    if(input.valid && input.before_fraction>0 && !view_heat)
-                        o.setpoint_c=slot.pump_start.setpoint_c;
+                } else {
+                    xSemaphoreTake(lock_data,portMAX_DELAY);
+                    common_request_history.observe(view);
+                    input=common_request_history.interval(slot.pump_start,view);
+                    xSemaphoreGive(lock_data);
+                    input.valid=input.valid &&
+                        learning_room_boundary(slot.utc,slot.pump_start.evidence.received_utc,slot.observed_utc) &&
+                        learning_room_boundary(slot_start,view.evidence.received_utc,now);
+                    o.defrost_observed=slot.pump_start.defrosting.value_or(false) || view.defrosting.value_or(false);
                 }
+                o.heat_valid=input.valid;
+                o.transition_before_fraction=input.before_fraction;
+                o.request_heat_fraction=input.heat_fraction;
+                o.request_initial_heat=slot.pump_start.mode==enevina::PumpRoomMode::Heat;
+                const auto initial_age=slot.pump_start.learning_request_valid?
+                    slot.pump_start.learning_request_minutes:slot.pump_start.request_minutes;
+                o.request_initial_stable=input.valid &&
+                    known_heating_mode(slot.pump_start) && initial_age>=slot_minutes;
+                o.request_starts=input.starts;
+                o.request_stops=input.stops;
+                o.request_timing_uncertainty_fraction=input.timing_uncertainty_fraction;
+                if(input.valid && input.heat_target_c>0)o.setpoint_c=input.heat_target_c;
+                else if(input.valid && input.before_fraction>0 && !view_heat)
+                    o.setpoint_c=slot.pump_start.setpoint_c;
                 o.in_model_domain=id->variable_setpoints() ||
-                    (!view_heat && o.transition_before_fraction<0) || o.setpoint_c<=16.01;
+                    (!view_heat && o.transition_before_fraction<0 && o.request_heat_fraction<0) ||
+                    std::max(o.setpoint_c,input.maximum_heat_target_c)<=16.01;
                 const int64_t dt=meter.captured_utc-slot.energy_utc;
                 o.meter_pump_only=meter_id!=0 && slot.energy_meter_identity==meter_id &&
                     meter.meter_identity==meter_id;
                 o.electric_valid=o.meter_pump_only && slot.energy_ok && valid_shelly(meter,now,60) &&
-                    meter.total_wh>=slot.total_wh && dt>=600 && dt<=1200;
+                    learning_room_boundary(slot_start,meter.captured_utc,now) &&
+                    meter.total_wh>=slot.total_wh && dt>=840 && dt<=960;
                 if(o.electric_valid)
                     o.electric_kwh=(meter.total_wh-slot.total_wh)/1000.0*900.0/double(dt);
                 // Shared meter: subtract the same robust, measured OFF
@@ -3005,34 +3466,77 @@ static void optimizer_worker(void*) {
                    !o.defrost_observed && !gain_regime_changed &&
                    incremental_slot_energy(slot.baseload,base,shared_id,
                        slot.energy_utc,meter.captured_utc,slot.total_wh,meter.total_wh,
-                       o.heat_requested || o.transition_before_fraction>0,o.electric_kwh)) {
+                       o.heat_requested || o.transition_before_fraction>0 || o.request_heat_fraction>0,o.electric_kwh)) {
                     o.meter_incremental=true;
                     o.electric_valid=true;
                 }
+                auto& replay=report_scratch->replay;
+                new(&replay) LearningTraceRecord{};
+                replay.set_observation(o);
+                replay.set_variable_setpoints(id->variable_setpoints());
+                replay.identity=epoch_known?model_store_identity(identity,model_epoch):0;
+                replay.revision_before=id->revision();
+                replay.room_begin_utc=slot.indoor_utc;replay.room_end_utc=ts.captured_utc;
+                replay.request_begin_utc=slot.pump_start.evidence.received_utc;
+                replay.request_end_utc=view.evidence.received_utc;
+                replay.request_begin_ms=slot.pump_start.request_observed_ms;
+                replay.request_end_ms=view.request_observed_ms;
+                replay.weather_fetched_utc=slot.weather_fetched_utc;
+                replay.meter_begin_utc=slot.energy_utc;replay.meter_end_utc=meter.captured_utc;
+                replay.meter_begin_wh=slot.total_wh;replay.meter_end_wh=meter.total_wh;
+                replay.base_begin_w=slot.baseload.watts;replay.base_end_w=base.watts;
+                int previous_heat=-1;
+                id->replay_coefficients(replay.thermal_before,replay.electric_before,
+                    replay.previous_slot_utc,previous_heat);
+                replay.set_previous_mode(previous_heat);
+                const auto old_utc=id->last_sample_utc();
                 id->add(o);
+                replay.revision_after=id->revision();
+                replay.reason=static_cast<uint32_t>(o.slot_utc>old_utc?
+                    id->last_observation():LearningObservation::None);
+                replay.seal();
+                if(replay.identity)enevina_firmware::history_learning_trace_append(replay);
             }
             slot.open=false;
             // (2) Checkpoint the first learned sample and then at most hourly
             // when the model changed. Keep the NVS space reserve unchanged.
-            const auto learned=id->report(now);
-            const uint32_t revision=learned.revision;
-            if(checkpoint.due(learned.samples,revision!=saved_revision)) {
+            const auto learned_samples=id->samples();
+            const auto learned_utc=id->last_sample_utc();
+            const uint32_t revision=id->revision();
+            if(checkpoint.due(learned_samples,revision!=saved_revision || learned_utc!=saved_sample)) {
                 if(!epoch_known) epoch_known=load_model_epoch(model_store,model_epoch);
                 const ModelStore stored=epoch_known?
                     identifier_store(*id,model_store_identity(identity,model_epoch)):
                     ModelStore::Failed;
                 if(stored==ModelStore::Stored || stored==ModelStore::StoredFile)
-                    saved_revision=revision;
+                    {saved_revision=revision;saved_sample=learned_utc;}
                 xSemaphoreTake(lock_data,portMAX_DELAY);
                 if(stored==ModelStore::Stored || stored==ModelStore::StoredFile) {
                     if(stored==ModelStore::StoredFile)identifier_file_saves++;
                     else identifier_nvs_saves++;
-                    identifier_last_saved_sample_utc=learned.last_sample_utc;
+                    identifier_last_saved_sample_utc=learned_utc;
                 } else if(stored==ModelStore::FileFailed)identifier_file_failures++;
                 else if(stored==ModelStore::SkippedLowSpace) identifier_nvs_skipped++;
                 else identifier_nvs_failures++;
                 xSemaphoreGive(lock_data);
             }
+            // Restore sparse short-horizon evidence from local pre-fit
+            // observations. The separate, optional archive retains rare
+            // heating evidence across long OFF intervals and restarts.
+            // Identity/revision/primary-anchor checks remain authoritative.
+            if(epoch_known && !ota_installing && id->samples()>=CalibrationLimits::min_samples) {
+                auto* trace=static_cast<LearningTraceRecord*>(heap_caps_malloc(
+                    learning_validation_scratch_capacity*sizeof(LearningTraceRecord),
+                    MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+                size_t used=0;
+                if(trace)for(size_t i=0;i<learning_validation_scratch_capacity;++i)
+                    new(&trace[i]) LearningTraceRecord{};
+                if(trace && enevina_firmware::history_learning_trace_snapshot(
+                       trace,learning_validation_scratch_capacity,used))
+                    id->refresh_short_trace(model_store_identity(identity,model_epoch),trace,used,now);
+                else id->clear_short_trace();
+                if(trace)heap_caps_free(trace);
+            } else id->clear_short_trace();
             // (3) Verified receding horizon: longest priced + forecast run.
             for(size_t i=0;i<pc;i++) aligned[i]={prices[i].start_utc,prices[i].spot_eur_per_kwh};
             if(pc && wc)
@@ -3050,6 +3554,7 @@ static void optimizer_worker(void*) {
             PlannerInput pi{};
             pi.now_utc=now;pi.identifier=id;
             pi.meter_pump_only=meter_id!=0;
+            pi.require_pump_energy_model=midea && pi.meter_pump_only;
             pi.meter_incremental=shared_id!=0 && baseload_current(base,shared_id,now);
             pi.currency_scale=currency_limit_scale(ms.currency);
             pi.heating_allowed=heating_allowed;pi.target_valid=heating_allowed;
@@ -3072,17 +3577,30 @@ static void optimizer_worker(void*) {
             pi.mode_generation=view.request_generation;
             pi.config_generation=optimizer_config_generation;
             pi.settings_generation=optimizer_site_generation;
+            pi.forecast=plan_forecast_identity(ms,ws);
             pi.limits=owner_comfort_limits();
-            pi.profile=site_settings_snapshot().profile;
+            pi.profile=meter_site.profile;
+            pi.price_advantage_fraction=meter_site.min_price_advantage_fraction;
+            pi.controls.evaluate_first_quarter_switches=midea && pi.meter_pump_only &&
+                view.protocol==enevina::PumpRoomProtocol::MideaV3Ac && cottage_midea_automatic_enabled();
+            pi.controls.hold_initial_first_quarter_request=true;
             pi.controls.runtime_budget_ms=1800;
             pi.controls.monotonic_now_ms=cottage_now_ms;
             pi.controls.cancel_requested=cottage_cancel;
-            const bool attempt=id->calibrated(now);
+            id->report_into(report_scratch->learned,now);
+            const bool attempt=qualify_horizon(report_scratch->learned,now).slots>=mpc_min_horizon_slots ||
+                (pi.maintenance_storage && pi.meter_incremental && !pi.pump_heat &&
+                 qualify_stable_off_horizon(report_scratch->learned,now,pi.indoor_c)>=mpc_min_horizon_slots);
             const uint32_t begun=millis();
-            const PlannerOutput po=plan_mpc(pi,rows);
+            plan_mpc_into(pi,rows,report_scratch->learned,report_scratch->output);
             const uint32_t elapsed=millis()-begun;
-            const MpcResult result=po.result;
+            const auto& po=report_scratch->output;
+            const auto& result=po.result;
             const auto after=optimizer_pump_state(time(nullptr),midea);
+            const auto latest_price=enevina_firmware::market_status();
+            const auto latest_weather=enevina_firmware::weather_status();
+            const bool forecast_changed=!(pi.forecast==plan_forecast_identity(latest_price,latest_weather)) ||
+                !plan_forecast_current(time(nullptr),latest_price,latest_weather);
             xSemaphoreTake(lock_data,portMAX_DELAY);
             // The optimization ran without holding lock_data. A pump mode
             // transition may have invalidated its input snapshot while the
@@ -3098,7 +3616,13 @@ static void optimizer_worker(void*) {
                 site_settings_generation()!=optimizer_site_generation ||
                 c23_config_generation()!=optimizer_config_generation;
             MpcPlanRecord record=po.record;
-            if(mode_changed) {
+            if(record.within_first_quarter.minute) {
+                record.computed_monotonic_ms=observation_ms;
+                record.pump_endpoint_generation=view.endpoint_generation;
+                record.pump_link_generation=view.link_generation;
+                record.pump_config_generation=view.configuration_generation;
+            }
+            if(mode_changed || (record.has_plan && forecast_changed)) {
                 record.has_plan=false;record.planning_fallback=MpcFallback::PlanInputsChanged;
             }
             mpc_plan=record;
@@ -3106,21 +3630,23 @@ static void optimizer_worker(void*) {
             mpc_energy_in_kwh=po.energy_in_kwh;
             mpc_energy_incremental=po.energy_incremental;
             mpc_energy_kwh=po.energy_kwh;mpc_cost=po.cost;
-            mpc_uncertainty_c=po.params.planning_uncertainty_c;
+            mpc_uncertainty_c=po.uncertainty_c;
             horizon_price_slots=hz->price_slots;horizon_weather_slots=hz->weather_slots;
             horizon_slots=hz->bridge.count;horizon_limit=hz->limit;
             bridge_status=hz->bridge.status;
-            calibration_snapshot=id->report(now);
+            id->report_into(calibration_snapshot,now);
             mpc_trend_count=trend?id->trend(trend,BuildingIdentifier::trend_slots):0;
             if(attempt && record.status!=MpcStatus::InvalidInput) {
                 mpc_solves++;mpc_solve_ms=elapsed;
                 mpc_solve_worst_ms=std::max(mpc_solve_worst_ms,elapsed);
-                if(record.status!=MpcStatus::Ok && record.status!=MpcStatus::UnsafeStart)
+                if(record.planning_fallback==MpcFallback::NoFeasiblePlan)
+                    mpc_infeasible_solves++;
+                else if(record.status!=MpcStatus::Ok && record.status!=MpcStatus::UnsafeStart)
                     mpc_solver_failures++;
                 optimizer_ms=elapsed;max_optimizer_ms=std::max(max_optimizer_ms,elapsed);
             }
             last_optimized_utc=now;
-            if(mode_changed) {
+            if(mode_changed || (po.record.has_plan && forecast_changed)) {
                 plan_count=0;
                 last_plan.status=MpcStatus::InvalidInput;
             } else if(record.has_plan) {
@@ -3136,7 +3662,8 @@ static void optimizer_worker(void*) {
                     mpc_fallback_name(record.planning_fallback),sizeof(reason_text));
             xSemaphoreGive(lock_data);
             // Diagnostic supervisor (never authorises writes).
-            Health health;
+            auto& health=report_scratch->health;
+            new(&health) Health{};
             health.now_utc=now;
             health.pump=cp;health.independent_temperature=c23_temperature_sample();
             health.watchdog_ok=(millis()-web_loop_heartbeat_ms.load()<5000);
@@ -3159,11 +3686,9 @@ static void optimizer_worker(void*) {
                     sizeof(reason_text));
             xSemaphoreGive(lock_data);
         }
-        cottage_control_tick(bridge);
-        if(boundary) {
-            // (5) Open the new slot AFTER this boundary's control decision:
-            // the next slot can also learn from one continuously observed,
-            // acknowledged CN105 mode transition later in the interval.
+        // Both interval endpoints use the same pre-dispatch observations.
+        // A command dispatched now belongs to the interval about to open.
+        const auto open_learning_slot=[&]() {
             slot=LearningSlot{};
             slot.open=true;slot.utc=slot_start;
             slot.indoor_ok=valid_temperature(ts,now) &&
@@ -3171,6 +3696,7 @@ static void optimizer_worker(void*) {
             slot.indoor_c=ts.indoor_c;slot.indoor_utc=ts.captured_utc;
             slot.observed_utc=now;slot.observed_ms=observation_ms;
             slot.outdoor_ok=ws.available && weather_at(weather,wc,slot_start+450,slot.outdoor_c);
+            slot.weather_fetched_utc=ws.fetched_utc;
             slot.commands_sent=control_commands_sent.load();
             slot.commands_confirmed=control_commands_confirmed.load();
             slot.commands_failed=control_commands_failed.load();
@@ -3180,29 +3706,80 @@ static void optimizer_worker(void*) {
             if(slot.site_generation!=site_settings_generation() ||
                slot.config_generation!=c23_config_generation() ||
                (id && identifier_identity()!=identity))slot.indoor_ok=false;
-            if(uses_common_pump_state())
-                slot.pump_start=optimizer_pump_state(time(nullptr),midea);
-            if(cn105_selected()) {
-                slot.pump_start=optimizer_pump_state(time(nullptr),false);
+            slot.pump_start=view;
+            if(view.protocol==enevina::PumpRoomProtocol::Cn105EspHome) {
                 const auto defrost=cn105_defrost_view();
                 slot.defrost_reports=defrost.generation;
                 slot.defrost_at_start=defrost.defer_write;
-            }
-            xSemaphoreTake(lock_data,portMAX_DELAY);
-            meter=consumption;
-            slot.energy_relay_on=shelly_relay_on;
-            xSemaphoreGive(lock_data);
-            slot.energy_ok=valid_shelly(meter,time(nullptr),30);
+            } else cottage_record_learning_request(view);
+            slot.energy_relay_on=meter_relay;
+            slot.energy_ok=valid_shelly(meter,now,30);
             slot.total_wh=meter.total_wh;slot.energy_utc=meter.captured_utc;
             slot.energy_meter_identity=meter.meter_identity;
             slot.energy_source_identity=meter.source_identity;
             slot.baseload=base;
+        };
+        if(boundary)open_learning_slot();
+        cottage_control_tick(bridge);
+        const uint32_t ota_request=ota_learning_request.load();
+        if(ota_request!=ota_learning_reply.load()) {
+            bool saved=!reset_unpersisted &&
+                site_settings_generation()==optimizer_site_generation &&
+                c23_config_generation()==optimizer_config_generation;
+            if(id && saved) {
+                const auto learned_revision=id->revision();
+                const auto learned_utc=id->last_sample_utc();
+                if(id->samples() && (learned_revision!=saved_revision || learned_utc!=saved_sample)) {
+                    if(!epoch_known)epoch_known=load_model_epoch(model_store,model_epoch);
+                    const auto stored=epoch_known?identifier_store(*id,
+                        model_store_identity(identity,model_epoch)):ModelStore::Failed;
+                    saved=stored==ModelStore::Stored || stored==ModelStore::StoredFile;
+                    if(saved){saved_revision=learned_revision;saved_sample=learned_utc;}
+                }
+            }
+            if(saved && maintenance_cycles && maintenance_cycles->checkpoint_dirty()) {
+                saved=cycle_image && cycle_trials_image && !reset_unpersisted && cycle_key.valid() &&
+                    maintenance_cycles->save(cycle_key,*cycle_image) &&
+                    maintenance_cycles->save_trials(cycle_key,*cycle_trials_image) &&
+                    enevina_firmware::history_maintenance_write(
+                        reinterpret_cast<const uint8_t*>(cycle_image),sizeof(*cycle_image)) &&
+                    enevina_firmware::history_maintenance_trials_write(
+                        reinterpret_cast<const uint8_t*>(cycle_trials_image),sizeof(*cycle_trials_image));
+                if(saved){maintenance_cycles->checkpoint_saved();++cycle_checkpoint_writes;}
+                else ++cycle_checkpoint_failures;
+            }
+            if(saved) {
+                BaseloadCheckpoint durable{};
+                const uint32_t model_key=epoch_known?model_store_identity(identity,model_epoch):0;
+                baseload_learner.checkpoint(model_key,now,durable);
+                // If no fresh OFF reading has arrived since last boot, do
+                // not overwrite the previously saved qualified regime.
+                if(!durable.meter && base_restore_pending &&
+                   pending_base.model_key==model_key && pending_base.meter==observed_id &&
+                   pending_base.schema==1 && pending_base.observed_utc>0 &&
+                   now>=pending_base.observed_utc && now-pending_base.observed_utc<=7200 &&
+                   pending_base.crc==history_crc16(reinterpret_cast<const uint8_t*>(&pending_base),
+                       offsetof(BaseloadCheckpoint,crc)))
+                    durable=pending_base;
+                saved=enevina_firmware::history_baseload_write(
+                    reinterpret_cast<const uint8_t*>(&durable),sizeof(durable));
+            }
+            ota_learning_saved.store(saved);
+            ota_learning_reply.store(ota_request);
         }
         // Recompute on quarter-hour boundary, retries every minute when offline.
         const time_t t=time(nullptr);
         int sleep_s=clock_ok()?static_cast<int>(900-(t%900)):60;
         if(sleep_s>60)sleep_s=60; // Allows freshness monitoring during long slots.
-        vTaskDelay(pdMS_TO_TICKS(std::max(5,sleep_s)*1000));
+        xSemaphoreTake(lock_data,portMAX_DELAY);
+        const auto due=mpc_plan.has_plan?planned_switch_utc(mpc_plan):0;
+        xSemaphoreGive(lock_data);
+        if(due>t)sleep_s=std::min(sleep_s,static_cast<int>(due-t));
+        else if(due && t<due+timed_request_window_s)sleep_s=5;
+        // Bounded read-only recovery of this existing quarter boundary;
+        // never retry physical POSTs or extend the allowed observation span.
+        if(retry_learning_boundary)sleep_s=5;
+        ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(std::max(5,sleep_s)*1000));
     }
 }
 static void add_control_phase(cJSON* root,const char* key,const MitsubishiCommandPhase& phase) {
@@ -3249,9 +3826,32 @@ static void status_endpoint() {
     double total=0;
     const bool valid_total=price.current_price_valid && market_matches_site(price,site_settings_snapshot()) &&
         site_slot_total_price((now/900)*900,price.current_spot_eur_per_kwh,total);
-    const BootstrapDecision bootstrap=bootstrap_preview(now,selected,optimizer_pump_state(now,cottage_midea_selected()).heating);
-    cJSON* root=cJSON_CreateObject();
     const bool midea=cottage_midea_selected();
+    const auto request=optimizer_pump_state(now,midea);
+    const BootstrapDecision bootstrap=bootstrap_preview(now,selected,request.heating);
+    cJSON* root=cJSON_CreateObject();
+    xSemaphoreTake(lock_data,portMAX_DELAY);
+    const auto trial=current_cycle_trial(now,request,site_settings_generation(),c23_config_generation())?
+        cycle_trial:CycleTrial{};
+    const bool timely_phase=cycle_phase_request==request.request_generation &&
+        cycle_phase_endpoint==request.endpoint_generation && cycle_phase_link==request.link_generation;
+    const auto phase=timely_phase && cycle_phase_utc>0 && now>=cycle_phase_utc &&
+        now-cycle_phase_utc<=90 && (current_cycle_pump_proof(now,request) || current_adapter_phase(now,request))?
+            cycle_phase:request.mode==enevina::PumpRoomMode::Off?HeatPhase::Off:HeatPhase::Unknown;
+    xSemaphoreGive(lock_data);
+    const auto phase_report=cn105_defrost_view();
+    const auto display_phase=request.mode==enevina::PumpRoomMode::Heat && phase_report.defer_write?
+        phase_report.state==CN105DefrostState::Recovery?HeatPhase::Recovery:HeatPhase::Defrost:phase;
+    cJSON_AddStringToObject(root,"cycle_strategy",cycle_strategy_name(trial.strategy));
+    cJSON_AddStringToObject(root,"cycle_phase",heat_phase_name(display_phase));
+    if(current_adapter_phase(now,request) && request.compressor_hz)
+        cJSON_AddNumberToObject(root,"cycle_compressor_hz",*request.compressor_hz);
+    if(trial.strategy!=CycleStrategy::Existing) {
+        cJSON_AddNumberToObject(root,"cycle_trial_expires_utc",trial.expires_utc);
+        cJSON_AddNumberToObject(root,"cycle_trial_lower_c",trial.approved_lower);
+        cJSON_AddNumberToObject(root,"cycle_trial_upper_c",trial.approved_upper);
+    }
+
     const bool armed=active_control_armed(midea);
     cJSON_AddStringToObject(root,"mode",armed?
         (midea?"MIDEA_AUTOMAATIO_KAYTOSSA":cottage_gree_selected()?
@@ -3288,6 +3888,8 @@ static void status_endpoint() {
     cJSON_AddNumberToObject(root,"cn105_get_retry_count",cn105_get_retry_count.load());
     cJSON_AddNumberToObject(root,"cn105_get_recovered_count",cn105_get_recovered_count.load());
     cJSON_AddNumberToObject(root,"cn105_get_timeout_count",cn105_get_timeout_count.load());
+    cJSON_AddNumberToObject(root,"cn105_get_connection_refused_count",cn105_get_connection_refused_count.load());
+    cJSON_AddNumberToObject(root,"cn105_get_transport_missed_count",cn105_get_transport_missed_count.load());
     cJSON_AddNumberToObject(root,"cn105_get_lease_denials",
                             cn105_get_lease_denials.load());
     cJSON_AddNumberToObject(root,"cn105_get_lease_low_memory",
@@ -3318,13 +3920,15 @@ static void status_endpoint() {
             const uint32_t sg=site_settings_generation(),cg=c23_config_generation();
             xSemaphoreTake(lock_data,portMAX_DELAY);
             const auto& v=maintenance_tariff_snapshot;
-            const bool fresh=v.valid && v.site_generation==sg && v.config_generation==cg &&
+            const bool fresh=v.valid && v.trial_revision==(natural_trial_strategy(trial.strategy)?trial.revision:0) &&
+                v.site_generation==sg && v.config_generation==cg &&
                 v.price_revision==price.cache_revision && v.region_generation==price.region_generation &&
                 now>=v.computed_utc && now-v.computed_utc<=90 && now/900==v.computed_utc/900 &&
                 now<v.price_end_utc;
             cJSON_AddBoolToObject(a,"valid",fresh);
             cJSON_AddStringToObject(a,"action",maintenance_tariff_name(fresh?v.action:MaintenanceTariffAction::None));
             cJSON_AddBoolToObject(a,"model_based",fresh&&v.model_based);
+            cJSON_AddBoolToObject(a,"natural_cycle_start_only",fresh&&v.trial_revision!=0);
             cJSON_AddBoolToObject(a,"cost_priority",true);
             cJSON_AddBoolToObject(a,"exploration_deferred",fresh&&v.avoid_exploration);
             if(fresh) {
@@ -3339,9 +3943,57 @@ static void status_endpoint() {
             }
             xSemaphoreGive(lock_data);
         }
-        MaintenanceCycleReport cycle;
-        xSemaphoreTake(lock_data,portMAX_DELAY);cycle=maintenance_cycle_snapshot;xSemaphoreGive(lock_data);
-        if(auto* c=cJSON_AddObjectToObject(root,"maintenance_cycles")) {
+    } else cJSON_AddNullToObject(root,"maintenance_ceiling_c");
+    // Keep the expanded report off the bounded Arduino web-loop stack.
+    std::unique_ptr<MaintenanceCycleReport,decltype(&heap_caps_free)> cycle_copy(
+        static_cast<MaintenanceCycleReport*>(heap_caps_malloc(sizeof(MaintenanceCycleReport),
+            MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)),heap_caps_free);
+    if(cycle_copy) {
+        xSemaphoreTake(lock_data,portMAX_DELAY);
+        const auto& cycle=*new(cycle_copy.get()) MaintenanceCycleReport(maintenance_cycle_snapshot);
+        xSemaphoreGive(lock_data);
+        const bool show_cycle_data=bootstrap.maintenance_storage ||
+            (cycle.site_generation==site_settings_generation() && cycle.config_generation==c23_config_generation() &&
+             (trial.strategy!=CycleStrategy::Existing ||
+              std::any_of(cycle.trials.begin(),cycle.trials.end(),
+                  [now](const auto& t){return t.cycle.valid && now>=t.cycle.end_utc &&
+                      now-t.cycle.end_utc<=MaintenanceCycleLearner::record_max_age_s;})));
+        if(auto* c=show_cycle_data?cJSON_AddObjectToObject(root,"maintenance_cycles"):nullptr) {
+            if(auto* trials=cJSON_AddArrayToObject(c,"trial_results"))
+                for(size_t i=0;i<cycle.trials.size();++i)if(cycle.trials[i].cycle.valid) {
+                    const auto& t=cycle.trials[i];
+                    auto* v=cJSON_CreateObject();
+                    if(!v)break;
+                    cJSON_AddItemToArray(trials,v);
+                    cJSON_AddStringToObject(v,"strategy",cycle_strategy_name(static_cast<CycleStrategy>(i+1)));
+                    cJSON_AddNumberToObject(v,"cycles",cycle.trial_counts[i]);
+                    cJSON_AddNumberToObject(v,"matched_cycles",cycle.trial_matched[i]);
+                    if(cycle.trial_matched[i])
+                        cJSON_AddNumberToObject(v,"matched_estimated_cost_per_hour",cycle.trial_cost_per_hour[i]);
+                    cJSON_AddNumberToObject(v,"whole_building_kwh",t.total_kwh);
+                    cJSON_AddNumberToObject(v,"pump_kwh",t.cycle.energy_kwh);
+                    cJSON_AddNumberToObject(v,"baseload_kwh",t.baseload_kwh);
+                    cJSON_AddNumberToObject(v,"loss_degree_hours",t.loss_degree_hours);
+                    if(t.cycle.cost_valid) {
+                        cJSON_AddNumberToObject(v,"whole_building_estimated_cost",t.total_cost);
+                        cJSON_AddNumberToObject(v,"pump_estimated_cost",t.cycle.cost);
+                    }
+                    cJSON_AddNumberToObject(v,"heat_request_hours",t.run_hours);
+                    cJSON_AddNumberToObject(v,"off_request_hours",t.off_hours);
+                    cJSON_AddNumberToObject(v,"min_room_c",t.min_room_c);
+                    cJSON_AddNumberToObject(v,"max_room_c",t.cycle.peak_c);
+                    cJSON_AddNumberToObject(v,"mean_room_c",t.cycle.mean_room_c);
+                    cJSON_AddNumberToObject(v,"mean_outdoor_c",t.cycle.outdoor_c);
+                    cJSON_AddNumberToObject(v,"start_room_c",t.cycle.start_room_c);
+                    cJSON_AddNumberToObject(v,"end_room_c",t.cycle.end_room_c);
+                    cJSON_AddNumberToObject(v,"lower_c",t.lower);
+                    cJSON_AddNumberToObject(v,"upper_c",t.upper);
+                    if(t.startup_seen)cJSON_AddNumberToObject(v,"observed_startup_kwh",t.startup_kwh);
+                    if(t.defrost_seen)cJSON_AddNumberToObject(v,"reported_defrost_kwh",t.reported_defrost_kwh);
+                    cJSON_AddBoolToObject(v,"phase_end_seen",t.phase_end_seen);
+                    cJSON_AddBoolToObject(v,"equal_thermal_endpoints",t.equal_thermal_endpoints);
+                    cJSON_AddBoolToObject(v,"tariff_advice_seen",t.tariff_advice_seen);
+                }
             cJSON_AddNumberToObject(c,"candidate",cycle.candidate);
             cJSON_AddNumberToObject(c,"completed",cycle.completed);
             cJSON_AddNumberToObject(c,"tariff_completed",cycle.tariff_completed);
@@ -3361,6 +4013,7 @@ static void status_endpoint() {
                 if(cycle.last_tariff.cost_valid)cJSON_AddNumberToObject(v,"estimated_cost",cycle.last_tariff.cost);
             }
             cJSON_AddNumberToObject(c,"rejected",cycle.rejected);
+            cJSON_AddNumberToObject(c,"transition_waits",cycle.transition_waits);
             if(auto* a=cJSON_AddArrayToObject(c,"comparison"))for(unsigned i=0;i<maintenance_cycle_candidates;++i) {
                 if(auto* r=cJSON_CreateObject()) {
                     cJSON_AddItemToArray(a,r);
@@ -3380,7 +4033,7 @@ static void status_endpoint() {
                 if(cycle.last.cost_valid)cJSON_AddNumberToObject(c,"last_cost",cycle.last.cost);
             }
         }
-    } else cJSON_AddNullToObject(root,"maintenance_ceiling_c");
+    }
     cJSON_AddNumberToObject(root,"bootstrap_mode_dwell_minutes",
         low_temperature_cycle(bootstrap)?cn105_low_temperature_dwell_minutes:
             mitsubishi_min_mode_dwell_ms/60000u);
@@ -3427,6 +4080,11 @@ static void status_endpoint() {
         else cJSON_AddNullToObject(root,"comfort_max_c");
     }
     const auto pump_quality=enevina::assess_measurement(cp.evidence,now,180);
+    const bool common_pump=uses_common_pump_state();
+    const auto pump_evidence=common_pump?request.evidence:cp.evidence;
+    const auto source_quality=enevina::assess_measurement(pump_evidence,now,180);
+    const bool adapter_request_fresh=common_pump && request.source!=enevina::PumpStateSource::None &&
+        pump_evidence.received_utc>0 && pump_evidence.received_utc<=now;
     const bool verified_uart=valid_cn105(cp,now) &&
         cp.evidence.source_time_verified;
     const bool observed_climate=climate_time>0 && now>=climate_time;
@@ -3450,7 +4108,7 @@ static void status_endpoint() {
     cJSON_AddNumberToObject(root,"cn105_defrost_action_starts",defrost.action_starts);
     cJSON_AddNumberToObject(root,"cn105_defrost_action_ends",defrost.action_ends);
     cJSON_AddNumberToObject(root,"cn105_defrost_action_last_duration_s",defrost.action_last_duration_s);
-    cJSON_AddBoolToObject(root,"cn105_defrost_uart_verified",false);
+    cJSON_AddBoolToObject(root,"cn105_defrost_uart_verified",defrost.source_verified);
     cJSON_AddBoolToObject(root,"cn105_sse_climate_received",observed_climate);
     cJSON_AddBoolToObject(root,"cn105_sse_compressor_received",observed_compressor);
     cJSON_AddBoolToObject(root,"cn105_sse_climate_recent",
@@ -3480,25 +4138,37 @@ static void status_endpoint() {
         cJSON_AddNullToObject(root,"cn105_sse_compressor_age_s");
         cJSON_AddNullToObject(root,"cn105_sse_compressor_hz");
     }
-    cJSON_AddStringToObject(root,"pump_source_quality",
-                            enevina::quality_name(pump_quality));
-    cJSON_AddBoolToObject(root,"pump_source_time_verified",
-                          cp.evidence.source_time_verified);
-    cJSON_AddNumberToObject(root,"pump_received_utc",
-                            static_cast<double>(cp.evidence.received_utc));
-    if(cp.evidence.source_time_verified && cp.evidence.source_utc>0)
-        cJSON_AddNumberToObject(root,"pump_source_utc",
-                                static_cast<double>(cp.evidence.source_utc));
+    cJSON_AddStringToObject(root,"pump_source_quality",enevina::quality_name(source_quality));
+    cJSON_AddBoolToObject(root,"pump_request_fresh",
+        common_pump?adapter_request_fresh && request.mode!=enevina::PumpRoomMode::Unknown:
+            request.source==enevina::PumpStateSource::Gateway);
+    cJSON_AddBoolToObject(root,"pump_source_time_verified",pump_evidence.source_time_verified);
+    cJSON_AddNumberToObject(root,"pump_received_utc",static_cast<double>(pump_evidence.received_utc));
+    if(pump_evidence.source_time_verified && pump_evidence.source_utc>0)
+        cJSON_AddNumberToObject(root,"pump_source_utc",static_cast<double>(pump_evidence.source_utc));
     else cJSON_AddNullToObject(root,"pump_source_utc");
-    cJSON_AddStringToObject(root,"pump_mode",!valid_cn105(cp,now)?
-        "EI VAHVISTETTU":cp.mode==ObservedPumpMode::Heat?
-        "HEAT":cp.mode==ObservedPumpMode::Off?"OFF":"MUU/EI");
-    if(valid_cn105(cp,now)) {
-        cJSON_AddNumberToObject(root,"pump_indoor_c",cp.indoor_c);
-        cJSON_AddNumberToObject(root,"compressor_hz",cp.compressor_hz);
+    if(common_pump) {
+        using enevina::PumpRoomMode;
+        cJSON_AddStringToObject(root,"pump_mode",!adapter_request_fresh || request.mode==PumpRoomMode::Unknown?
+            "EI VAHVISTETTU":request.mode==PumpRoomMode::Heat?"HEAT":
+            request.mode==PumpRoomMode::Off?"OFF":"MUU/EI");
+        if(adapter_request_fresh && std::isfinite(request.indoor_c))
+            cJSON_AddNumberToObject(root,"pump_indoor_c",request.indoor_c);
+        else cJSON_AddNullToObject(root,"pump_indoor_c");
+        if(adapter_request_fresh && pump_evidence.source_time_verified && request.compressor_hz)
+            cJSON_AddNumberToObject(root,"compressor_hz",*request.compressor_hz);
+        else cJSON_AddNullToObject(root,"compressor_hz");
     } else {
-        cJSON_AddNullToObject(root,"pump_indoor_c");
-        cJSON_AddNullToObject(root,"compressor_hz");
+        const bool valid=valid_cn105(cp,now);
+        cJSON_AddStringToObject(root,"pump_mode",!valid?"EI VAHVISTETTU":
+            cp.mode==ObservedPumpMode::Heat?"HEAT":cp.mode==ObservedPumpMode::Off?"OFF":"MUU/EI");
+        if(valid) {
+            cJSON_AddNumberToObject(root,"pump_indoor_c",cp.indoor_c);
+            cJSON_AddNumberToObject(root,"compressor_hz",cp.compressor_hz);
+        } else {
+            cJSON_AddNullToObject(root,"pump_indoor_c");
+            cJSON_AddNullToObject(root,"compressor_hz");
+        }
     }
     if(valid_temperature(te,now))cJSON_AddNumberToObject(root,"independent_c",te.indoor_c);
     else cJSON_AddNullToObject(root,"independent_c");
@@ -3557,14 +4227,25 @@ static void status_endpoint() {
         const auto arb=arbitrate(inputs);
         const auto& mp=inputs.plan;
         xSemaphoreTake(lock_data,portMAX_DELAY);
-        const auto cal=calibration_snapshot;
+        const auto cal_state=calibration_snapshot.state;
+        const auto cal_block=calibration_snapshot.block;
+        const bool cal_has_samples=calibration_snapshot.samples>0;
+        const auto cal_slots=qualify_horizon(calibration_snapshot,now).slots;
         const auto base=baseload_snapshot;
         xSemaphoreGive(lock_data);
         const int64_t current_slot=(now/900)*900;
-        cJSON_AddBoolToObject(root,"model_calibrated",cal.state==CalibrationState::Calibrated);
-        cJSON_AddStringToObject(root,"calibration_state",calibration_state_name(cal.state));
-        cJSON_AddStringToObject(root,"calibration_block",calibration_block_name(cal.block));
+        cJSON_AddBoolToObject(root,"model_calibrated",cal_state==CalibrationState::Calibrated);
+        cJSON_AddNumberToObject(root,"model_validated_slots",cal_slots);
+        cJSON_AddNumberToObject(root,"stable_off_validated_slots",inputs.stable_off_validated_slots);
+        cJSON_AddStringToObject(root,"calibration_state",calibration_state_name(cal_state));
+        cJSON_AddStringToObject(root,"calibration_block",calibration_block_name(cal_block));
         cJSON_AddStringToObject(root,"control_source",proposal_source_name(arb.source));
+        cJSON_AddBoolToObject(root,"native_fallback_16_approved",control_native_fallback_approved.load());
+        cJSON_AddBoolToObject(root,"native_fallback_16_requested",arb.source==ProposalSource::NativeThermostat);
+        cJSON_AddBoolToObject(root,"native_fallback_16_readback",
+            arb.source==ProposalSource::NativeThermostat && inputs.pump_state_known &&
+            inputs.pump_heat && inputs.pump_setpoint_c==cn105_minimum_heat_setpoint_c);
+        cJSON_AddStringToObject(root,"control_proposal_reason",bootstrap_reason_name(arb.proposal.reason));
         // Presentation only: this is a fresh observed request, NOT proof
         // that the compressor is running. Covers all common adapters.
         if(inputs.pump_state_known)
@@ -3606,7 +4287,7 @@ static void status_endpoint() {
                 cJSON_AddNullToObject(load,"watts");
                 cJSON_AddNullToObject(load,"incremental_w");
             }
-            cJSON_AddBoolToObject(load,"heat_gain_learned_from_room",cal.samples>0);
+            cJSON_AddBoolToObject(load,"heat_gain_learned_from_room",cal_has_samples);
         }
         cJSON_AddBoolToObject(root,"mpc_pump_source_verified",
             valid_cn105(cp,now) && cp.evidence.source_time_verified);
@@ -3683,6 +4364,10 @@ static void status_endpoint() {
                            cottage_ota_network_maintenance());
     cJSON_AddNumberToObject(root,"ota_downloaded_bytes",
                             cottage_ota_downloaded_bytes());
+    cJSON_AddNumberToObject(root,"ota_expected_bytes",cottage_ota_expected_bytes());
+    cJSON_AddNumberToObject(root,"ota_resume_count",cottage_ota_resume_count());
+    cJSON_AddNumberToObject(root,"ota_durable_bytes",cottage_ota_durable_bytes());
+    cJSON_AddBoolToObject(root,"ota_reconnecting",cottage_ota_reconnecting());
     cJSON_AddNumberToObject(root,"ota_programmed_bytes",
                             cottage_ota_programmed_bytes());
     cJSON_AddNumberToObject(root,"ota_chunk_count",
@@ -3758,6 +4443,7 @@ static void status_endpoint() {
     // high-water mark covers /api/status and /api/mpc serialization.
     cJSON_AddNumberToObject(root,"loop_stack_free",uxTaskGetStackHighWaterMark(nullptr));
     cJSON_AddNumberToObject(root,"web_response_aborts",web.responseAborts());
+    cJSON_AddNumberToObject(root,"web_deferred_api_responses",web.deferredApiCount());
     cJSON_AddNumberToObject(root,"web_request_rejects",web.requestRejects());
     cJSON_AddNumberToObject(root,"web_request_timeouts",web.requestTimeouts());
     cJSON_AddNumberToObject(root,"web_idle_timeouts",web.idleTimeouts());
@@ -3789,7 +4475,6 @@ static void plan_endpoint() {
     const MpcPlanRecord record=mpc_plan;
     const size_t n=(mpc_rows && rows_mem)?mpc_row_count:0;
     if(n>0 && n<=max_horizon_slots) std::copy(mpc_rows,mpc_rows+n,rows_mem.get());
-    const bool calibrated=calibration_snapshot.state==CalibrationState::Calibrated;
     const bool energy=mpc_energy_in_kwh;
     const bool incremental=mpc_energy_incremental;
     const double cost=mpc_cost;
@@ -3806,7 +4491,7 @@ static void plan_endpoint() {
     char buf[256];
     // Only the CURRENT slot's plan from a calibrated model is ever shown:
     // a plan from an earlier slot is stale and never displayed as valid.
-    const bool ok=rows_mem && calibrated && record.has_plan && record.status==MpcStatus::Ok &&
+    const bool ok=rows_mem && record.has_plan && record.status==MpcStatus::Ok &&
         validity==MpcFallback::None && inputs.plan.computed_utc==record.computed_utc &&
         n>0 && n<=max_horizon_slots && current_utc>=record.first_utc &&
         current_utc<record.first_utc+900;
@@ -3819,10 +4504,15 @@ static void plan_endpoint() {
     if(ok && energy && std::isfinite(cost)) snprintf(cost_text,sizeof(cost_text),"%.8f",cost);
     else strlcpy(cost_text,"null",sizeof(cost_text));
     snprintf(buf,sizeof(buf),
-      "{\"valid\":%s,\"count\":%u,\"energy_valid\":%s,\"energy_basis\":\"%s\",\"cost_eur\":%s,\"minimum_c\":%.5f,\"computed_utc\":%lld,\"slots\":[",
+      "{\"valid\":%s,\"count\":%u,\"energy_valid\":%s,\"energy_basis\":\"%s\",\"cost_eur\":%s,\"minimum_c\":%.5f,\"computed_utc\":%lld,",
       ok?"true":"false",static_cast<unsigned>(ok?n:0),ok&&energy?"true":"false",
       ok&&energy?(incremental?"ESTIMATED_INCREMENTAL":"PUMP_ONLY"):"RELATIVE",cost_text,
       minimum_c,static_cast<long long>(ok?record.computed_utc:0));
+    web.streamContent(buf);
+    snprintf(buf,sizeof(buf),
+        "\"forced_off_recovery\":%s,\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,\"stable_off_conditioned\":%s,\"slots\":[",
+        ok&&record.forced_off_recovery?"true":"false",ok&&!record.forced_off_recovery?"true":"false",
+        ok?record.recovery_robust_deficit_c:0,ok&&record.stable_off_conditioned?"true":"false");
     web.streamContent(buf);
     for(size_t i=0;ok&&i<n;i++) {
         const PlanRow& r=rows_mem.get()[i];
@@ -3893,11 +4583,11 @@ static void mpc_endpoint() {
     scratch->baseline=baseload_snapshot;
     const auto& base=scratch->baseline;
     const double energy_kwh=mpc_energy_kwh,cost=mpc_cost,uncertainty=mpc_uncertainty_c;
-    const size_t hp=horizon_price_slots,hw=horizon_weather_slots,hs=horizon_slots;
+    const size_t hp=horizon_price_slots,hw=horizon_weather_slots;
     const HorizonLimit hl=horizon_limit;
     const BridgeStatus bs=bridge_status;
     const uint32_t solve_ms=mpc_solve_ms,worst=mpc_solve_worst_ms,solves=mpc_solves,
-                   failures=mpc_solver_failures,saves=identifier_nvs_saves,
+                   failures=mpc_solver_failures,infeasible=mpc_infeasible_solves,saves=identifier_nvs_saves,
                    save_failures=identifier_nvs_failures,save_skips=identifier_nvs_skipped;
     const bool restored=identifier_restored;
     const uint32_t file_saves=identifier_file_saves,file_failures=identifier_file_failures;
@@ -3913,8 +4603,12 @@ static void mpc_endpoint() {
     const bool pump_verified=valid_cn105(cp,now) && cp.evidence.source_time_verified;
     const auto market=enevina_firmware::market_status();
     const int64_t current_slot=(now/900)*900;
+    const bool current_price_count=plan.first_utc==current_slot && plan.forecast.bound &&
+        plan.forecast.price_region==market.region_generation &&
+        plan.forecast.price_revision==market.cache_revision &&
+        market.clock_trusted && market.current_price_valid && market.valid_until_utc>=current_slot+900;
     // Never display a plan from an earlier slot or from an uncalibrated model.
-    const bool plan_ok=cal.state==CalibrationState::Calibrated && plan.has_plan &&
+    const bool plan_ok=plan.has_plan &&
         validity==MpcFallback::None && arb_in.plan.computed_utc==plan.computed_utc &&
         plan.first_utc==current_slot && row_count>0;
     const bool energy_ok=plan_ok && energy;
@@ -3961,6 +4655,50 @@ static void mpc_endpoint() {
         CalibrationLimits::min_samples,CalibrationLimits::min_heating,CalibrationLimits::min_off,
         CalibrationLimits::min_starts,CalibrationLimits::min_stops);
     web.streamContent(buf);
+    web.streamContent("\"observation_counts_this_boot\":{");
+    for(size_t i=1;i<cal.observation_counts_this_boot.size();++i) {
+        snprintf(buf,buf_capacity,"%s\"%s\":%u",i==1?"":",",
+            learning_observation_name(static_cast<LearningObservation>(i)),
+            cal.observation_counts_this_boot[i]);
+        web.streamContent(buf);
+    }
+    web.streamContent("},");
+    // Per-horizon independent conditional validation, current boot/regime.
+    // No evidence is represented by null, never zero error.
+    web.streamContent("\"validation_horizons\":[");
+    for(size_t i=0;i<cal.horizons.size();++i) {
+        const auto& h=cal.horizons[i];
+        const auto q=qualify_horizon(cal,now,h.slots);
+        const bool eligible=h.slots>0 && q.slots==h.slots;
+        snprintf(buf,buf_capacity,
+            "%s{\"minutes\":%u,\"completed\":%u,\"aborted\":%u,\"last_end_utc\":%lld,"
+            "\"qualified\":%s,\"required_windows\":%u,\"overlapping_this_boot\":%u",
+            i?",":"",h.slots*15,h.completed,h.aborted,static_cast<long long>(h.last_end_utc),
+            eligible?"true":"false",horizon_windows_needed(h.slots),h.overlapping_this_boot);
+        web.streamContent(buf);
+        if(i<cal.short_trace.size() && cal.short_trace[i].selected) {
+            const auto& guard=cal.short_trace[i];
+            snprintf(buf,buf_capacity,",\"evidence_source\":\"LOCAL_PREFIT_JOURNAL\",\"utc_phase\":%u,"
+                "\"primary_windows\":%u,\"all_replay_windows_diagnostic\":%u",
+                guard.phase,guard.primary.count,guard.all_replay.count);
+            web.streamContent(buf);
+        }
+        const char* names[]={"recent","heat_request","off_request","mixed"};
+        const HorizonError* groups[]={&h.recent,&h.heating,&h.cooling,&h.mixed};
+        for(size_t j=0;j<4;++j) {
+            const auto& e=*groups[j];
+            char ma[32],rm[32],bi[32],mx[32];
+            json_number_or_null(ma,sizeof(ma),e.mae_c,"%.4f",e.count>0);
+            json_number_or_null(rm,sizeof(rm),e.rms_c,"%.4f",e.count>0);
+            json_number_or_null(bi,sizeof(bi),e.bias_c,"%.4f",e.count>0);
+            json_number_or_null(mx,sizeof(mx),e.max_abs_c,"%.4f",e.count>0);
+            snprintf(buf,buf_capacity,",\"%s\":{\"count\":%u,\"mae_c\":%s,\"rms_c\":%s,\"bias_c\":%s,\"max_abs_c\":%s}",
+                names[j],e.count,ma,rm,bi,mx);
+            web.streamContent(buf);
+        }
+        web.streamContent("}");
+    }
+    web.streamContent("],");
     const bool have_model=cal.samples>0 && m.tau_h>0;
     auto& a=scratch->numeric[0];auto& b=scratch->numeric[1];
     auto& c=scratch->numeric[2];auto& d=scratch->numeric[3];
@@ -4039,16 +4777,33 @@ static void mpc_endpoint() {
         "\"horizon_limit\":\"%s\",\"price_slots\":%u,\"weather_slots\":%u,"
         "\"target_c\":%.2f,\"lower_c\":%.2f,\"upper_c\":%.2f,\"energy_valid\":%s,"
         "\"energy_kwh\":%s,\"cost\":%s,\"currency\":\"%s\",\"solve_ms\":%u,"
-        "\"solve_worst_ms\":%u,\"solves\":%u,\"solver_failures\":%u,\"slots\":[",
+        "\"solve_worst_ms\":%u,\"solves\":%u,\"solver_failures\":%u,\"infeasible_solves\":%u,",
         plan_ok?"true":"false",plan.has_plan?"true":"false",
         static_cast<long long>(plan.computed_utc),
         static_cast<long long>(plan.first_utc),plan_ok&&plan.first_heat?"true":"false",
         mpc_fallback_name(plan.planning_fallback),mpc_fallback_name(validity),
         bridge_status_name(bs),
-        static_cast<unsigned>(hs),horizon_limit_name(hl),static_cast<unsigned>(hp),
+        static_cast<unsigned>(plan_ok?row_count:0),horizon_limit_name(hl),static_cast<unsigned>(current_price_count?hp:0),
         static_cast<unsigned>(hw),plan.target_c,plan.band.lower_c,plan.band.upper_c,
-        energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures);
+        energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures,infeasible);
     web.streamContent(buf);
+    snprintf(buf,buf_capacity,
+        "\"solver_status\":%u,\"initial_mode_minutes\":%u,\"forced_off_recovery\":%s,"
+        "\"fully_robust\":%s,\"recovery_robust_deficit_c\":%.4f,\"stable_off_conditioned\":%s,",
+        static_cast<unsigned>(plan.status),plan.initial_mode_minutes,
+        plan_ok&&plan.forced_off_recovery?"true":"false",
+        plan_ok&&!plan.forced_off_recovery?"true":"false",
+        plan_ok?plan.recovery_robust_deficit_c:0,plan_ok&&plan.stable_off_conditioned?"true":"false");
+    web.streamContent(buf);
+    const auto due=plan_ok?planned_switch_utc(plan):0;
+    if(due) {
+        snprintf(buf,buf_capacity,
+            "\"timed_switch\":{\"utc\":%lld,\"next_setpoint_c\":%.2f,\"confirmed\":%s},",
+            static_cast<long long>(due),plan.within_first_quarter.next_setpoint_c,
+            confirmed?"true":"false");
+        web.streamContent(buf);
+    }
+    web.streamContent("\"slots\":[");
     for(size_t i=0;plan_ok && i<row_count && !web.responseAborted();++i) {
         const PlanRow& r=rows[i];
         json_number_or_null(a,sizeof(a),r.energy_kwh,"%.5f",energy_ok);
@@ -4132,6 +4887,9 @@ static void weather_forecast_endpoint() {
 // Plan timeline: price classes over the published horizon with the SAME
 // classification and profile call as the live controller. No predicted indoor
 // temperature or cost is produced (no calibrated building model exists).
+// Keep the full site/tariff snapshot out of the arbiter call stack.
+[[gnu::noinline]] static void history_meter_and_tariff(HistoryInputs& in,int64_t now,
+                                                      const ShellyTelemetry& st);
 // Gathers one history sample from live state: only fresh, validated values;
 // everything else stays missing. The outdoor value is the measured outdoor
 // sensor when there is one, otherwise the weather FORECAST, flagged as such.
@@ -4186,21 +4944,6 @@ static enevina::cottage::HistoryInputs history_collect() {
         in.pump_online=verified || sse_fresh;
         in.setpoint_valid=verified;in.setpoint_c=cp.setpoint_c;
     }
-    in.power_valid=valid_shelly(st,now);in.power_w=st.watts;
-    in.power_sample_utc=st.captured_utc;
-    const auto meter_settings=site_settings_snapshot();
-    auto scope=meter_settings.shelly_scope;
-    if(scope==ShellyScope::HeatPump &&
-       (!st.meter_identity || st.meter_identity!=confirmed_shelly_meter_identity(meter_settings,site_pump_epoch())))
-        scope=ShellyScope::Unknown;
-    in.power_scope=static_cast<uint8_t>(scope);
-    const auto market=enevina_firmware::market_status();
-    in.prices_ok=market.current_price_valid && market_matches_site(market,meter_settings);
-    double total=0;
-    if(in.prices_ok && site_slot_total_price((now/900)*900,market.current_spot_eur_per_kwh,total)) {
-        in.price_valid=true;in.price_per_kwh=total;
-        in.price_currency=enevina::cottage::history_currency_id(market.currency);
-    }
     // History records the same *proposal* selected by the live MPC/price/
     // thermostat arbiter. It never claims that the pump executed the action;
     // separately counted confirmed commands carry that evidence.
@@ -4213,7 +4956,26 @@ static enevina::cottage::HistoryInputs history_collect() {
     in.reset_reason=boot_reset_reason_code;
     in.ota_good_version=cottage_ota_good_version();
     in.ota_upgrade_event_version=cottage_ota_recorded_upgrade_version();
+    history_meter_and_tariff(in,now,st);
     return in;
+}
+[[gnu::noinline]] static void history_meter_and_tariff(HistoryInputs& in,int64_t now,
+                                                      const ShellyTelemetry& st) {
+    in.power_valid=valid_shelly(st,now);in.power_w=st.watts;
+    in.power_sample_utc=st.captured_utc;
+    const auto meter_settings=site_settings_snapshot();
+    auto scope=meter_settings.shelly_scope;
+    if(scope==ShellyScope::HeatPump &&
+       (!st.meter_identity || st.meter_identity!=confirmed_shelly_meter_identity(meter_settings,site_pump_epoch())))
+        scope=ShellyScope::Unknown;
+    in.power_scope=static_cast<uint8_t>(scope);
+    const auto market=enevina_firmware::market_status();
+    in.prices_ok=market.current_price_valid && market_matches_site(market,meter_settings);
+    double total=0;
+    if(in.prices_ok && site_region_total_price(meter_settings,(now/900)*900,market.current_spot_eur_per_kwh,total)) {
+        in.price_valid=true;in.price_per_kwh=total;
+        in.price_currency=enevina::cottage::history_currency_id(market.currency);
+    }
 }
 // GET /api/freshness: which data the device is using, how old it is, when it
 // expires and what the controller does if it is missing (same rules as the
@@ -4267,6 +5029,7 @@ static void freshness_endpoint() {
                                         sse_fresh,climate_time);
     }
     in.control_armed=active_control_armed(midea);
+    in.native_thermostat_requested=arbitrate(build_arbiter_input(now,te)).source==ProposalSource::NativeThermostat;
     const Freshness f=assess_freshness(in);
     web.sendHeader("Cache-Control","no-store");
     web.setContentLength(CONTENT_LENGTH_UNKNOWN);
@@ -4544,19 +5307,95 @@ void setup() {
             "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
             "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
             "frame-ancestors 'none'; base-uri 'none'");
-        // Compression happens at build time. Same HTML and bounded writer,
-        // no runtime compressor, allocation or additional route.
-        web.sendHeader("Vary","Accept-Encoding");
-        if(web.acceptsGzip()) {
-            web.sendHeader("Content-Encoding","gzip");
-            web.send_P(200,"text/html; charset=utf-8",
-                reinterpret_cast<PGM_P>(premium_dashboard_gzip),sizeof(premium_dashboard_gzip));
-        } else {
-        web.send_P(200,"text/html; charset=utf-8",premium_dashboard_html);
-        }
+        // One compressed flash asset; identity-only clients receive its
+        // bounded PSRAM decompression and nonblocking deferred delivery.
+        cottage_send_dashboard(web);
     });
     web.on("/api/status",HTTP_GET,[](){
         if(cottage_wifi_require_home_lan(web))status_endpoint();
+    });
+    web.on("/api/control/cycle-trial",HTTP_POST,[](){
+        if(!cottage_wifi_require_home_lan(web))return;
+        if(!web.hasArg("token") || !c23_authorize_local_setting(web.arg("token").c_str())) {
+            web.send(403,"application/json","{\"saved\":false}");
+            return;
+        }
+        const String strategy=web.arg("strategy");
+        if(strategy=="existing") {
+            xSemaphoreTake(lock_data,portMAX_DELAY);
+            cycle_trial={};
+            xSemaphoreGive(lock_data);
+            web.send(200,"application/json","{\"saved\":true}");
+            return;
+        }
+        const auto parse=[](const String& arg,double& value) {
+            const char* begin=arg.c_str();
+            char* end=nullptr;
+            value=strtod(begin,&end);
+            return end!=begin && *end=='\0' && std::isfinite(value);
+        };
+        CycleTrial trial{};
+        if(strategy=="short")trial.strategy=CycleStrategy::Short;
+        if(strategy=="thermostat")trial.strategy=CycleStrategy::Thermostat;
+        if(strategy=="modulation")trial.strategy=CycleStrategy::Modulation;
+        if(strategy=="forecast" || strategy=="automatic")trial.strategy=CycleStrategy::Forecast;
+        double minutes=0;
+        if(trial.strategy==CycleStrategy::Existing || !parse(web.arg("minutes"),minutes) ||
+           minutes<=0 || minutes>7*24*60 || std::floor(minutes)!=minutes ||
+           !parse(web.arg("lower_c"),trial.lower) || !parse(web.arg("upper_c"),trial.upper) ||
+           !valid_comfort_limits(trial.lower,trial.upper) || trial.lower<=0 || trial.upper<=0) {
+            web.send(400,"application/json","{\"saved\":false,\"error\":\"INVALID_TRIAL\"}");
+            return;
+        }
+        const auto now=time(nullptr);
+        const bool midea=cottage_midea_selected();
+        trial.site=site_settings_generation();
+        trial.config=c23_config_generation();
+        trial.authorization=control_permission_generation.load();
+        const auto mode=c23_mode_config();
+        const auto site=site_settings_snapshot();
+        const auto state=optimizer_pump_state(now,midea);
+        const auto room=selected_room_sample(now);
+        const auto native=state.heating.quantized(state.heating.minimum_c);
+        if(!clock_ok() || !active_control_armed(midea) || mode.mode!=CottageMode::Hold ||
+           !known_heating_mode(state) || !valid_temperature(room,now) || !state.heating.off ||
+           !std::isfinite(native) || mode.hold_target_c>=native ||
+           trial.lower>mode.hold_target_c-0.5 || trial.upper<=mode.hold_target_c ||
+           room.indoor_c<trial.lower || room.indoor_c>trial.upper ||
+           (site.comfort_min_c>0 && trial.lower<site.comfort_min_c) ||
+           (site.comfort_max_c>0 && trial.upper>site.comfort_max_c) ||
+           trial.site!=site_settings_generation() || trial.config!=c23_config_generation() ||
+           trial.authorization!=control_permission_generation.load()) {
+            web.send(409,"application/json","{\"saved\":false,\"error\":\"TRIAL_NOT_READY\"}");
+            return;
+        }
+        // Optional phase proof refines a stop during the trial. A standard
+        // bridge still supports the room-bounded heat request and metering.
+        if(strategy=="automatic") {
+            xSemaphoreTake(lock_data,portMAX_DELAY);
+            const bool phase_supported=(current_cycle_pump_proof(now,state) && pump.defrost.has_value()) ||
+                (current_adapter_phase(now,state) && state.compressor_hz.has_value() && state.defrosting.has_value());
+            const auto& compare=maintenance_cycle_snapshot;
+            if(compare.site_generation==trial.site && compare.config_generation==trial.config)
+                trial.strategy=select_observed_cycle_strategy(compare,trial.lower,trial.upper,phase_supported);
+            xSemaphoreGive(lock_data);
+        }
+        trial.started_utc=now;
+        trial.expires_utc=now+static_cast<int64_t>(minutes)*60;
+        trial.expires_ms=cycle_monotonic_ms()+static_cast<uint64_t>(minutes)*60000;
+        trial.endpoint=state.endpoint_generation;
+        trial.link=state.link_generation;
+        // Act inside the approved envelope using the existing profile's
+        // response margin, leaving room for residual heat after OFF.
+        const double margin=profile_tuning(site.profile).limit_margin_c;
+        trial.approved_lower=trial.lower;trial.approved_upper=trial.upper;
+        trial.lower=std::min(mode.hold_target_c-0.5,trial.lower+margin);
+        trial.upper=std::max(mode.hold_target_c,trial.upper-margin);
+        xSemaphoreTake(lock_data,portMAX_DELAY);
+        trial.revision=++next_cycle_trial_revision;
+        cycle_trial=trial;
+        xSemaphoreGive(lock_data);
+        web.send(200,"application/json","{\"saved\":true}");
     });
     web.on("/api/ota/install",HTTP_POST,[](){
         // Reuse the existing local settings authorisation and reject open
@@ -4595,6 +5434,9 @@ void setup() {
     });
     web.on("/api/mpc",HTTP_GET,[](){
         if(cottage_wifi_require_home_lan(web))mpc_endpoint();
+    });
+    web.on("/api/mpc/replay",HTTP_GET,[](){
+        if(cottage_wifi_require_home_lan(web))enevina_firmware::history_learning_trace_http(web);
     });
     // Restart building identification (e.g. after renovation). Same local
     // setting token as every other setting; no new authentication.
@@ -4706,6 +5548,8 @@ static void cottage_local_lan_worker(void*) {
         if(cottage_daikin_s21_needs_worker())cottage_daikin_s21_tick();
         if(cottage_haier_needs_worker())cottage_haier_tick();
         if(cottage_panasonic_needs_worker())cottage_panasonic_tick();
+        if(clock_ok() && !cottage_midea_selected() && uses_common_pump_state())
+            cottage_record_learning_request(optimizer_pump_state(time(nullptr),false));
         vTaskDelay(pdMS_TO_TICKS(250));
     }
 }

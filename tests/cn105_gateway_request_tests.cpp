@@ -62,6 +62,16 @@ static void test_defrost_guard() {
     CHECK(completed.submode_last_duration_s==2 && completed.action_last_duration_s==2);
     h.note(Source::SubMode,Signal::Unknown,t+794000,2);
     CHECK(!h.view(t+794000,2).ever_reported_defrost);
+
+    CN105DefrostHistory proven;
+    proven.note(Source::VerifiedPoll,Signal::Defrost,t,7);
+    CHECK(proven.view(t,7).source_verified && proven.view(t,7).defer_write);
+    proven.note(Source::ClimateAction,Signal::Other,t+1000,7);
+    CHECK(proven.view(t+1000,7).state==State::ReportedDefrost);
+    proven.note(Source::VerifiedPoll,Signal::Other,t+3000,7);
+    CHECK(proven.view(t+3000,7).state==State::Recovery);
+    CHECK(cn105_defrost_defer_write(proven.view(t+62999,7),true));
+    CHECK(!cn105_defrost_defer_write(proven.view(t+63000,7),true));
 }
 int main(){
     test_defrost_guard();
@@ -165,7 +175,7 @@ int main(){
         auto begin=tracker.snapshot(t,ms,1,1);
         for(unsigned i=1;i<=15;++i) CHECK(tracker.note(i<6?old_heat:!old_heat,16,t+60*i,ms+60000*i,1,1));
         const auto end=tracker.snapshot(t+900,ms+900000,1,1);
-        const CN105SlotCommands command{1,1,0,old_heat?ControlStep::SetOff:ControlStep::SetHeat,t+357,t+360,16};
+        const CN105SlotCommands command{1,1,0,old_heat?ControlStep::SetOff:ControlStep::SetHeat,t+357,t+360,16,ms+357000};
         const auto good=cn105_learning_request(tracker,begin,end,command);
         CHECK(good.valid && std::fabs(good.before_fraction-358.5/900.0)<1e-9);
         auto external=cn105_learning_request(tracker,begin,end,{});
@@ -221,10 +231,124 @@ int main(){
         CHECK(tracker.note(true,16,t+360,ms+360000+(distinct_ms?600:0),1,1));
         for(unsigned i=7;i<=15;++i)CHECK(tracker.note(true,16,t+60*i,ms+60000*i,1,1));
         const auto end=tracker.snapshot(t+900,ms+900000,1,1);
-        const CN105SlotCommands cmd{1,1,0,ControlStep::SetHeat,t+360,t+360,16};
+        const CN105SlotCommands cmd{1,1,0,ControlStep::SetHeat,t+360,t+360,16,ms+360000};
         const auto result=cn105_learning_request(tracker,begin,end,cmd);
         CHECK(result.valid==distinct_ms);
-        if(distinct_ms)CHECK(std::fabs(result.before_fraction-0.4)<1e-9);
+        if(distinct_ms)CHECK(std::fabs(result.before_fraction-360300.0/900000)<1e-9);
+    }
+    // A boundary command acknowledged inside the same UTC second must
+    // be represented in the interval, including a later temperature stop.
+    for(bool stop:{false,true}) {
+        CN105GatewayRequestHistory tracker;
+        constexpr uint64_t begin_ms=1200000;
+        CHECK(tracker.note(false,16,t,begin_ms,1,1));
+        const auto begin=tracker.snapshot(t,begin_ms,1,1);
+        CHECK(tracker.note(true,16,t,begin_ms+700,1,1));
+        tracker.note_confirmed_command(ControlStep::SetHeat,16,t,t,begin_ms+300);
+        for(unsigned minute=1;minute<=15;++minute) {
+            const bool off=stop && minute>=8;
+            CHECK(tracker.note(!off,16,t+60*minute,begin_ms+60000*minute,1,1));
+            if(stop && minute==8)
+                tracker.note_confirmed_command(ControlStep::SetOff,16,t+477,t+480,begin_ms+477000);
+        }
+        const auto end=tracker.snapshot(t+900,begin_ms+900000,1,1);
+        const CN105SlotCommands cmd=stop?CN105SlotCommands{2,2,0,ControlStep::SetOff,t+477,t+480,16,begin_ms+477000}:
+            CN105SlotCommands{1,1,0,ControlStep::SetHeat,t,t,16,begin_ms+300};
+        const auto actual=cn105_learning_request(tracker,begin,end,cmd);
+        CHECK(actual.valid);
+        if(stop) {
+            CHECK(actual.starts==1 && actual.stops==1 && !actual.initial_heat);
+            CHECK(std::fabs(actual.heat_fraction-478000.0/900000)<1e-9);
+        } else CHECK(std::fabs(actual.before_fraction-500.0/900000)<1e-9);
+        auto bad=begin;bad.request_observed_ms+=10000;
+        CHECK(!cn105_learning_request(tracker,bad,end,cmd).valid);
+    }
+    // A read-only transport miss is not an observed state or a new
+    // command. It must not expose stale state during the miss, but a
+    // real GET within the existing 180 s continuity bracket can recover
+    // the same request without throwing away the whole learning slot.
+    for(int scenario=0;scenario<7;++scenario) {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<=15;++i) {
+            if(i==6 || (scenario==1 && i==7) ||
+                (scenario==2 && (i==7 || i==8))) {
+                tracker.missed_poll(t+i*60,ms+i*60000,1,1);
+                CHECK(tracker.snapshot(t+i*60,ms+i*60000,1,1).source==PumpStateSource::None);
+                CHECK(!tracker.matches_current(begin));
+                continue;
+            }
+            if(scenario==3 && i==7)tracker.invalidate(); // invalid response
+            const bool heat=scenario==6 && i>=7;
+            const auto ep=scenario==4 && i>=7?2u:1u;
+            const auto link=scenario==5 && i>=7?2u:1u;
+            CHECK(tracker.note(heat,16,t+i*60,ms+i*60000,ep,link));
+        }
+        const auto end=tracker.snapshot(t+900,ms+900000,
+            scenario==4?2:1,scenario==5?2:1);
+        const auto result=cn105_learning_request(tracker,begin,end,{});
+        CHECK(result.valid==(scenario==0 || scenario==1 || scenario==6));
+        if(scenario==6)CHECK(result.before_fraction>0 && result.timing_uncertainty_fraction>0.06);
+    }
+    {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<15;++i)CHECK(tracker.note(false,16,t+i*60,ms+i*60000,1,1));
+        tracker.missed_poll(t+900,ms+900000,1,1);
+        const auto missing=tracker.snapshot(t+900,ms+900000,1,1);
+        CHECK(!cn105_learning_request(tracker,begin,missing,{}).valid);
+        // Retry at the same quarter boundary, within the original +/-60 s
+        // tolerance. No fabricated observation at the failed boundary.
+        CHECK(tracker.note(false,16,t+920,ms+920000,1,1));
+        const auto recovered=tracker.snapshot(t+920,ms+920000,1,1);
+        CHECK(cn105_learning_request(tracker,begin,recovered,{}).valid);
+        // The next normal quarter closes 880 s later, also in tolerance.
+        for(unsigned i=16;i<=30;++i)CHECK(tracker.note(false,16,t+i*60,ms+i*60000,1,1));
+        CHECK(cn105_learning_request(tracker,recovered,
+            tracker.snapshot(t+1800,ms+1800000,1,1),{}).valid);
+    }
+    // Two acknowledged mode transitions in the same 15-minute interval.
+    // Endpoints are both OFF, so endpoint-only learning misses the cycle.
+    for(int scenario=0;scenario<8;++scenario) {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<=15;++i) {
+            if(scenario==3 && i==6)tracker.invalidate();
+            const bool heat=i>=3 && i<10;
+            const double target=scenario==4 && i>=7 && i<10?17:16;
+            CHECK(tracker.note(heat,target,t+i*60,ms+i*60000,1,1));
+            if(i==3 && scenario!=1)
+                tracker.note_confirmed_command(ControlStep::SetHeat,16,t+177,t+180,ms+177000);
+            if(i==10 && scenario!=2)
+                tracker.note_confirmed_command(ControlStep::SetOff,16,t+597,t+600,ms+597000);
+        }
+        const auto end=tracker.snapshot(t+900,ms+900000,1,1);
+        CN105SlotCommands cmds{2,2,0,ControlStep::SetOff,t+597,t+600,16};
+        if(scenario==5)cmds.failed=1;
+        if(scenario==6)cmds.confirmed=1;
+        if(scenario==7)cmds.sent=3;
+        const auto result=cn105_learning_request(tracker,begin,end,cmds);
+        CHECK(result.valid==(scenario==0));
+        if(result.valid) {
+            CHECK(result.starts==1 && result.stops==1 && !result.initial_heat);
+            CHECK(std::fabs(result.heat_fraction-420.0/900.0)<1e-9);
+            CHECK(result.heat_target_c==16);
+            CHECK(std::fabs(result.timing_uncertainty_fraction-5.0/900.0)<1e-9);
+        }
+    }
+    {
+        CN105GatewayRequestHistory tracker;
+        CHECK(tracker.note(false,16,t,ms,1,1));
+        const auto begin=tracker.snapshot(t,ms,1,1);
+        for(unsigned i=1;i<=15;++i)
+            CHECK(tracker.note(i>=3 && i<10,16,t+i*60,ms+i*60000,1,1));
+        const auto end=tracker.snapshot(t+900,ms+900000,1,1);
+        const auto result=cn105_learning_request(tracker,begin,end,{});
+        CHECK(result.valid && result.starts==1 && result.stops==1);
+        CHECK(std::fabs(result.heat_fraction-420.0/900.0)<1e-9);
     }
     std::puts("CN105 standard gateway request regressions PASS");
 }

@@ -1,4 +1,5 @@
 #ifndef COTTAGE_BENCH_MODE
+#include "cottage_request_receipt.hpp"
 #include "cottage_echonet_service.hpp"
 #include "cottage/automatic_command_reconciliation.hpp"
 #include "cottage_air_service.hpp"
@@ -92,7 +93,7 @@ struct State {
     uint32_t scan_ms=0;
     bool scan_received=false,draft_started=false,busy=false;
     bool write_active=false;
-    uint32_t write_generation=0;
+    uint32_t write_generation=0,confirmed_write_generation=0,request_continuity_generation=0;
     uint32_t stage_id=0,next_id=0,revision=0,request_generation=0,request_since_ms=0,mode_since_ms=0;
     int64_t automatic_queued_utc=0,automatic_confirmed_utc=0;
     MitsubishiModeHistory dwell{};
@@ -140,6 +141,7 @@ void observe(const Snapshot& sample) {
        !el::same_caps(state.approval.caps,sample.caps)))revoke();
     const bool continuous=state.active.received && state.active.config==sample.config &&
         state.active.link==sample.link && sample.received_ms-state.active.received_ms<=MitsubishiModeHistory::observation_gap_ms;
+    if(!continuous)++state.request_continuity_generation;
     if(!continuous || !el::same_request(state.active.reading,sample.reading)) {
         ++state.request_generation;state.request_since_ms=sample.received_ms;
         state.automatic_queued_utc=state.automatic_confirmed_utc=0;
@@ -699,6 +701,8 @@ PumpRoomState cottage_echonet_room_state() {
     out.request_generation=state.request_generation;
     out.command_unconfirmed=state.reconciliation.awaiting(cottage_control_authorization_generation());
     out.write_generation=state.write_generation;
+    out.confirmed_write_generation=state.confirmed_write_generation;
+    out.request_continuity_generation=state.request_continuity_generation;
     out.write_in_progress=state.write_active || state.pending.task==Task::Write;
     out.request_minutes=(millis()-state.request_since_ms)/60000;
     out.mode_minutes=(millis()-state.mode_since_ms)/60000;
@@ -706,6 +710,7 @@ PumpRoomState cottage_echonet_room_state() {
     xSemaphoreGive(gate);
     if(!fresh(sample))return out;
     out.protocol=PumpRoomProtocol::EchonetLite;out.source=PumpStateSource::DirectLan;out.type=HeatPumpType::AirToAir;
+    out.request_observed_ms=cottage_request_receipt_ms(sample.received_ms);
     out.endpoint_generation=sample.link.endpoint;out.link_generation=sample.link.wifi;
     out.mode=el::room_mode(sample.reading);
     if(sample.reading.setpoint_c)out.setpoint_c=*sample.reading.setpoint_c;
@@ -772,6 +777,7 @@ void cottage_echonet_tick() {
                 if(command.observed)observe(command.sample);
                 if(command.confirmed && approved() && job.command.revision==revision.load()) {
                     state.confirmed={job.command.desired,command.sample.received_utc,true};
+                    state.confirmed_write_generation=state.write_generation;
                     if(job.command.automatic) {
                         state.automatic_queued_utc=job.command.queued_utc;
                         state.automatic_confirmed_utc=command.sample.received_utc;

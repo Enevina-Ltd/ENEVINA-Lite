@@ -12,6 +12,7 @@ struct WeatherStatus {
     int64_t valid_until_utc=0;
     int64_t fetched_utc=0;
     size_t points=0;
+    uint32_t cache_revision=0;
 };
 // Uses persisted site coordinates rather than a hard-coded firmware location.
 // nullptr keeps compatibility with standalone firmware build defaults.
@@ -24,5 +25,6 @@ void weather_retry_reader_start();
 // previous forecast is immediately invalidated and the worker is awakened.
 bool weather_update_location(const char* configured_latlon);
 WeatherStatus weather_status();
-size_t future_weather(enevina::OutdoorPoint* output,size_t capacity);
+size_t future_weather(enevina::OutdoorPoint* output,size_t capacity,
+                      const WeatherStatus* expected=nullptr);
 }

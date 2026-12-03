@@ -10,16 +10,18 @@ namespace enevina::cottage {
 // keys in the small NVS partition. No model-specific flash partition.
 enum class CheckpointRead : uint8_t { Missing, Read, Error };
 inline CheckpointRead read_model_checkpoint(FileBackend& file,uint8_t* out,
-        size_t capacity,size_t& used) {
+        size_t capacity,size_t& used,
+        size_t limit=BuildingIdentifier::blob_capacity) {
     used=0;
     if(!file.exists())return CheckpointRead::Missing;
     const size_t n=file.size();
-    if(!out || !n || n>capacity || n>BuildingIdentifier::blob_capacity ||
+    if(!out || !n || n>capacity || n>limit ||
        !file.read(0,out,n))return CheckpointRead::Error;
     used=n;return CheckpointRead::Read;
 }
-inline bool write_model_checkpoint(FileBackend& file,const uint8_t* data,size_t n) {
-    if(!data || !n || n>BuildingIdentifier::blob_capacity)return false;
+inline bool write_model_checkpoint(FileBackend& file,const uint8_t* data,size_t n,
+        size_t limit=BuildingIdentifier::blob_capacity) {
+    if(!data || !n || n>limit)return false;
     if(!file.replace_begin())return false;
     if(!file.replace_write(data,n) || !file.replace_commit()) {
         file.replace_abort();return false;

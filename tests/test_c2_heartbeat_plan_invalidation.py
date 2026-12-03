@@ -53,8 +53,11 @@ class HeartbeatGapTests(TestCase):
         self.assertIn("after.link_generation!=view.link_generation",main)
         self.assertIn("cn105_learning_request(cn105_gateway_requests,",main)
         self.assertIn("slot.pump_start,view,commands)",main)
-        assert main.index("if(mode_changed) {") < main.index("last_plan=result;")
-        assert main.index("last_plan=result;") < main.index("xSemaphoreGive(lock_data);",main.index("if(mode_changed) {"))
+        publish=main.index("if(mode_changed || (record.has_plan && forecast_changed)) {")
+        self.assertIn("record.has_plan=false;record.planning_fallback=MpcFallback::PlanInputsChanged;",main[publish:publish+300])
+        result_guard=main.index("if(mode_changed || (po.record.has_plan && forecast_changed)) {",publish)
+        self.assertLess(result_guard,main.index("last_plan=result;",result_guard))
+        self.assertLess(main.index("last_plan=result;",result_guard),main.index("xSemaphoreGive(lock_data);",result_guard))
 
     def test_sse_drop_invalidates_cached_and_in_flight_plan(self):
         main=(ROOT/"firmware/cottage/src/main.cpp").read_text()

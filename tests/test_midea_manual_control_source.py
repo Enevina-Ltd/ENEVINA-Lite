@@ -31,9 +31,23 @@ class MideaManualControl(unittest.TestCase):
         self.assertIn('ac_control_confirmed(original,fresh,patch)',section)
         compact=''.join(section.split())
         self.assertIn('read_model(host,id,creds,original,false,expected_configuration_generation,patch.changed)',compact)
-        self.assertIn('read_model(host,id,creds,fresh,false,expected_configuration_generation,patch.changed)',compact)
+        self.assertIn('read_model(host,id,creds,fresh,false,expected_configuration_generation,patch.changed,verify.left())',compact)
         self.assertIn('write_device_v2(',HEADER)
         self.assertIn('write_device(',HEADER)
+
+    def test_v3_power_off_allows_one_bounded_readback_retry_without_another_set(self):
+        tx = TCP.split("ReadStatus write_model(", 1)[1].split("} // namespace", 1)[0]
+        self.assertEqual(tx.count("session.send(control)"), 1)
+        send, readback = tx.split("session.close();", 1)
+        self.assertIn("if(receipt)receipt->sent=true;", send)
+        self.assertIn("creds && patch.changed==ControlPower && !patch.power", readback)
+        self.assertIn("Budget verify{static_cast<uint32_t>(millis()),max_read_ms}", readback)
+        self.assertIn("attempt<2", readback)
+        self.assertIn("verify.left()<min_v3_readback_ms", readback)
+        self.assertIn("if(!same_device())", readback)
+        self.assertIn("patch.changed,verify.left()", readback)
+        self.assertIn("ac_control_confirmed(original,fresh,patch)", readback)
+        self.assertNotIn("session.send", readback)
 
     def test_all_writes_are_explicit_and_off_setup_ap(self):
         endpoint=SERVICE.split('web.on("/api/midea/control",HTTP_POST',1)[1].split(
@@ -80,7 +94,8 @@ class MideaManualControl(unittest.TestCase):
         wifi=(ROOT/"firmware/cottage/src/cottage_wifi.cpp").read_text()
         self.assertIn('cottage_midea_link_disconnected()',wifi)
         self.assertIn('link_generation.fetch_add(1)',wifi)
-        self.assertIn('cottage_wifi_link_generation()!=expected_wifi_generation',TCP)
+        self.assertIn('cottage_wifi_link_generation()==expected_wifi_generation',TCP)
+        self.assertIn('if(!same_device())',TCP)
         self.assertIn('config_updating=true',SERVICE)
         self.assertIn('control_pending.store(false)',SERVICE)
         self.assertIn('web.on("/api/midea/pilot",HTTP_POST',SERVICE)

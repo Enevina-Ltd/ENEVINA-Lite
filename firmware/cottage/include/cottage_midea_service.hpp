@@ -10,7 +10,8 @@ bool cottage_midea_automatic_enabled();
 void cottage_midea_automatic_cancel();
 bool cottage_midea_automatic_write_current(uint32_t authorization_generation,
     uint32_t control_config_generation,uint32_t site_generation);
-bool cottage_midea_automatic_proposal_current(enevina::cottage::BootstrapAction,double);
+bool cottage_midea_automatic_proposal_current(enevina::cottage::BootstrapAction,double,
+    int64_t timed_switch_utc,int64_t timed_plan_computed_utc);
 enevina::PumpRoomState cottage_midea_room_state();
 enevina::cottage::ControlBlock cottage_midea_submit_automatic(
     const enevina::PumpRoomState& state,enevina::cottage::ControlSnapshot decision,

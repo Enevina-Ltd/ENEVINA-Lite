@@ -1,4 +1,6 @@
+#include <bitset>
 #include "cottage/building_identification.hpp"
+#include "cottage/learning_trace.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -31,15 +33,20 @@ template<size_t N> double rls_dot(const RlsState<N>& r,const double* phi) {
 // Standard exponentially-weighted RLS with symmetrisation and a covariance
 // trace cap (anti-windup when a direction is not excited for days).
 template<size_t N> bool rls_update(RlsState<N>& r,const double* phi,double y,
-                                   double lambda,bool reject_outliers) {
+                                   double lambda,bool reject_outliers,double extra_variance=0) {
     double pphi[N]{};
     for(size_t i=0;i<N;++i) for(size_t j=0;j<N;++j) pphi[i]+=r.p[i][j]*phi[j];
-    double denom=lambda;
+    // Extra uncertainty is in response units. Interpret the known request
+    // bracket as a bounded error; downweight imprecise duty observations
+    // instead of treating their midpoint as exact.
+    const double noise_scale=1.0+std::max(0.,extra_variance)/std::max(0.0025,r.residual_var);
+    const double measurement=lambda*noise_scale;
+    double denom=measurement;
     for(size_t i=0;i<N;++i) denom+=phi[i]*pphi[i];
     if(!id_finite(denom) || denom<=0) return false;
     const double e=y-rls_dot(r,phi);
     if(reject_outliers && r.updates>=96 && r.residual_var>0) {
-        const double sigma=std::sqrt(r.residual_var*(1.0+(denom-lambda)));
+        const double sigma=std::sqrt(r.residual_var*(1.0+std::max(0.,denom-measurement))+std::max(0.,extra_variance));
         if(std::fabs(e)>std::max(0.6,6.0*sigma)) {r.outliers++;return false;}
     }
     double k[N];
@@ -201,6 +208,7 @@ bool BuildingIdentifier::note_baseload_regime(double watts) {
     thermal_.p[5][5]=prior_p;
     ring_count_=ring_head_=window_count_=0;
     window_active_=false;learning_ok_=false;was_calibrated_=false;
+    clear_horizons();
     prev_heat_=-1;
     rls_init(electric_,nullptr,prior_p);
     elec_err_sq_=0;elec_sq_=0;elec_on_=0;
@@ -248,11 +256,377 @@ double BuildingIdentifier::heat_demand(const SlotObservation& o,double indoor_c)
 }
 double BuildingIdentifier::requested_heat_fraction(const SlotObservation& o,double indoor_c) const {
     const double f=o.transition_before_fraction;
-    const double duty=f<0?(o.heat_requested?1.0:0.0):(o.heat_requested?1.0-f:f);
+    const double duty=o.request_heat_fraction>=0?o.request_heat_fraction:f<0?(o.heat_requested?1.0:0.0):(o.heat_requested?1.0-f:f);
     return duty>0?duty*heat_demand(o,indoor_c):0.0;
 }
 
-void BuildingIdentifier::validation_step(const SlotObservation& o,bool start,bool stop) {
+void BuildingIdentifier::abort_horizons() {
+    for(auto& h:horizons_) {
+        for(auto& f:h.active) {
+            if(f.progress)++h.aborted;
+            f.progress=0;f.next_utc=0;
+        }
+        h.last_start_utc=0;
+    }
+}
+void BuildingIdentifier::clear_horizons() {
+    // No full object temporary on the ESP task stack.
+    for(auto& h:horizons_)new(&h) HorizonState{};
+    clear_short_trace();
+}
+void BuildingIdentifier::retain_horizon_sample(HorizonState& h,const HorizonSample& sample) {
+    // At most a quarter of the existing storage is reserved for each
+    // request regime (mixed windows can satisfy both). This retains at
+    // least the latest half of all independent endpoints. No extra
+    // checkpoint bytes, no overlapping evidence, and no error-dependent
+    // selection. Old evidence still expires under the existing age limit.
+    constexpr unsigned reserve=horizon_ring/4;
+    if(h.count==horizon_ring) {
+        unsigned heat=unsigned((sample.regime&1)!=0);
+        unsigned off=unsigned((sample.regime&2)!=0);
+        for(const auto& x:h.recent) {
+            heat+=unsigned((x.regime&1)!=0);
+            off+=unsigned((x.regime&2)!=0);
+        }
+        // The oldest eligible endpoint is removed. Prefer dropping the
+        // chronological oldest if it is already outside the valid age.
+        unsigned evict=0;
+        for(;evict<horizon_ring;++evict) {
+            const auto& x=h.recent[(h.head+evict)%horizon_ring];
+            if(sample.end_utc-x.end_utc>CalibrationLimits::stale_validation_s ||
+               (((x.regime&1)==0 || heat>reserve) &&
+                ((x.regime&2)==0 || off>reserve)))break;
+        }
+        // The two reserves together are smaller than the ring, so there
+        // must be an eligible endpoint. Keep the conventional FIFO path
+        // for its usual case and preserve the chronological wire layout.
+        if(evict>0 && evict<horizon_ring) {
+            for(unsigned j=evict;j+1<horizon_ring;++j)
+                h.recent[(h.head+j)%horizon_ring]=h.recent[(h.head+j+1)%horizon_ring];
+            h.recent[(h.head+horizon_ring-1)%horizon_ring]=sample;
+            return;
+        }
+    }
+    h.recent[h.head]=sample;
+    h.head=(h.head+1)%horizon_ring;
+    h.count=std::min<unsigned>(h.count+1,horizon_ring);
+}
+
+
+namespace identification_detail {
+void accumulate_horizon_error(HorizonError& e,double x,double timing) {
+    ++e.count;e.mae_c+=std::fabs(x);e.rms_c+=x*x;e.bias_c+=x;
+    e.max_abs_c=std::max(e.max_abs_c,std::fabs(x));
+    e.over_c=std::max(e.over_c,x);e.under_c=std::max(e.under_c,-x);
+    e.timing_bound_c=std::max(e.timing_bound_c,timing);
+}
+void finish_horizon_error(HorizonError& e) {
+    if(e.count) {
+        e.mae_c/=e.count;e.rms_c=std::sqrt(e.rms_c/e.count);e.bias_c/=e.count;
+    }
+}
+void finish_horizon_report(HorizonValidationReport& v) {
+    for(auto* e:{&v.recent,&v.heating,&v.cooling,&v.mixed})finish_horizon_error(*e);
+}
+void accumulate_horizon_report(HorizonValidationReport& v,double error,double timing,
+                               uint8_t regime,int64_t end) {
+    ++v.completed;v.last_end_utc=end;
+    accumulate_horizon_error(v.recent,error,timing);
+    auto& group=regime==1?v.heating:regime==2?v.cooling:v.mixed;
+    accumulate_horizon_error(group,error,timing);
+}
+// Prefer sufficient independent samples and coverage of both regimes.
+// Saturate coverage at the existing minimum; never compare residuals.
+unsigned short_coverage(const HorizonValidationReport& v) {
+    const unsigned needed=std::min(4u,horizon_windows_needed(v.slots));
+    return std::min(needed,v.heating.count+v.mixed.count)+
+           std::min(needed,v.cooling.count+v.mixed.count);
+}
+bool better_short_coverage(const HorizonValidationReport& a,const HorizonValidationReport& b) {
+    const auto needed=horizon_windows_needed(a.slots);
+    if(!needed || a.recent.count<needed)return false;
+    return b.recent.count<needed || short_coverage(a)>short_coverage(b) ||
+        (short_coverage(a)==short_coverage(b) && a.recent.count>b.recent.count);
+}
+}
+
+void BuildingIdentifier::clear_short_trace() {
+    for(auto& lane:short_trace_)new(&lane) ShortTraceLane{};
+    for(auto& evidence:stable_off_)new(&evidence) StableOffEvidence{};
+    short_trace_revision_=0;short_trace_sample_utc_=0;
+}
+
+bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTraceRecord* records,
+                                              size_t count,int64_t now) {
+    clear_short_trace();
+    const auto& anchor=horizons_[0];
+    if(!learning_ok_ || !identity || !records || !count || count>learning_validation_capacity ||
+       !anchor.completed || !anchor.count || anchor.last_end_utc<=0 ||
+       now<anchor.last_end_utc || now-anchor.last_end_utc>2*3600 ||
+       last_sample_utc_<=0 || now<last_sample_utc_ || now-last_sample_utc_>2*3600)
+        return false;
+    // At most one validation endpoint exists per quarter. Thus these
+    // most recent 'completed' calendar quarters cannot predate the last
+    // validation reset, even with missing observations. A revision/identity
+    // break further limits replay. Never resurrect pre-reset evidence.
+    const int64_t earliest=std::max<int64_t>(anchor.last_end_utc-
+        900LL*(static_cast<int64_t>(anchor.completed)-1),
+        now-CalibrationLimits::stale_validation_s);
+    size_t end=count;
+    while(end && records[end-1].slot_utc>last_sample_utc_)--end;
+    if(!end)return false;
+    const auto same_binding=[&](const LearningTraceRecord& r) {
+        return r.valid() && r.identity==identity &&
+            bool(r.flags&(1u<<13))==variable_setpoints_ &&
+            r.revision_after>=r.revision_before &&
+            r.revision_after-r.revision_before==
+                uint32_t(r.reason==static_cast<uint32_t>(LearningObservation::Accepted));
+    };
+    if(!same_binding(records[end-1]) || records[end-1].slot_utc!=last_sample_utc_ ||
+       records[end-1].revision_after!=revision_)return false;
+    size_t begin=end-1;
+    while(begin>0) {
+        const auto& p=records[begin-1];const auto& n=records[begin];
+        if(!same_binding(p) || p.slot_utc+900<earliest ||
+           p.slot_utc>=n.slot_utc || p.revision_after!=n.revision_before)break;
+        --begin;
+    }
+    if(records[begin].slot_utc+900<earliest)return false;
+    const auto replay=[&](size_t i,unsigned length,HorizonSample& sample) {
+        if(i+length>end)return false;
+        const double* t=records[i].thermal_before;
+        for(size_t j=0;j<thermal_n;++j)if(!id_finite(t[j]))return false;
+        if(t[0]<=0 || t[0]>=1)return false;
+        double pred=records[i].indoor_start_c,timing=0;
+        uint8_t regime=0;
+        for(size_t j=i;j<i+length;++j) {
+            const auto& v=records[j];const auto o=v.observation();
+            if(j>i && (v.slot_utc!=records[j-1].slot_utc+900 ||
+                        v.revision_before!=records[j-1].revision_after))return false;
+            if(v.reason!=static_cast<uint32_t>(LearningObservation::Accepted) &&
+               v.reason!=static_cast<uint32_t>(LearningObservation::NumericalReject))return false;
+            if(o.slot_utc+900>anchor.last_end_utc || !o.indoor_valid || !o.outdoor_valid ||
+               !o.heat_valid || !o.in_model_domain || o.defrost_observed ||
+               !id_finite(o.indoor_start_c) || !id_finite(o.indoor_end_c) ||
+               !id_finite(o.outdoor_c) || !id_finite(o.request_timing_uncertainty_fraction) ||
+               o.request_timing_uncertainty_fraction<0 || o.request_timing_uncertainty_fraction>1)
+                return false;
+            const bool multi=o.request_heat_fraction>=0;
+            const double f=o.transition_before_fraction;
+            const bool single=f>0 && f<1;
+            const bool transition=multi || single;
+            const bool contains_heat=o.heat_requested || transition;
+            if(o.indoor_start_c<=-10 || o.indoor_start_c>=40 ||
+               o.indoor_end_c<=-10 || o.indoor_end_c>=40 ||
+               std::fabs(o.indoor_end_c-o.indoor_start_c)>=3 ||
+               o.outdoor_c<-55 || o.outdoor_c>45 ||
+               (!variable_setpoints_ && contains_heat && o.indoor_start_c>15.3))return false;
+            const bool valid_multi=multi && f==-1 && o.request_heat_fraction>0 &&
+                o.request_heat_fraction<1 && o.request_starts+o.request_stops>=2 &&
+                o.request_starts+o.request_stops<=12 &&
+                int(o.request_starts)-int(o.request_stops)==
+                    int(o.heat_requested)-int(o.request_initial_heat);
+            if(multi?!valid_multi:
+                (o.request_heat_fraction!=-1 || (f!=-1 && !single) ||
+                 o.request_starts || o.request_stops))return false;
+            const double frac=multi?o.request_heat_fraction:
+                o.transition_before_fraction<0?(o.heat_requested?1.:0.):
+                (o.heat_requested?1.-o.transition_before_fraction:o.transition_before_fraction);
+            if(!id_finite(frac) || frac<0 || frac>1 ||
+               (variable_setpoints_ && frac>0 &&
+                   (!id_finite(o.setpoint_c) || o.setpoint_c<5 || o.setpoint_c>35)))return false;
+            const bool contiguous=v.previous_slot_utc==v.slot_utc-900 && v.previous_mode()>=0;
+            if(!contiguous && !o.request_initial_stable)return false;
+            const int initial=contiguous?v.previous_mode():int(o.request_initial_heat);
+            const int expected=multi?int(o.request_initial_heat):
+                single?int(!o.heat_requested):int(o.heat_requested);
+            if((o.request_initial_stable && (int(o.request_initial_heat)!=expected ||
+                  (contiguous && initial!=int(o.request_initial_heat)))) ||
+               (transition && initial!=expected))return false;
+            const unsigned starts=multi?o.request_starts:unsigned(o.heat_requested && initial==0);
+            const unsigned stops=multi?o.request_stops:unsigned(!o.heat_requested && initial==1);
+            regime|=frac>0?1:0;regime|=frac<1?2:0;
+            const double to=o.outdoor_c,u=requested_heat_fraction(o,pred);
+            timing=std::fabs(t[0])*timing+std::fabs(t[1]+t[2]*to)*o.request_timing_uncertainty_fraction;
+            pred=to+t[0]*(pred-to)+t[1]*u+t[2]*u*to+
+                t[3]*starts*heat_demand(o,pred)+t[4]*stops+t[5];
+            if(!id_finite(pred) || std::fabs(pred)>1000 || !id_finite(timing) || timing>1000)return false;
+        }
+        const auto& last=records[i+length-1];
+        sample={static_cast<float>(pred-last.indoor_end_c),static_cast<float>(timing),
+                last.slot_utc+900,regime};
+        return id_finite(sample.error);
+    };
+    // A recorded eligible observation must be reproducible; don't
+    // silently drop an inconsistent accepted/rejected-fit observation.
+    for(size_t i=begin;i<end;++i) {
+        const auto& v=records[i];
+        if(v.slot_utc+900>anchor.last_end_utc)continue;
+        if(v.reason==static_cast<uint32_t>(LearningObservation::Accepted) ||
+           v.reason==static_cast<uint32_t>(LearningObservation::NumericalReject)) {
+            HorizonSample x{};if(!replay(i,1,x))return false;
+        }
+    }
+    // Match every primary endpoint covered by this journal suffix. This
+    // also catches changed model semantics, missing/corrupt observations,
+    // fabricated replay or a journal from an unrelated checkpoint.
+    unsigned matched=0;
+    for(unsigned j=0;j<anchor.count;++j) {
+        const auto& a=anchor.recent[j];
+        if(a.end_utc<records[begin].slot_utc+900)continue;
+        bool found=false;
+        for(size_t i=begin;i<end;++i) {
+            if(records[i].slot_utc+900!=a.end_utc)continue;
+            HorizonSample x{};
+            found=replay(i,1,x) && x.regime==a.regime &&
+                std::fabs(x.error-a.error)<=0.00002f &&
+                std::fabs(x.timing_bound-a.timing_bound)<=0.00002f;
+            break;
+        }
+        if(!found)return false;
+        ++matched;
+    }
+    if(matched<std::min(12u,anchor.count))return false;
+    // Each fixed phase contains disjoint endpoints. Preserve rare heating
+    // and cooling examples from the full local archive and fill the rest
+    // by recency. Never add counts from overlapping phase lanes.
+    const auto select_lane=[&](unsigned length,unsigned phase,ShortTraceLane& guard) {
+        std::bitset<learning_validation_capacity> selected{};
+        unsigned heat=0,off=0,kept=0;
+        const auto eligible=[&](size_t i,HorizonSample& x) {
+            return (records[i].slot_utc/900)%length==phase && replay(i,length,x);
+        };
+        for(size_t i=end;i>begin;) {
+            --i;HorizonSample x{};if(!eligible(i,x))continue;
+            const bool reserve=((x.regime&1) && heat<horizon_ring/4) ||
+                               ((x.regime&2) && off<horizon_ring/4);
+            heat+=unsigned((x.regime&1)!=0);off+=unsigned((x.regime&2)!=0);
+            if(reserve){selected[i]=1;++kept;}
+        }
+        for(size_t i=end;i>begin && kept<horizon_ring;) {
+            --i;HorizonSample x{};
+            if(!selected[i] && eligible(i,x)){selected[i]=1;++kept;}
+        }
+        HorizonValidationReport lane{};lane.slots=length;
+        for(size_t i=begin;i<end;++i) {
+            HorizonSample x{};if(!eligible(i,x))continue;
+            accumulate_horizon_error(guard.all_replay,x.error,x.timing_bound);
+            if(now-x.end_utc<=48*3600)
+                accumulate_horizon_error(guard.fresh_replay,x.error,x.timing_bound);
+            if(selected[i])accumulate_horizon_report(lane,x.error,x.timing_bound,x.regime,x.end_utc);
+        }
+        finish_horizon_report(lane);
+        if(better_short_coverage(lane,guard.evidence)) {guard.evidence=lane;guard.phase=phase;}
+    };
+    auto& quarter=short_trace_[0];select_lane(1,0,quarter);
+    finish_horizon_error(quarter.all_replay);finish_horizon_error(quarter.fresh_replay);
+    auto& hour=short_trace_[1];
+    for(unsigned phase=0;phase<4;++phase)select_lane(4,phase,hour);
+    finish_horizon_error(hour.all_replay);finish_horizon_error(hour.fresh_replay);
+    // Forecasts with no HEAT request, start or stop transient have a
+    // different error distribution from arbitrary switching trajectories.
+    // Reuse the same verified journal, frozen coefficients and gap checks.
+    // Require a stable OFF request before EVERY recorded quarter, not an
+    // inferred cooling interval immediately following a HEAT transition.
+    if(!variable_setpoints_)for(unsigned lead=1;lead<=stable_off_.size();++lead) {
+        auto& e=stable_off_[lead-1];
+        std::array<HorizonError,4> lanes{};
+        std::array<int64_t,4> ends{};
+        for(size_t i=begin;i+lead<=end;++i) {
+            if(now-records[i].slot_utc>48*3600)continue;
+            bool stable=true;
+            for(size_t j=i;j<i+lead;++j) {
+                const auto& v=records[j];const auto o=v.observation();
+                if(o.heat_requested || o.request_initial_heat || !o.request_initial_stable ||
+                   o.transition_before_fraction!=-1 || o.request_heat_fraction!=-1 ||
+                   o.request_starts || o.request_stops || v.previous_mode()==1) {
+                    stable=false;break;
+                }
+            }
+            HorizonSample x{};
+            if(!stable || !replay(i,lead,x) || x.regime!=2)continue;
+            const auto phase=static_cast<unsigned>((records[i].slot_utc/900)%lead);
+            if(!e.all.count) {
+                e.indoor_min_c=e.indoor_max_c=records[i].indoor_start_c;
+                e.outdoor_min_c=e.outdoor_max_c=records[i].outdoor_c;
+            }
+            e.indoor_min_c=std::min(e.indoor_min_c,records[i].indoor_start_c);
+            e.indoor_max_c=std::max(e.indoor_max_c,records[i].indoor_start_c);
+            for(size_t j=i;j<i+lead;++j) {
+                e.outdoor_min_c=std::min(e.outdoor_min_c,records[j].outdoor_c);
+                e.outdoor_max_c=std::max(e.outdoor_max_c,records[j].outdoor_c);
+            }
+            accumulate_horizon_error(e.all,x.error,x.timing_bound);
+            accumulate_horizon_error(lanes[phase],x.error,x.timing_bound);
+            ends[phase]=x.end_utc;
+        }
+        unsigned selected=0;
+        for(unsigned phase=1;phase<lead;++phase)
+            if(lanes[phase].count>lanes[selected].count)selected=phase;
+        e.independent=lanes[selected];e.last_end_utc=ends[selected];
+        finish_horizon_error(e.independent);finish_horizon_error(e.all);
+    }
+    short_trace_revision_=revision_;short_trace_sample_utc_=last_sample_utc_;
+    return true;
+}
+
+void BuildingIdentifier::horizon_step(const SlotObservation& o,unsigned starts,unsigned stops) {
+    if(!learning_ok_) {abort_horizons();return;}
+    // Conditional model validation: later observed outdoor and gateway
+    // request inputs are used, not future fitted parameters. These are not
+    // operational weather-forecast or compressor forecast accuracy claims.
+    const double duty=o.request_heat_fraction>=0?o.request_heat_fraction:
+        o.transition_before_fraction<0?(o.heat_requested?1.:0.):
+        (o.heat_requested?1.-o.transition_before_fraction:o.transition_before_fraction);
+    for(size_t i=0;i<horizons_.size();++i) {
+        auto& h=horizons_[i];
+        const unsigned length=validation_horizon_slots[i];
+        const auto stride=900LL*((length+h.active.size()-1)/h.active.size());
+        for(auto& f:h.active) {
+            if(f.progress && o.slot_utc!=f.next_utc) {++h.aborted;f.progress=0;f.next_utc=0;}
+        }
+        if(!h.last_start_utc || o.slot_utc-h.last_start_utc>=static_cast<int64_t>(stride)) {
+            for(auto& f:h.active) {
+                if(f.progress)continue;
+                f=HorizonForecast{};
+                std::memcpy(f.theta,thermal_.theta,sizeof(f.theta));
+                f.pred=o.indoor_start_c;
+                f.start_utc=f.next_utc=o.slot_utc;
+                h.last_start_utc=o.slot_utc;
+                break;
+            }
+        }
+        for(auto& f:h.active) {
+            if(f.next_utc!=o.slot_utc)continue;
+            f.regime|=duty>0?1:0;
+            f.regime|=duty<1?2:0;
+            const double to=o.outdoor_c,u=requested_heat_fraction(o,f.pred);
+            const auto* t=f.theta;
+            f.timing_bound=std::fabs(t[0])*f.timing_bound+
+                std::fabs(t[1]+t[2]*to)*o.request_timing_uncertainty_fraction;
+            f.pred=to+t[0]*(f.pred-to)+t[1]*u+t[2]*u*to+
+                t[3]*starts*heat_demand(o,f.pred)+t[4]*stops+t[5];
+            ++f.progress;
+            f.next_utc=o.slot_utc+900;
+            if(!id_finite(f.pred) || std::fabs(f.pred)>1000. ||
+               !id_finite(f.timing_bound) || f.timing_bound>1000.) {
+                ++h.aborted;f.progress=0;f.next_utc=0;continue;
+            }
+            if(f.progress!=length)continue;
+            // Keep independent evidence in earliest-finish order. Never
+            // select windows by how close their forecast was to the result.
+            if(f.start_utc>=h.last_end_utc) {
+                retain_horizon_sample(h,{static_cast<float>(f.pred-o.indoor_end_c),
+                    static_cast<float>(f.timing_bound),f.next_utc,f.regime});
+                ++h.completed;
+                h.last_end_utc=f.next_utc;
+            } else ++h.overlapping_this_boot;
+            f.progress=0;f.next_utc=0;
+        }
+    }
+}
+
+void BuildingIdentifier::validation_step(const SlotObservation& o,unsigned starts,unsigned stops) {
     if(!learning_ok_) {window_active_=false;return;}
     if(window_active_ && o.slot_utc!=window_next_utc_) {
         window_active_=false;windows_aborted_++;
@@ -267,12 +641,12 @@ void BuildingIdentifier::validation_step(const SlotObservation& o,bool start,boo
     const double to=o.outdoor_c,u=requested_heat_fraction(o,window_pred_);
     const double* t=window_theta_;
     window_pred_=to+t[0]*(window_pred_-to)+t[1]*u+t[2]*u*to+
-        t[3]*(start?heat_demand(o,window_pred_):0.0)+t[4]*(stop?1.0:0.0)+t[5];
+        t[3]*starts*heat_demand(o,window_pred_)+t[4]*stops+t[5];
     const double err=window_pred_-o.indoor_end_c;
     window_sq_+=err*err;
     window_max_=std::max(window_max_,std::fabs(err));
     window_count_++;
-    if(start||stop) window_switch_=1;
+    if(starts||stops) window_switch_=1;
     window_next_utc_+=static_cast<int64_t>(slot_minutes)*60;
     if(window_count_>=window_slots) {
         ValidationWindow w{};
@@ -296,13 +670,28 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
         prev_heat_>=0;
     const bool heat=o.heat_valid && o.heat_requested;
     const double f=o.transition_before_fraction;
-    const bool transition=f>0 && f<1;
-    const bool valid_fraction=f==-1.0 || transition;
-    // A mixed slot is only usable when its beginning matches the preceding
-    // accepted end mode. An unobserved extra boundary change is not counted.
-    const bool transition_contiguous=!transition || (contiguous && prev_heat_==(heat?0:1));
-    const bool start=contiguous && o.heat_valid && heat && prev_heat_==0;
-    const bool stop=contiguous && o.heat_valid && !heat && prev_heat_==1;
+    const bool multi=o.request_heat_fraction>=0;
+    const bool single=f>0 && f<1;
+    const bool transition=multi || single;
+    const bool valid_multi=multi && f==-1.0 && id_finite(o.request_heat_fraction) &&
+        o.request_heat_fraction>0 && o.request_heat_fraction<1 &&
+        o.request_starts+o.request_stops>=2 && o.request_starts+o.request_stops<=12 &&
+        int(o.request_starts)-int(o.request_stops)==int(heat)-int(o.request_initial_heat);
+    const bool valid_fraction=multi?valid_multi:
+        (o.request_heat_fraction==-1.0 && (f==-1.0 || single) &&
+         !o.request_starts && !o.request_stops);
+    const bool initial_known=contiguous || o.request_initial_stable;
+    const int initial=contiguous?prev_heat_:int(o.request_initial_heat);
+    const int expected=multi?int(o.request_initial_heat):single?int(!heat):int(heat);
+    const bool initial_consistent=!o.request_initial_stable ||
+        (int(o.request_initial_heat)==expected &&
+         (!contiguous || initial==int(o.request_initial_heat)));
+    const bool transition_contiguous=initial_consistent && (!transition ||
+        (initial_known && initial==expected));
+    const unsigned starts=multi?o.request_starts:
+        unsigned(initial_known && o.heat_valid && heat && initial==0);
+    const unsigned stops=multi?o.request_stops:
+        unsigned(initial_known && o.heat_valid && !heat && initial==1);
     const bool contains_heat=heat || transition;
     const bool known_setpoint=!variable_setpoints_ || !contains_heat ||
         (id_finite(o.setpoint_c) && o.setpoint_c>=5.0 && o.setpoint_c<=35.0);
@@ -316,16 +705,18 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     const bool domain_ok=o.in_model_domain && known_setpoint &&
         // The pump's own 16 C thermostat throttles above ~15.5 C indoors.
         (variable_setpoints_ || !(contains_heat && o.indoor_start_c>15.3));
-    const bool slot_ok=!o.defrost_observed && valid_fraction && o.heat_valid && room_ok && outdoor_ok && domain_ok;
-    const bool thermal_ok=contiguous && slot_ok && transition_contiguous;
+    const bool timing_ok=id_finite(o.request_timing_uncertainty_fraction) &&
+        o.request_timing_uncertainty_fraction>=0 && o.request_timing_uncertainty_fraction<=1;
+    const bool slot_ok=timing_ok && !o.defrost_observed && valid_fraction && o.heat_valid && room_ok && outdoor_ok && domain_ok;
+    const bool thermal_ok=initial_known && slot_ok && transition_contiguous;
     if(o.defrost_observed)++defrost_skipped_this_boot_;
     last_observation_=o.defrost_observed?LearningObservation::DefrostObserved:
         !room_ok?LearningObservation::RoomInvalid:
         !outdoor_ok?LearningObservation::OutdoorInvalid:
         !o.heat_valid?LearningObservation::RequestInvalid:
         !domain_ok?LearningObservation::OutsideDomain:
-        !valid_fraction?LearningObservation::InvalidTransition:
-        !contiguous?LearningObservation::NeedPrevious:
+        (!valid_fraction || !timing_ok)?LearningObservation::InvalidTransition:
+        !initial_known?LearningObservation::NeedPrevious:
         !transition_contiguous?LearningObservation::InvalidTransition:
         LearningObservation::NumericalReject;
     last_sample_utc_=o.slot_utc;
@@ -340,26 +731,30 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     if(thermal_ok) {
         const double to=o.outdoor_c,u=requested_heat_fraction(o,o.indoor_start_c);
         const double phi[thermal_n]={o.indoor_start_c-to,u,u*to,
-            start?heat_demand(o,o.indoor_start_c):0.0,stop?1.0:0.0,1.0};
+            starts*heat_demand(o,o.indoor_start_c),double(stops),1.0};
         const double y=o.indoor_end_c-to;
         const double one_step=samples_>0?to+rls_dot(thermal_,phi):nan;
-        validation_step(o,start,stop);
+        horizon_step(o,starts,stops);
+        validation_step(o,starts,stops);
         const double open_loop=window_active_||window_count_>=window_slots?
             window_pred_:nan;
-        updated=rls_update(thermal_,phi,y,thermal_lambda,true);
+        const double timing=std::fabs(thermal_.theta[1]+thermal_.theta[2]*to)*
+            o.request_timing_uncertainty_fraction;
+        updated=rls_update(thermal_,phi,y,thermal_lambda,true,timing*timing);
         push_trend(o.slot_utc+900,o.indoor_end_c,one_step,learning_ok_?open_loop:nan);
         if(updated) {
             samples_++;
             last_observation_=LearningObservation::Accepted;
             if(u>0.05) heating_++;
             else if(!contains_heat) off_++;
-            if(start) {starts_++;start_outdoor_sum_+=to;}
-            if(stop) {stops_++;stop_outdoor_sum_+=to;}
+            if(starts) {starts_+=starts;start_outdoor_sum_+=starts*to;}
+            if(stops) {stops_+=stops;stop_outdoor_sum_+=stops*to;}
             outdoor_min_=std::min(outdoor_min_,to);
             outdoor_max_=std::max(outdoor_max_,to);
             revision_++;
         } else skipped_++;
     } else {
+        abort_horizons();
         if(window_active_) {window_active_=false;windows_aborted_++;}
         skipped_++;
         if(o.indoor_valid && id_finite(o.indoor_end_c))
@@ -369,20 +764,29 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     const bool electrical_source=electric_incremental_?
         (o.meter_incremental && !o.meter_pump_only && baseload_reference_w_>=0):
         (o.meter_pump_only && !o.meter_incremental);
-    if(!o.defrost_observed && electrical_source && o.electric_valid && contiguous && o.heat_valid &&
-       valid_fraction && transition_contiguous && (!transition || slot_ok) &&
-       (!variable_setpoints_ || slot_ok) &&
+    // A fixed HEAT 16 request is only a proxy for delivered heating while
+    // both room observations prove the below-thermostat domain. In a native
+    // thermostat fallback the pump may throttle with no independent room
+    // reading; do not train that unknown regime as full-request power.
+    const bool electrical_domain=variable_setpoints_?slot_ok:
+        (!contains_heat || (room_ok && o.indoor_start_c<=15.3 && o.indoor_end_c<=15.3));
+    if(!o.defrost_observed && electrical_source && o.electric_valid && initial_known && o.heat_valid &&
+       timing_ok && valid_fraction && transition_contiguous && (!transition || slot_ok) &&
+       electrical_domain &&
        o.outdoor_valid && o.in_model_domain && id_finite(o.electric_kwh) &&
        o.electric_kwh>=0 && o.electric_kwh<=5.0 && id_finite(o.outdoor_c)) {
         const double to=o.outdoor_c,u=requested_heat_fraction(o,o.indoor_start_c);
-        const double phi[electric_n]={u,u*to,start?heat_demand(o,o.indoor_start_c):0.0,1.0};
+        const double phi[electric_n]={u,u*to,starts*heat_demand(o,o.indoor_start_c),1.0};
         const double y=o.electric_kwh/slot_hours;
         if(electric_.updates>=48) {
             const double e=y-rls_dot(electric_,phi);
             elec_err_sq_+=e*e;elec_sq_+=y*y;
         }
-        if(rls_update(electric_,phi,y,electric_lambda,true) && u>0.05) elec_on_++;
+        const double timing=std::fabs(electric_.theta[0]+electric_.theta[1]*to)*
+            o.request_timing_uncertainty_fraction;
+        if(rls_update(electric_,phi,y,electric_lambda,true,timing*timing) && u>0.05) elec_on_++;
     }
+    ++observation_counts_this_boot_[static_cast<size_t>(last_observation_)];
     refresh_state();
     return updated;
 }
@@ -482,6 +886,7 @@ void BuildingIdentifier::refresh_state() {
     if(learning_ok_ && !ok) {
         // A model that is no longer plausible invalidates its validation.
         ring_count_=0;ring_head_=0;window_active_=false;was_calibrated_=false;
+        clear_horizons();
     }
     learning_ok_=ok;
     if(samples_==0) {state_=CalibrationState::NoData;block_=CalibrationBlock::TooFewSamples;return;}
@@ -521,6 +926,11 @@ void BuildingIdentifier::refresh_state() {
 
 CalibrationReport BuildingIdentifier::report(int64_t now_utc) const {
     CalibrationReport r{};
+    report_into(r,now_utc);
+    return r;
+}
+void BuildingIdentifier::report_into(CalibrationReport& r,int64_t now_utc) const {
+    new(&r) CalibrationReport{};
     r.state=state_;r.block=block_;
     r.samples=samples_;r.heating_slots=heating_;r.off_slots=off_;
     r.starts=starts_;r.stops=stops_;r.skipped=skipped_;
@@ -529,7 +939,46 @@ CalibrationReport BuildingIdentifier::report(int64_t now_utc) const {
     r.last_sample_utc=last_sample_utc_;r.revision=revision_;
     r.last_observation=last_observation_;
     r.defrost_skipped_this_boot=defrost_skipped_this_boot_;
+    r.observation_counts_this_boot=observation_counts_this_boot_;
     r.model=estimate();
+    if(short_trace_revision_==revision_ && short_trace_sample_utc_==last_sample_utc_ &&
+       last_sample_utc_>0 && now_utc>=last_sample_utc_ && now_utc-last_sample_utc_<=2*3600)
+        r.stable_off=stable_off_;
+    for(size_t i=0;i<horizons_.size();++i) {
+        const auto& h=horizons_[i];
+        auto& v=r.horizons[i];
+        v.slots=validation_horizon_slots[i];
+        v.completed=h.completed;v.aborted=h.aborted;v.last_end_utc=h.last_end_utc;
+        v.overlapping_this_boot=h.overlapping_this_boot;
+        for(unsigned j=0;j<h.count;++j) {
+            const auto& x=h.recent[j];
+            if(now_utc>0 && (now_utc<x.end_utc || now_utc-x.end_utc>CalibrationLimits::stale_validation_s))continue;
+            accumulate_horizon_error(v.recent,x.error,x.timing_bound);
+            auto& group=x.regime==1?v.heating:x.regime==2?v.cooling:v.mixed;
+            accumulate_horizon_error(group,x.error,x.timing_bound);
+        }
+        finish_horizon_report(v);
+        if(i<short_trace_.size() && short_trace_revision_==revision_ &&
+           short_trace_sample_utc_==last_sample_utc_ && last_sample_utc_>0 &&
+           now_utc>=last_sample_utc_ && now_utc-last_sample_utc_<=2*3600) {
+            const auto& lane=short_trace_[i];
+            // Prefer a complete alternative with more missing-regime
+            // coverage. Never replace a complete primary on error/accuracy.
+            const auto required=std::min(4u,horizon_windows_needed(v.slots));
+            if((v.heating.count+v.mixed.count<required ||
+                v.cooling.count+v.mixed.count<required ||
+                v.recent.count<horizon_windows_needed(v.slots)) &&
+                better_short_coverage(lane.evidence,v) &&
+                lane.evidence.slots==v.slots &&
+                now_utc>=lane.evidence.last_end_utc &&
+                now_utc-lane.evidence.last_end_utc<=(v.slots==1?2*3600:6*3600)) {
+                auto& guard=r.short_trace[i];guard.selected=true;guard.phase=lane.phase;
+                guard.primary=v.recent;guard.all_replay=lane.all_replay;guard.fresh_replay=lane.fresh_replay;
+                const auto aborted=v.aborted,overlap=v.overlapping_this_boot;
+                v=lane.evidence;v.aborted=aborted;v.overlapping_this_boot=overlap;
+            }
+        }
+    }
     const uint32_t k=std::min<uint32_t>(ring_count_,CalibrationLimits::windows_needed);
     if(k) {
         double sq=0,bias=0,maxabs=0;
@@ -551,20 +1000,162 @@ CalibrationReport BuildingIdentifier::report(int64_t now_utc) const {
         r.state=CalibrationState::Validating;
         r.block=CalibrationBlock::ValidationStale;
     }
-    return r;
+}
+
+unsigned horizon_windows_needed(unsigned slots) {
+    // At least the original 12 independent short windows, plus at least
+    // 48 h of independent coverage for >=4 h horizons (and >=3 distinct
+    // long windows). No reduction of the original 4 h error limits.
+    if(!slots)return 0;
+    return slots<=16?12:std::max(3u,(192u+slots-1)/slots);
+}
+
+
+namespace identification_detail {
+bool horizon_error_ok(const HorizonError& e) {
+    return id_finite(e.rms_c) && id_finite(e.bias_c) && id_finite(e.max_abs_c) &&
+        id_finite(e.over_c) && id_finite(e.under_c) && e.over_c>=0 && e.under_c>=0 &&
+        id_finite(e.timing_bound_c) && e.timing_bound_c>=0 &&
+        e.rms_c>=0 && e.max_abs_c>=0 &&
+        e.rms_c<=CalibrationLimits::max_validation_rms_c &&
+        std::fabs(e.bias_c)<=CalibrationLimits::max_validation_bias_c &&
+        e.max_abs_c<=CalibrationLimits::max_validation_abs_c;
+}
+void expand_horizon_margin(const HorizonError& e,double& lower,double& upper) {
+    if(!e.count)return;
+    const double sigma=std::sqrt(std::max(0.,e.rms_c*e.rms_c-e.bias_c*e.bias_c));
+    lower=std::max({lower,e.over_c,e.bias_c+2*sigma,e.timing_bound_c});
+    upper=std::max({upper,e.under_c,-e.bias_c+2*sigma,e.timing_bound_c});
+}
+}
+
+HorizonQualification qualify_horizon(const CalibrationReport& r,int64_t now,size_t requested) {
+    HorizonQualification out{};
+    if(r.state==CalibrationState::NoData || r.state==CalibrationState::Learning ||
+       !r.model.plausible || r.last_sample_utc<=0 || now<r.last_sample_utc ||
+       now-r.last_sample_utc>2*3600 || !requested)return out;
+    double lower=0.10,upper=0.10;
+    for(size_t i=0;i<validation_horizon_slots.size();++i) {
+        const auto& h=r.horizons[i];
+        const unsigned slots=validation_horizon_slots[i],needed=horizon_windows_needed(slots);
+        const auto& e=h.recent;
+        const unsigned regimes=std::min(4u,needed);
+        // Missing/stale evidence, insufficient heating OR cooling coverage,
+        // excessive error/bias or a bad individual endpoint all revoke this
+        // horizon. Longer windows cannot compensate for a shorter failure.
+        if(h.slots!=slots || h.completed<needed || e.count<needed ||
+           h.last_end_utc<=0 || now<h.last_end_utc ||
+           now-h.last_end_utc>(slots==1?2*3600:std::max<int64_t>(6*3600,2*900LL*slots)) ||
+           h.heating.count+h.mixed.count<regimes ||
+           h.cooling.count+h.mixed.count<regimes ||
+           !horizon_error_ok(e))break;
+        if(i<r.short_trace.size() && r.short_trace[i].selected) {
+            const auto& g=r.short_trace[i];
+            if(!g.all_replay.count || !horizon_error_ok(g.all_replay) ||
+               !g.fresh_replay.count || !horizon_error_ok(g.fresh_replay) ||
+               (g.primary.count && !horizon_error_ok(g.primary)))break;
+            expand_horizon_margin(g.primary,lower,upper);
+            expand_horizon_margin(g.all_replay,lower,upper);
+            expand_horizon_margin(g.fresh_replay,lower,upper);
+        }
+        // Every preserved error contributes to the robust envelope.
+        expand_horizon_margin(e,lower,upper);
+        out={static_cast<unsigned>(std::min<size_t>(requested,slots)),std::max(lower,upper),lower,upper};
+        if(slots>=requested)break;
+    }
+    return out;
+}
+
+HorizonQualification qualify_stable_off(const CalibrationReport& r,int64_t now,
+                                         unsigned lead,double initial_c) {
+    if(!lead || lead>r.stable_off.size() || !id_finite(initial_c) ||
+       !r.model.plausible || r.last_sample_utc<=0 || now<r.last_sample_utc ||
+       now-r.last_sample_utc>2*3600 ||
+       r.state==CalibrationState::NoData || r.state==CalibrationState::Learning)return {};
+    // Lack of switching excitation is not a failure of a continuously
+    // OFF model. Accept independent OFF evidence without general HEAT
+    // authority only for an already calibrated model (including loss of
+    // calibration solely due to missing validation windows). Never ignore
+    // an actual validation error, bad bias, or stale model.
+    if(qualify_horizon(r,now,lead).slots<lead) {
+        if(!(r.state==CalibrationState::Calibrated ||
+             (r.state==CalibrationState::Degraded &&
+              r.block==CalibrationBlock::NeedValidationWindows)))return {};
+        const unsigned last=lead==1?0:1;
+        for(unsigned i=0;i<=last;++i) {
+            const auto& h=r.horizons[i];
+            if(h.recent.count && !horizon_error_ok(h.recent))return {};
+            if(r.short_trace[i].selected) {
+                const auto& g=r.short_trace[i];
+                if(!g.all_replay.count || !horizon_error_ok(g.all_replay) ||
+                   !g.fresh_replay.count || !horizon_error_ok(g.fresh_replay) ||
+                   (g.primary.count && !horizon_error_ok(g.primary)))return {};
+            }
+        }
+    }
+    const auto& e=r.stable_off[lead-1];
+    if(e.independent.count<12 || e.all.count<e.independent.count ||
+       e.last_end_utc<=0 || now<e.last_end_utc ||
+       now-e.last_end_utc>(lead==1?2*3600:6*3600) ||
+       !horizon_error_ok(e.independent) || !horizon_error_ok(e.all) ||
+       !id_finite(e.indoor_min_c) || !id_finite(e.indoor_max_c) ||
+       initial_c<e.indoor_min_c || initial_c>e.indoor_max_c ||
+       !id_finite(e.outdoor_min_c) || !id_finite(e.outdoor_max_c) ||
+       e.outdoor_min_c>e.outdoor_max_c)return {};
+    double lower=.10,upper=.10;
+    expand_horizon_margin(e.independent,lower,upper);
+    expand_horizon_margin(e.all,lower,upper);
+    return {lead,std::max(lower,upper),lower,upper};
+}
+
+unsigned qualify_stable_off_horizon(const CalibrationReport& r,int64_t now,double initial_c) {
+    unsigned slots=0;
+    for(unsigned lead=1;lead<=r.stable_off.size();++lead) {
+        if(qualify_stable_off(r,now,lead,initial_c).slots!=lead)break;
+        slots=lead;
+    }
+    return slots;
 }
 
 ModelBuildError BuildingIdentifier::build_parameters(int64_t now_utc,
     const ComfortBand& band,bool meter_pump_only,double currency_scale,
-    Parameters& out,bool& energy_in_kwh,bool meter_incremental) const {
+    Parameters& out,bool& energy_in_kwh,bool meter_incremental,size_t requested_slots) const {
+    CalibrationReport scratch{};
+    return build_parameters_into(now_utc,band,meter_pump_only,currency_scale,
+        out,energy_in_kwh,meter_incremental,requested_slots,scratch);
+}
+ModelBuildError BuildingIdentifier::build_parameters_into(int64_t now_utc,
+    const ComfortBand& band,bool meter_pump_only,double currency_scale,
+    Parameters& out,bool& energy_in_kwh,bool meter_incremental,size_t requested_slots,
+    CalibrationReport& r) const {
     out=Parameters{};
     energy_in_kwh=false;
-    const CalibrationReport r=report(now_utc);
-    if(r.state!=CalibrationState::Calibrated) return ModelBuildError::NotCalibrated;
+    report_into(r,now_utc);
+    const auto qualified=qualify_horizon(r,now_utc,requested_slots?requested_slots:192);
+    if(!qualified.slots || (requested_slots && qualified.slots<requested_slots))
+        return ModelBuildError::NotCalibrated;
+    return build_qualified_parameters(band,meter_pump_only,currency_scale,out,energy_in_kwh,
+                                      meter_incremental,r);
+}
+
+ModelBuildError BuildingIdentifier::build_stable_off_parameters_into(int64_t now_utc,
+    const ComfortBand& band,double currency_scale,double initial_c,Parameters& out,
+    bool& energy_in_kwh,CalibrationReport& r) const {
+    out=Parameters{};energy_in_kwh=false;
+    report_into(r,now_utc);
+    if(variable_setpoints_ || !r.model.electric_trusted || !r.model.electric_incremental ||
+       qualify_stable_off_horizon(r,now_utc,initial_c)!=4)
+        return ModelBuildError::NotCalibrated;
+    return build_qualified_parameters(band,false,currency_scale,out,energy_in_kwh,true,r);
+}
+
+ModelBuildError BuildingIdentifier::build_qualified_parameters(const ComfortBand& band,
+    bool meter_pump_only,double currency_scale,Parameters& out,bool& energy_in_kwh,
+    bool meter_incremental,const CalibrationReport& r) const {
     const ModelEstimate& m=r.model;
     if(!m.plausible) return ModelBuildError::Implausible;
     if(!id_finite(band.lower_c) || !id_finite(band.upper_c) ||
-       band.upper_c<=band.lower_c+r.planning_uncertainty_c+0.1 ||
+       band.upper_c<=band.lower_c+0.1 ||
        band.upper_c>(variable_setpoints_?27.0:15.8) ||
        band.lower_c<5.0)
         return ModelBuildError::OutsideDomain;
@@ -625,19 +1216,33 @@ ModelBuildError BuildingIdentifier::build_parameters(int64_t now_utc,
         out.heat_standby_kw=out.off_standby_kw=electric_incremental_?0:m.electric_standby_kw;
         out.startup_electric_kwh=m.electric_start_kwh;
     }
+    // Exact full-slot RLS response is used by both DP and replay.
+    // The COP-shaped fields remain a numerical scale for older callers,
+    // never a reported physical COP or the identified electricity model.
+    out.identified_response=true;
+    out.start_effect_c=thermal_.theta[3];out.stop_effect_c=thermal_.theta[4];
+    out.identified_electric=meter;
+    if(meter) {
+        out.electric_on_kw=e[0];out.electric_outdoor_kw_per_c=e[1];
+        out.electric_start_delta_kw=e[2];
+        out.electric_intercept_kw=electric_incremental_?0:e[3];
+    }
     out.startup_delay_minutes=std::clamp(m.start_delay_min,0.0,14.0);
     out.stop_afterheat_kwh=std::clamp(m.afterheat_k*ua*slot_hours/om,0.0,2.0);
     // The PLANNED minimum (floor + uncertainty margin) is the same edge the
     // live thermostat/price controller heats at (target - 0.5), never below
     // the 5 C critical limit plus the margin.
-    out.planning_min_c=std::max(5.0,band.lower_c-r.planning_uncertainty_c);
+    out.planning_min_c=band.lower_c;
     out.critical_c=5.0;
-    out.planning_uncertainty_c=r.planning_uncertainty_c;
-    out.maximum_indoor_c=band.upper_c;
+    out.planning_uncertainty_c=0; // lead-specific bounds are applied by the planner
+    out.maximum_indoor_c=variable_setpoints_?band.upper_c:std::min(15.3,band.upper_c);
     out.variable_setpoints=variable_setpoints_;
     if(variable_setpoints_)out.thermostat_band_c=residential_thermostat_band_c;
     out.currency_limit_scale=currency_scale;
-    out.switching_penalty_eur=0.02*currency_scale;
+    // Electrical startup energy/delay is already in the identified
+    // response. Physical dwell remains enforced by the solver and writer.
+    // No invented monetary charge for a HEAT/OFF or setpoint change.
+    out.switching_penalty_eur=0;
     // Owner decision 18.11.2026: >= 30 min between HEAT<->OFF changes; the
     // plan uses the same dwell as the control layer enforces.
     out.min_heat_minutes=30;
@@ -728,6 +1333,105 @@ bool BuildingIdentifier::save(uint32_t identity,uint8_t* out,size_t capacity,siz
     } else {
         std::memcpy(out,&image,sizeof(image));
         used=sizeof(image);
+    }
+    return true;
+}
+
+namespace {
+struct HorizonCheckpointHeader {
+    uint32_t magic=0x45564831u,version=3,identity=0,revision=0;
+    uint64_t model_fingerprint=0;
+    uint32_t count=0,reserved=0;
+};
+struct HorizonCheckpointEntry {
+    int64_t last_end_utc=0;
+    uint32_t completed=0,aborted=0,count=0,head=0;
+};
+}
+uint64_t BuildingIdentifier::checkpoint_fingerprint(const uint8_t* data,size_t n) {
+    // Primary images have NESTED CRCs. CRC32 over any complete CRC-protected
+    // prefix collapses to a constant residue, even if the outer CRC alone
+    // is excluded. Use a separate 64-bit FNV-1a fingerprint of exact bytes.
+    // The existing CRC checks remain authoritative for storage integrity;
+    // this is a checkpoint-pairing key, not an authentication mechanism.
+    if(!data || !n)return 0;
+    uint64_t h=14695981039346656037ull;
+    for(size_t i=0;i<n;++i){h^=data[i];h*=1099511628211ull;}
+    return h;
+}
+bool BuildingIdentifier::save_validation(uint32_t identity,uint64_t model_fingerprint,
+        uint8_t* out,size_t cap,size_t& used) const {
+    constexpr size_t size=sizeof(HorizonCheckpointHeader)+
+        validation_horizon_slots.size()*(sizeof(HorizonCheckpointEntry)+horizon_ring*17)+4;
+    static_assert(size<=validation_blob_capacity);
+    used=0;
+    if(!out || cap<size)return false;
+    HorizonCheckpointHeader header{};
+    header.identity=identity;header.model_fingerprint=model_fingerprint;header.revision=revision_;
+    header.count=validation_horizon_slots.size();
+    size_t off=0;
+    const auto put=[&](const void* p,size_t n) {std::memcpy(out+off,p,n);off+=n;};
+    put(&header,sizeof(header));
+    for(const auto& h:horizons_) {
+        // Drop in-progress windows rather than guessing continuity over boot.
+        uint32_t aborted=h.aborted;
+        for(const auto& f:h.active)aborted+=unsigned(f.progress>0);
+        HorizonCheckpointEntry e{h.last_end_utc,h.completed,aborted,h.count,h.head};
+        put(&e,sizeof(e));
+        for(const auto& x:h.recent) {put(&x.error,4);put(&x.timing_bound,4);put(&x.end_utc,8);put(&x.regime,1);}
+    }
+    const uint32_t crc=id_crc32(out,off);
+    put(&crc,4);used=off;
+    return used==size;
+}
+bool BuildingIdentifier::load_validation(uint32_t identity,uint64_t model_fingerprint,
+        const uint8_t* in,size_t size) {
+    constexpr size_t expected=sizeof(HorizonCheckpointHeader)+
+        validation_horizon_slots.size()*(sizeof(HorizonCheckpointEntry)+horizon_ring*17)+4;
+    if(!in || size!=expected)return false;
+    uint32_t crc=0;std::memcpy(&crc,in+size-4,4);
+    if(crc!=id_crc32(in,size-4))return false;
+    HorizonCheckpointHeader header{};
+    std::memcpy(&header,in,sizeof(header));
+    if(header.magic!=0x45564831u || header.version!=3 ||
+       header.identity!=identity || header.model_fingerprint!=model_fingerprint || header.reserved!=0 ||
+       header.revision!=revision_ || header.count!=horizons_.size())return false;
+    // Two passes: validate the entire image before changing any live evidence.
+    for(bool restore:{false,true}) {
+        size_t off=sizeof(header);
+        const auto get=[&](void* p,size_t n) {std::memcpy(p,in+off,n);off+=n;};
+        size_t horizon_index=0;
+        for(auto& h:horizons_) {
+            const int64_t minimum_gap=900LL*validation_horizon_slots[horizon_index++];
+            HorizonCheckpointEntry e{};get(&e,sizeof(e));
+            if(e.count>horizon_ring || e.head>=horizon_ring || e.completed<e.count ||
+               (e.count<horizon_ring && e.head!=e.count) ||
+               (e.count && (e.last_end_utc<=0 || e.last_end_utc%900 ||
+                    e.last_end_utc>last_sample_utc_+900)) ||
+               (!e.count && (e.completed || e.last_end_utc)))return false;
+            if(restore) {
+                new(&h) HorizonState{};h.last_end_utc=e.last_end_utc;
+                h.completed=e.completed;h.aborted=e.aborted;h.count=e.count;h.head=e.head;
+            }
+            std::array<int64_t,horizon_ring> ends{};
+            for(size_t j=0;j<horizon_ring;++j) {
+                float error=0,bound=0;int64_t end=0;uint8_t regime=0;
+                get(&error,4);get(&bound,4);get(&end,8);get(&regime,1);
+                if(!id_finite(error) || std::fabs(error)>1040 ||
+                   !id_finite(bound) || bound<0 || bound>1000 ||
+                   regime>3 || (j<e.count && (regime==0 || end<=0 || end%900 ||
+                      end>e.last_end_utc)) || (j>=e.count && (end || regime)))return false;
+                ends[j]=end;
+                if(restore)h.recent[j]={error,bound,end,regime};
+            }
+            int64_t previous=0;
+            for(size_t j=0;j<e.count;++j) {
+                const auto end=ends[(e.head+horizon_ring-e.count+j)%horizon_ring];
+                if(previous && end-previous<minimum_gap)return false;
+                previous=end;
+            }
+            if(previous!=e.last_end_utc)return false;
+        }
     }
     return true;
 }

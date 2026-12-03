@@ -1,4 +1,5 @@
 #ifndef COTTAGE_BENCH_MODE
+#include "cottage_request_receipt.hpp"
 #include "cottage_daikin_service.hpp"
 #include "cottage/automatic_command_reconciliation.hpp"
 #include "cottage_air_service.hpp"
@@ -76,7 +77,7 @@ struct State {
     Work pending{};
     bool busy=false;
     bool write_active=false;
-    uint32_t write_generation=0;
+    uint32_t write_generation=0,confirmed_write_generation=0,request_continuity_generation=0;
     const char* status="not_tested";
     const char* draft_status="not_tested";
     PumpHeatingLimits limits{};
@@ -122,6 +123,7 @@ void observe(Snapshot sample) {
         const bool continuous=state.active.received && state.active.link.endpoint==sample.link.endpoint &&
             state.active.link.wifi==sample.link.wifi &&
             now-state.active.received_ms<=MitsubishiModeHistory::observation_gap_ms;
+        if(!continuous)++state.request_continuity_generation;
         if(!continuous || !same_request(sample.reading,state.active.reading)) {
             ++state.request_generation;
             state.request_since_ms=now;
@@ -568,6 +570,8 @@ enevina::PumpRoomState cottage_daikin_room_state() {
     result.request_generation=state.request_generation;
     result.command_unconfirmed=state.reconciliation.awaiting(cottage_control_authorization_generation());
     result.write_generation=state.write_generation;
+    result.confirmed_write_generation=state.confirmed_write_generation;
+    result.request_continuity_generation=state.request_continuity_generation;
     result.write_in_progress=state.write_active || state.pending.task==Task::Write;
     result.request_minutes=(millis()-state.request_since_ms)/60000;
     result.mode_minutes=(millis()-state.mode_since_ms)/60000;
@@ -576,6 +580,7 @@ enevina::PumpRoomState cottage_daikin_room_state() {
     xSemaphoreGive(gate);
     if(!fresh(snapshot))return result;
     result.source=PumpStateSource::DirectLan;
+    result.request_observed_ms=cottage_request_receipt_ms(snapshot.received_ms);
     result.protocol=PumpRoomProtocol::DaikinLegacy;
     result.type=HeatPumpType::AirToAir;
     result.endpoint_generation=snapshot.link.endpoint;result.link_generation=snapshot.link.wifi;
@@ -643,6 +648,7 @@ void cottage_daikin_tick() {
                 if(command.observed)observe(std::move(command.sample));
                 if(command.confirmed) {
                     state.confirmed={job.command.patch,state.active.received_utc,true};
+                    state.confirmed_write_generation=state.write_generation;
                     if(job.command.automatic) {
                         state.automatic_queued_utc=job.command.queued_utc;
                         state.automatic_confirmed_utc=state.active.received_utc;
