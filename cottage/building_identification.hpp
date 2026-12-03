@@ -200,6 +200,9 @@ unsigned horizon_windows_needed(unsigned slots);
 // Does not grant HEAT authority or extend general model qualification.
 HorizonQualification qualify_stable_off(const CalibrationReport& report,int64_t now_utc,
                                          unsigned lead,double initial_c);
+// Contiguous qualified stable-OFF leads; separate from switching authority.
+unsigned qualify_stable_off_horizon(const CalibrationReport& report,int64_t now_utc,
+                                    double initial_c);
 
 struct ComfortBand {
     double target_c=0;
@@ -304,6 +307,11 @@ public:
         bool meter_pump_only,double currency_scale,Parameters& out,
         bool& energy_in_kwh,bool meter_incremental,size_t requested_slots,
         CalibrationReport& scratch) const;
+    // Parameters for the certified already-OFF maintenance trajectory ONLY.
+    // Does not qualify HEAT, a switch, or any general optimizer search.
+    ModelBuildError build_stable_off_parameters_into(int64_t now_utc,const ComfortBand& band,
+        double currency_scale,double initial_c,Parameters& out,bool& energy_in_kwh,
+        CalibrationReport& scratch) const;
     // Room for the UI: measured vs predicted over the last 24 h.
     size_t trend(TrendPoint* out, size_t capacity) const;
 
@@ -323,6 +331,9 @@ public:
     bool load(uint32_t identity, const uint8_t* in, size_t size);
 
 private:
+    ModelBuildError build_qualified_parameters(const ComfortBand& band,bool meter_pump_only,
+        double currency_scale,Parameters& out,bool& energy_in_kwh,bool meter_incremental,
+        const CalibrationReport& report) const;
     ModelEstimate estimate() const;
     void validation_step(const SlotObservation& o,unsigned starts,unsigned stops);
     void horizon_step(const SlotObservation& o,unsigned starts,unsigned stops);

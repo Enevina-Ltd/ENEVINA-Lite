@@ -129,7 +129,7 @@ MpcResult optimize_stable_off_coast(const Parameters& p,const State& initial,
        !std::isfinite(initial.indoor_c) || !std::isfinite(target) ||
        initial.indoor_c<target || initial.indoor_c>p.maximum_indoor_c ||
        target<p.planning_min_c+p.planning_uncertainty_c ||
-       qualify_horizon(cal,now,count).slots<count)return result;
+       qualify_stable_off_horizon(cal,now,initial.indoor_c)<count)return result;
     const double alpha=std::exp(-p.loss_kw_per_c*slot_hours/p.thermal_mass_kwh_per_c);
     if(!(alpha>0 && alpha<1))return result;
     std::array<Period,4> checked{};
@@ -206,7 +206,17 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
     if(rec.variable_setpoints)rec.initial_setpoint_c=in.pump_setpoint_c;
     in.identifier->report_into(cal,in.now_utc);
     rec.model_revision=cal.revision;
-    if(!qualify_horizon(cal,in.now_utc).slots)
+    const auto general=qualify_horizon(cal,in.now_utc);
+    // A maintenance controller can economically retain an already OFF
+    // request on its own verified no-switch trajectory. Keep the two
+    // qualifications distinct: never run the general HEAT search on an
+    // OFF-only certificate, nor grant HEAT authority from it.
+    const bool coast_only=general.slots<mpc_min_horizon_slots && rec.maintenance_storage &&
+        !rec.variable_setpoints && in.meter_incremental && !in.meter_pump_only &&
+        !in.require_pump_energy_model && !in.controls.evaluate_first_quarter_switches &&
+        !in.pump_heat && in.minutes_in_mode>=slot_minutes &&
+        qualify_stable_off_horizon(cal,in.now_utc,in.indoor_c)==mpc_min_horizon_slots;
+    if(!general.slots && !coast_only)
         return no_plan(cal.state==CalibrationState::Degraded?MpcFallback::ModelDegraded:
             cal.state==CalibrationState::Validating?MpcFallback::ModelValidating:
             MpcFallback::ModelLearning);
@@ -246,10 +256,11 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
     const size_t minimum=std::max(in.min_slots,2*((dwell+slot_minutes-1)/slot_minutes));
     if(b.count<minimum)return no_plan(MpcFallback::HorizonTooShort);
     const size_t available=b.count;
-    const auto qualification=qualify_horizon(cal,in.now_utc,b.count);
-    if(qualification.slots<minimum)return no_plan(MpcFallback::ModelValidating);
-    if(b.count>qualification.slots) {
-        b.count=qualification.slots;in.horizon->limit=HorizonLimit::ModelValidation;
+    const size_t qualified_slots=coast_only?mpc_min_horizon_slots:
+        qualify_horizon(cal,in.now_utc,b.count).slots;
+    if(qualified_slots<minimum)return no_plan(MpcFallback::ModelValidating);
+    if(b.count>qualified_slots) {
+        b.count=qualified_slots;in.horizon->limit=HorizonLimit::ModelValidation;
     }
     Parameters p{};
     bool kwh=false;
@@ -272,8 +283,11 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
         }
     }
     const auto build=[&](size_t slots) {
-        const auto err=in.identifier->build_parameters_into(in.now_utc,band,in.meter_pump_only,
-            in.currency_scale,p,kwh,in.meter_incremental,slots,cal);
+        const auto err=coast_only?
+            in.identifier->build_stable_off_parameters_into(in.now_utc,band,
+                in.currency_scale,in.indoor_c,p,kwh,cal):
+            in.identifier->build_parameters_into(in.now_utc,band,in.meter_pump_only,
+                in.currency_scale,p,kwh,in.meter_incremental,slots,cal);
         if(err!=ModelBuildError::None)return err;
         if(rec.low_temperature_cycle) {
             p.min_heat_minutes=cn105_low_temperature_dwell_minutes;
@@ -303,6 +317,25 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                 return no_plan(MpcFallback::PumpElectricLearning);
             controls.evaluate_first_quarter_switches=in.controls.evaluate_first_quarter_switches && kwh;
             const double gain_kw=std::clamp(m.gain_rise_k*p.loss_kw_per_c,-29.0,29.0);
+            if(coast_only) {
+                for(size_t i=0;i<count;++i)periods[i].internal_gain_kw=gain_kw;
+                const auto t=clock();
+                if(t<begun || t-begun>=budget ||
+                   (controls.cancel_requested && controls.cancel_requested(controls.cancel_context)))
+                    return no_plan(MpcFallback::SolverTimeout);
+                out.result=optimize_stable_off_coast(p,initial,periods,count,cal,in.now_utc,band.target_c);
+                const auto done=clock();
+                if(done<begun || done-begun>=budget ||
+                   (controls.cancel_requested && controls.cancel_requested(controls.cancel_context)))
+                    return no_plan(MpcFallback::SolverTimeout);
+                rec.status=out.result.status;
+                if(out.result.status!=MpcStatus::Ok)
+                    return no_plan(MpcFallback::ModelValidating);
+                rec.stable_off_conditioned=true;
+                controls.terminal_min_c=std::max(band.target_c,
+                    p.planning_min_c+periods[count-1].lower_margin_c);
+                break; // OFF certificate NEVER enters the general search
+            }
             bool envelope_ok=true;
             for(size_t i=0;i<count;++i) {
                 periods[i].internal_gain_kw=gain_kw;

@@ -76,7 +76,8 @@ struct ArbiterInput {
     int64_t now_utc=0;
     bool temperature_fresh=false;
     double indoor_c=0;
-    unsigned validated_slots=0; // current model evidence, not the legacy 4 h flag
+    unsigned validated_slots=0; // current switching-model evidence
+    unsigned stable_off_validated_slots=0; // separate no-switch certificate
     uint32_t model_revision=0;
     CalibrationState calibration=CalibrationState::NoData;
     MpcPlanRecord plan{};
@@ -167,7 +168,9 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(in.pump_defrost_hold && in.pump_heat)return MpcFallback::DefrostHold;
     if(!in.temperature_fresh || !std::isfinite(in.indoor_c))
         return MpcFallback::TemperatureStale;
-    if(!in.validated_slots) {
+    const unsigned validated=in.plan.stable_off_conditioned?
+        in.stable_off_validated_slots:in.validated_slots;
+    if(!validated) {
         if(in.calibration==CalibrationState::Degraded) return MpcFallback::ModelDegraded;
         return in.calibration==CalibrationState::Validating?
             MpcFallback::ModelValidating:MpcFallback::ModelLearning;
@@ -191,14 +194,15 @@ inline MpcFallback plan_validity(const ArbiterInput& in) {
     if(p.stable_off_conditioned &&
        (!p.maintenance_storage || !p.low_temperature_cycle || p.variable_setpoints ||
         p.forced_off_recovery || p.initial_heat || p.first_heat || in.pump_heat ||
-        p.count!=4 || p.initial_mode_minutes<slot_minutes || p.within_first_quarter.minute))
+        p.count!=4 || p.first_setpoint_c!=0 || p.initial_mode_minutes<slot_minutes ||
+        p.within_first_quarter.minute))
         return MpcFallback::PlanInputsChanged;
     if(p.stable_off_conditioned && in.indoor_c<p.target_c)
         return MpcFallback::BelowComfortFloor;
     const auto due=planned_switch_utc(p);
     const bool timed=due!=0;
     if(timed && !in.timed_actuation_ready)return MpcFallback::TimedActuationUnavailable;
-    if(p.count>in.validated_slots || p.model_revision!=in.model_revision)
+    if(p.count>validated || p.model_revision!=in.model_revision)
         return MpcFallback::ModelValidating;
     // Never use a stale plan: only inside the slot it was computed for.
     if(in.now_utc<p.first_utc || in.now_utc>=p.first_utc+900 ||

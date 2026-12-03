@@ -973,7 +973,30 @@ void test_stable_off_coast() {
     bad=c;bad.stable_off[2].last_end_utc=now0-7*3600;
     CHECK(coast(bad).status==MpcStatus::Infeasible);
     bad=c;bad.horizons[1].mixed.count=0;
+    CHECK(coast(bad).status==MpcStatus::Infeasible); // never-calibrated model
+    // Reproduce the long-OFF regression: a previously calibrated plant
+    // lacks switching windows, but has adequate independent OFF evidence.
+    auto sparse=c;sparse.state=CalibrationState::Calibrated;sparse.block=CalibrationBlock::None;
+    for(auto& h:sparse.horizons)h.mixed.count=0;
+    CHECK(!qualify_horizon(sparse,now0).slots);
+    CHECK(qualify_stable_off_horizon(sparse,now0,initial.indoor_c)==4);
+    CHECK(coast(sparse).status==MpcStatus::Ok);
+    sparse.state=CalibrationState::Degraded;sparse.block=CalibrationBlock::NeedValidationWindows;
+    CHECK(coast(sparse).status==MpcStatus::Ok);
+    sparse.block=CalibrationBlock::RecentValidationFailed;
+    CHECK(coast(sparse).status==MpcStatus::Infeasible);
+    sparse.state=CalibrationState::Calibrated;sparse.block=CalibrationBlock::None;
+    bad=sparse;bad.horizons[0].recent.max_abs_c=1.6;
     CHECK(coast(bad).status==MpcStatus::Infeasible);
+    bad=sparse;bad.horizons[1].recent.bias_c=.26;
+    CHECK(coast(bad).status==MpcStatus::Infeasible);
+    bad=sparse;bad.stable_off[0].independent.count=11;
+    CHECK(!qualify_stable_off_horizon(bad,now0,initial.indoor_c));
+    CHECK(coast(bad).status==MpcStatus::Infeasible);
+    bad=sparse;bad.last_sample_utc=now0-3*3600;
+    CHECK(coast(bad).status==MpcStatus::Infeasible);
+    CHECK(coast(sparse,{12.33,true,60}).status==MpcStatus::Infeasible);
+    CHECK(coast(sparse,{11.99,false,60}).status==MpcStatus::Infeasible);
     periods[3].total_price_eur_per_kwh=-.01;
     CHECK(coast(c).status==MpcStatus::Infeasible);
     periods[3].total_price_eur_per_kwh=.1;periods[3].outdoor_c=8;
@@ -986,11 +1009,23 @@ void test_stable_off_coast() {
     in.plan=good_plan(false);in.plan.count=4;in.plan.initial_heat=false;in.pump_heat=false;
     in.plan.low_temperature_cycle=in.plan.maintenance_storage=true;
     in.plan.stable_off_conditioned=true;in.plan.initial_mode_minutes=60;
+    in.plan.first_setpoint_c=0;
+    in.validated_slots=0;in.stable_off_validated_slots=4;
     in.bootstrap.low_temperature_cycle=in.bootstrap.maintenance_storage=true;
     in.bootstrap.below_native_minimum_cycle=true;
     CHECK(mpc_comfort_band(12,in.plan.band,{},false,true));
     CHECK(arbitrate(in).source==ProposalSource::Mpc);
     CHECK(arbitrate(in).proposal.action==BootstrapAction::Hold);
+    // OFF-only evidence must never validate an ordinary switching plan.
+    auto unauthorized=in;unauthorized.plan.stable_off_conditioned=false;
+    unauthorized.plan.first_heat=true;unauthorized.plan.first_setpoint_c=16;
+    CHECK(arbitrate(unauthorized).source!=ProposalSource::Mpc);
+    unauthorized=in;unauthorized.plan.first_heat=true;unauthorized.plan.first_setpoint_c=16;
+    CHECK(arbitrate(unauthorized).source!=ProposalSource::Mpc);
+    unauthorized=in;unauthorized.stable_off_validated_slots=0;
+    CHECK(arbitrate(unauthorized).source!=ProposalSource::Mpc);
+    unauthorized=in;unauthorized.temperature_fresh=false;
+    CHECK(arbitrate(unauthorized).source!=ProposalSource::Mpc);
     in.indoor_c=11.99;
     CHECK(arbitrate(in).source!=ProposalSource::Mpc);
     in.indoor_c=12.33;in.pump_heat=true;

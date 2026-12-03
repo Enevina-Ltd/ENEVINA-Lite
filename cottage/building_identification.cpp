@@ -1066,8 +1066,30 @@ HorizonQualification qualify_horizon(const CalibrationReport& r,int64_t now,size
 
 HorizonQualification qualify_stable_off(const CalibrationReport& r,int64_t now,
                                          unsigned lead,double initial_c) {
-    if(!lead || lead>r.stable_off.size() || qualify_horizon(r,now,lead).slots<lead ||
-       !id_finite(initial_c))return {};
+    if(!lead || lead>r.stable_off.size() || !id_finite(initial_c) ||
+       !r.model.plausible || r.last_sample_utc<=0 || now<r.last_sample_utc ||
+       now-r.last_sample_utc>2*3600 ||
+       r.state==CalibrationState::NoData || r.state==CalibrationState::Learning)return {};
+    // Lack of switching excitation is not a failure of a continuously
+    // OFF model. Accept independent OFF evidence without general HEAT
+    // authority only for an already calibrated model (including loss of
+    // calibration solely due to missing validation windows). Never ignore
+    // an actual validation error, bad bias, or stale model.
+    if(qualify_horizon(r,now,lead).slots<lead) {
+        if(!(r.state==CalibrationState::Calibrated ||
+             (r.state==CalibrationState::Degraded &&
+              r.block==CalibrationBlock::NeedValidationWindows)))return {};
+        const unsigned last=lead==1?0:1;
+        for(unsigned i=0;i<=last;++i) {
+            const auto& h=r.horizons[i];
+            if(h.recent.count && !horizon_error_ok(h.recent))return {};
+            if(r.short_trace[i].selected) {
+                const auto& g=r.short_trace[i];
+                if(!g.all_replay.count || !horizon_error_ok(g.all_replay) ||
+                   (g.primary.count && !horizon_error_ok(g.primary)))return {};
+            }
+        }
+    }
     const auto& e=r.stable_off[lead-1];
     if(e.independent.count<12 || e.all.count<e.independent.count ||
        e.last_end_utc<=0 || now<e.last_end_utc ||
@@ -1081,6 +1103,15 @@ HorizonQualification qualify_stable_off(const CalibrationReport& r,int64_t now,
     expand_horizon_margin(e.independent,lower,upper);
     expand_horizon_margin(e.all,lower,upper);
     return {lead,std::max(lower,upper),lower,upper};
+}
+
+unsigned qualify_stable_off_horizon(const CalibrationReport& r,int64_t now,double initial_c) {
+    unsigned slots=0;
+    for(unsigned lead=1;lead<=r.stable_off.size();++lead) {
+        if(qualify_stable_off(r,now,lead,initial_c).slots!=lead)break;
+        slots=lead;
+    }
+    return slots;
 }
 
 ModelBuildError BuildingIdentifier::build_parameters(int64_t now_utc,
@@ -1100,6 +1131,24 @@ ModelBuildError BuildingIdentifier::build_parameters_into(int64_t now_utc,
     const auto qualified=qualify_horizon(r,now_utc,requested_slots?requested_slots:192);
     if(!qualified.slots || (requested_slots && qualified.slots<requested_slots))
         return ModelBuildError::NotCalibrated;
+    return build_qualified_parameters(band,meter_pump_only,currency_scale,out,energy_in_kwh,
+                                      meter_incremental,r);
+}
+
+ModelBuildError BuildingIdentifier::build_stable_off_parameters_into(int64_t now_utc,
+    const ComfortBand& band,double currency_scale,double initial_c,Parameters& out,
+    bool& energy_in_kwh,CalibrationReport& r) const {
+    out=Parameters{};energy_in_kwh=false;
+    report_into(r,now_utc);
+    if(variable_setpoints_ || !r.model.electric_trusted || !r.model.electric_incremental ||
+       qualify_stable_off_horizon(r,now_utc,initial_c)!=4)
+        return ModelBuildError::NotCalibrated;
+    return build_qualified_parameters(band,false,currency_scale,out,energy_in_kwh,true,r);
+}
+
+ModelBuildError BuildingIdentifier::build_qualified_parameters(const ComfortBand& band,
+    bool meter_pump_only,double currency_scale,Parameters& out,bool& energy_in_kwh,
+    bool meter_incremental,const CalibrationReport& r) const {
     const ModelEstimate& m=r.model;
     if(!m.plausible) return ModelBuildError::Implausible;
     if(!id_finite(band.lower_c) || !id_finite(band.upper_c) ||

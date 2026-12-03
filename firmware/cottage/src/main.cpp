@@ -1182,6 +1182,8 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;
     in.model_revision=calibration_snapshot.revision;
     in.plan=mpc_plan;
+    if(in.plan.stable_off_conditioned)
+        in.stable_off_validated_slots=qualify_stable_off_horizon(calibration_snapshot,now,in.indoor_c);
     const bool verified_pump=current_cycle_pump_proof(now,state);
     const bool adapter_phase=current_adapter_phase(now,state);
     const bool verified_fault=verified_pump?pump.fault==true:adapter_phase && state.fault==true;
@@ -3551,7 +3553,9 @@ static void optimizer_worker(void*) {
             pi.controls.monotonic_now_ms=cottage_now_ms;
             pi.controls.cancel_requested=cottage_cancel;
             id->report_into(report_scratch->learned,now);
-            const bool attempt=qualify_horizon(report_scratch->learned,now).slots>=mpc_min_horizon_slots;
+            const bool attempt=qualify_horizon(report_scratch->learned,now).slots>=mpc_min_horizon_slots ||
+                (pi.maintenance_storage && pi.meter_incremental && !pi.pump_heat &&
+                 qualify_stable_off_horizon(report_scratch->learned,now,pi.indoor_c)>=mpc_min_horizon_slots);
             const uint32_t begun=millis();
             plan_mpc_into(pi,rows,report_scratch->learned,report_scratch->output);
             const uint32_t elapsed=millis()-begun;
@@ -4188,6 +4192,7 @@ static void status_endpoint() {
         const int64_t current_slot=(now/900)*900;
         cJSON_AddBoolToObject(root,"model_calibrated",cal_state==CalibrationState::Calibrated);
         cJSON_AddNumberToObject(root,"model_validated_slots",cal_slots);
+        cJSON_AddNumberToObject(root,"stable_off_validated_slots",inputs.stable_off_validated_slots);
         cJSON_AddStringToObject(root,"calibration_state",calibration_state_name(cal_state));
         cJSON_AddStringToObject(root,"calibration_block",calibration_block_name(cal_block));
         cJSON_AddStringToObject(root,"control_source",proposal_source_name(arb.source));
