@@ -359,7 +359,7 @@ static MaintenanceTariffAdvice maintenance_tariff_snapshot{}; // same existing l
 static double mpc_energy_kwh=0,mpc_cost=0,mpc_uncertainty_c=0;
 static size_t horizon_price_slots=0,horizon_weather_slots=0,horizon_slots=0;
 static HorizonLimit horizon_limit=HorizonLimit::None;
-static uint32_t mpc_solve_ms=0,mpc_solve_worst_ms=0,mpc_solves=0,mpc_solver_failures=0;
+static uint32_t mpc_solve_ms=0,mpc_solve_worst_ms=0,mpc_solves=0,mpc_solver_failures=0,mpc_infeasible_solves=0;
 static uint32_t identifier_nvs_saves=0,identifier_nvs_failures=0,identifier_nvs_skipped=0;
 static uint32_t identifier_file_saves=0,identifier_file_failures=0; // lock_data
 static std::atomic<int> identifier_checkpoint_backend{0}; // 0 none, 1 NVS, 2 LittleFS
@@ -1182,7 +1182,7 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
     in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;
     in.model_revision=calibration_snapshot.revision;
     in.plan=mpc_plan;
-    if(in.plan.stable_off_conditioned)
+    if(in.plan.maintenance_storage)
         in.stable_off_validated_slots=qualify_stable_off_horizon(calibration_snapshot,now,in.indoor_c);
     const bool verified_pump=current_cycle_pump_proof(now,state);
     const bool adapter_phase=current_adapter_phase(now,state);
@@ -3605,7 +3605,9 @@ static void optimizer_worker(void*) {
             if(attempt && record.status!=MpcStatus::InvalidInput) {
                 mpc_solves++;mpc_solve_ms=elapsed;
                 mpc_solve_worst_ms=std::max(mpc_solve_worst_ms,elapsed);
-                if(record.status!=MpcStatus::Ok && record.status!=MpcStatus::UnsafeStart)
+                if(record.planning_fallback==MpcFallback::NoFeasiblePlan)
+                    mpc_infeasible_solves++;
+                else if(record.status!=MpcStatus::Ok && record.status!=MpcStatus::UnsafeStart)
                     mpc_solver_failures++;
                 optimizer_ms=elapsed;max_optimizer_ms=std::max(max_optimizer_ms,elapsed);
             }
@@ -4544,7 +4546,7 @@ static void mpc_endpoint() {
     const HorizonLimit hl=horizon_limit;
     const BridgeStatus bs=bridge_status;
     const uint32_t solve_ms=mpc_solve_ms,worst=mpc_solve_worst_ms,solves=mpc_solves,
-                   failures=mpc_solver_failures,saves=identifier_nvs_saves,
+                   failures=mpc_solver_failures,infeasible=mpc_infeasible_solves,saves=identifier_nvs_saves,
                    save_failures=identifier_nvs_failures,save_skips=identifier_nvs_skipped;
     const bool restored=identifier_restored;
     const uint32_t file_saves=identifier_file_saves,file_failures=identifier_file_failures;
@@ -4734,7 +4736,7 @@ static void mpc_endpoint() {
         "\"horizon_limit\":\"%s\",\"price_slots\":%u,\"weather_slots\":%u,"
         "\"target_c\":%.2f,\"lower_c\":%.2f,\"upper_c\":%.2f,\"energy_valid\":%s,"
         "\"energy_kwh\":%s,\"cost\":%s,\"currency\":\"%s\",\"solve_ms\":%u,"
-        "\"solve_worst_ms\":%u,\"solves\":%u,\"solver_failures\":%u,",
+        "\"solve_worst_ms\":%u,\"solves\":%u,\"solver_failures\":%u,\"infeasible_solves\":%u,",
         plan_ok?"true":"false",plan.has_plan?"true":"false",
         static_cast<long long>(plan.computed_utc),
         static_cast<long long>(plan.first_utc),plan_ok&&plan.first_heat?"true":"false",
@@ -4742,7 +4744,7 @@ static void mpc_endpoint() {
         bridge_status_name(bs),
         static_cast<unsigned>(plan_ok?row_count:0),horizon_limit_name(hl),static_cast<unsigned>(current_price_count?hp:0),
         static_cast<unsigned>(hw),plan.target_c,plan.band.lower_c,plan.band.upper_c,
-        energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures);
+        energy_ok?"true":"false",a,b,market.currency,solve_ms,worst,solves,failures,infeasible);
     web.streamContent(buf);
     snprintf(buf,buf_capacity,
         "\"solver_status\":%u,\"initial_mode_minutes\":%u,\"forced_off_recovery\":%s,"
