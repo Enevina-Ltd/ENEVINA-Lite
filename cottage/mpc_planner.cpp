@@ -333,6 +333,11 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                    (controls.cancel_requested && controls.cancel_requested(controls.cancel_context)))
                     return no_plan(MpcFallback::SolverTimeout);
                 rec.status=out.result.status;
+                if(out.result.status==MpcStatus::Infeasible && count>minimum) {
+                    --count;
+                    in.horizon->limit=HorizonLimit::ModelValidation;
+                    continue;
+                }
                 if(out.result.status!=MpcStatus::Ok)
                     return no_plan(MpcFallback::ModelValidating);
                 rec.stable_off_conditioned=true;

@@ -3,6 +3,7 @@
 #include "cottage/building_identification.hpp"
 #include "cottage/learning_trace.hpp"
 #include "cottage/model_persistence.hpp"
+#include "cottage/mpc_planner.hpp"
 #include "cottage/cn105_gateway_request.hpp"
 #include "cottage/optimization_profile.hpp"
 #include "tests/cottage_closed_loop.hpp"
@@ -369,6 +370,85 @@ void test_sparse_local_prefit_journal_qualifies_without_double_count() {
     id.reset();
     CHECK(!id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
     CHECK(!qualify_horizon(id.report(sim.utc),sim.utc).slots);
+}
+
+void test_stable_off_planner_retries_shorter_leads() {
+    Sim sim;
+    sim.gain_kw=0.17;
+    BuildingIdentifier trained;
+    trained.select_electric_meter(23,true);
+    CHECK(trained.note_baseload_regime(169));
+    for(unsigned i=0;i<12*96;++i) {
+        auto o=sim.step();
+        o.meter_incremental=true;
+        o.electric_kwh=std::max(0.0,o.electric_kwh-sim.truth.off_standby_kw*0.25);
+        trained.add(o);
+    }
+    CHECK(trained.report(sim.utc).state==CalibrationState::Calibrated);
+    // Restore the existing model without its separate validation checkpoint.
+    // The local journal then contains only new, stable OFF evidence.
+    std::array<uint8_t,BuildingIdentifier::blob_capacity> blob{};
+    size_t n=0;
+    CHECK(trained.save(42,blob.data(),blob.size(),n));
+    BuildingIdentifier id;
+    CHECK(id.load(42,blob.data(),n));
+    constexpr double outdoor=8.0;
+    sim.st={13.0,false,60};
+    std::vector<LearningTraceRecord> records;
+    for(unsigned i=0;i<88;++i) {
+        SlotObservation o{};
+        o.slot_utc=sim.utc;
+        o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+        o.indoor_start_c=sim.st.indoor_c;
+        o.outdoor_c=outdoor;
+        o.setpoint_c=16;
+        o.request_initial_stable=true;
+        sim.st=advance(sim.truth,sim.st,{outdoor,0.12,sim.gain_kw,1.0},false).next;
+        o.indoor_end_c=sim.st.indoor_c;
+        LearningTraceRecord row{};
+        row.identity=42;
+        row.set_observation(o);
+        row.revision_before=id.revision();
+        int previous=-1;
+        id.replay_coefficients(row.thermal_before,row.electric_before,row.previous_slot_utc,previous);
+        row.set_previous_mode(previous);
+        id.add(o);
+        row.reason=static_cast<uint32_t>(id.last_observation());
+        row.revision_after=id.revision();
+        row.seal();
+        records.push_back(row);
+        sim.utc+=900;
+    }
+    CHECK(id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    const auto cal=id.report(sim.utc);
+    CHECK(qualify_horizon(cal,sim.utc).slots<4);
+    CHECK(cal.model.electric_trusted && cal.model.electric_incremental);
+    HorizonResult horizon{};
+    horizon.bridge.status=BridgeStatus::Ready;
+    horizon.bridge.first_utc=sim.utc;
+    horizon.bridge.count=horizon.price_slots=horizon.weather_slots=4;
+    for(size_t i=0;i<4;++i)horizon.bridge.periods[i]={outdoor,0.12,0,1.0};
+    PlannerInput input{};
+    input.now_utc=sim.utc;
+    input.identifier=&id;
+    input.horizon=&horizon;
+    input.pump_limits={16,26,0.5,true,true};
+    input.heating_allowed=input.low_temperature_cycle=input.maintenance_storage=true;
+    input.target_valid=input.temperature_fresh=input.pump_state_known=input.meter_incremental=true;
+    input.indoor_c=12.14;
+    input.target_c=12;
+    input.minutes_in_mode=60;
+    CHECK(qualify_stable_off_horizon(cal,sim.utc,input.indoor_c)==4);
+    const auto original_horizon=horizon;
+    const auto plan=plan_mpc(input,nullptr);
+    CHECK(plan.record.has_plan && plan.record.stable_off_conditioned);
+    CHECK(plan.record.count==3 && !plan.record.first_heat);
+    CHECK(plan.result.final_c>=input.target_c && plan.energy_kwh==0);
+    CHECK(horizon.limit==HorizonLimit::ModelValidation);
+    horizon=original_horizon;
+    input.min_slots=4;
+    const auto blocked=plan_mpc(input,nullptr);
+    CHECK(!blocked.record.has_plan && blocked.record.planning_fallback==MpcFallback::ModelValidating);
 }
 
 void test_midea_legacy_key_preserves_model_and_validation() {
@@ -1348,6 +1428,7 @@ int main() {
     test_independent_horizon_validation();
     test_sparse_heating_validation_retention();
     test_sparse_local_prefit_journal_qualifies_without_double_count();
+    test_stable_off_planner_retries_shorter_leads();
     test_midea_legacy_key_preserves_model_and_validation();
     test_validation_pairing_after_rejected_observation();
     test_native_thermostat_outage_not_trained();
