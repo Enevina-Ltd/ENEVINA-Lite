@@ -319,6 +319,48 @@ void test_sparse_local_prefit_journal_qualifies_without_double_count() {
     CHECK(!id.refresh_short_trace(42,corrupt.data(),corrupt.size(),sim.utc));
     CHECK(id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
     CHECK(!qualify_horizon(id.report(sim.utc+3*3600),sim.utc+3*3600).slots);
+    // 60 hours of continuous, genuinely observed OFF operation. The old
+    // diagnostic journal cannot supply the prior mixed-hour lane, but
+    // the local archive must retain it without manufacturing heat samples.
+    for(unsigned i=0;i<240;++i) {
+        const Period d{11.0,0.12,sim.gain_kw,1.0};
+        SlotObservation o{};o.slot_utc=sim.utc;
+        o.indoor_valid=o.outdoor_valid=o.heat_valid=true;
+        o.indoor_start_c=sim.st.indoor_c;o.outdoor_c=d.outdoor_c;
+        o.heat_requested=false;o.setpoint_c=16;
+        o.request_initial_heat=sim.st.heat_requested;
+        o.request_initial_stable=!sim.st.heat_requested && sim.st.minutes_in_mode>=15;
+        sim.st=advance(sim.truth,sim.st,d,false).next;
+        o.indoor_end_c=sim.st.indoor_c;
+        record(o);sim.utc+=900;
+    }
+    const auto short_only=records.size()-learning_trace_capacity;
+    CHECK(id.refresh_short_trace(42,records.data()+short_only,learning_trace_capacity,sim.utc));
+    CHECK(qualify_horizon(id.report(sim.utc),sim.utc).slots<4);
+    CHECK(id.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    auto long_report=id.report(sim.utc);
+    std::printf("60h sparse archive: records=%zu qualified=%u mixed=%u/%u fresh=%u\n",
+        records.size(),qualify_horizon(long_report,sim.utc).slots,
+        long_report.horizons[0].mixed.count,long_report.horizons[1].mixed.count,
+        long_report.short_trace[1].fresh_replay.count);
+    CHECK(qualify_horizon(long_report,sim.utc).slots>=4);
+    auto no_fresh=long_report;no_fresh.short_trace[1].fresh_replay={};
+    CHECK(qualify_horizon(no_fresh,sim.utc).slots<4);
+    auto bias=long_report;bias.short_trace[1].fresh_replay.bias_c=.26;
+    CHECK(qualify_horizon(bias,sim.utc).slots<4);
+    // Persist the original model and its paired v3 validation, restore
+    // them on a new identifier and replay the same local archive.
+    std::array<uint8_t,BuildingIdentifier::validation_blob_capacity> sidecar{};
+    size_t v=0;
+    CHECK(id.save(42,blob.data(),blob.size(),n));
+    const auto fp=BuildingIdentifier::checkpoint_fingerprint(blob.data(),n);
+    CHECK(id.save_validation(42,fp,sidecar.data(),sidecar.size(),v));
+    BuildingIdentifier restored;
+    CHECK(restored.load(42,blob.data(),n));
+    CHECK(restored.load_validation(42,fp,sidecar.data(),v));
+    CHECK(restored.refresh_short_trace(42,records.data(),records.size(),sim.utc));
+    CHECK(qualify_horizon(restored.report(sim.utc),sim.utc).slots>=4);
+    CHECK(restored.samples()==id.samples() && restored.revision()==id.revision());
     // An updated model with no matching journal endpoint cannot reuse
     // an older supplement. A reset must not resurrect its earlier evidence.
     auto next=sim.step();id.add(next);

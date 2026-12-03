@@ -1,3 +1,4 @@
+#include <bitset>
 #include "cottage/building_identification.hpp"
 #include "cottage/learning_trace.hpp"
 #include <algorithm>
@@ -359,7 +360,7 @@ bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTra
                                               size_t count,int64_t now) {
     clear_short_trace();
     const auto& anchor=horizons_[0];
-    if(!learning_ok_ || !identity || !records || !count || count>learning_trace_capacity ||
+    if(!learning_ok_ || !identity || !records || !count || count>learning_validation_capacity ||
        !anchor.completed || !anchor.count || anchor.last_end_utc<=0 ||
        now<anchor.last_end_utc || now-anchor.last_end_utc>2*3600 ||
        last_sample_utc_<=0 || now<last_sample_utc_ || now-last_sample_utc_>2*3600)
@@ -486,44 +487,42 @@ bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTra
         ++matched;
     }
     if(matched<std::min(12u,anchor.count))return false;
-    // One-quarter lane: retain up to twelve most recent endpoints of each
-    // regime and fill remaining places by recency, independent of error.
-    std::array<uint8_t,learning_trace_capacity> selected{};
-    unsigned heat=0,off=0,kept=0;
-    for(size_t i=end;i>begin;) {
-        --i;HorizonSample x{};if(!replay(i,1,x))continue;
-        const bool reserve=((x.regime&1) && heat<horizon_ring/4) ||
-                           ((x.regime&2) && off<horizon_ring/4);
-        heat+=unsigned((x.regime&1)!=0);off+=unsigned((x.regime&2)!=0);
-        if(reserve){selected[i]=1;++kept;}
-    }
-    for(size_t i=end;i>begin && kept<horizon_ring;) {
-        --i;HorizonSample x{};
-        if(!selected[i] && replay(i,1,x)){selected[i]=1;++kept;}
-    }
-    auto& quarter=short_trace_[0];quarter.evidence.slots=1;
-    for(size_t i=begin;i<end;++i) {
-        HorizonSample x{};if(!replay(i,1,x))continue;
-        accumulate_horizon_error(quarter.all_replay,x.error,x.timing_bound);
-        if(selected[i])accumulate_horizon_report(quarter.evidence,x.error,x.timing_bound,x.regime,x.end_utc);
-    }
-    finish_horizon_report(quarter.evidence);finish_horizon_error(quarter.all_replay);
-    // Four fixed UTC phases of disjoint one-hour windows. Select by
-    // coverage/count only. Every overlapping candidate contributes to a
-    // separate conservative error guard, not the independent sample count.
-    auto& hour=short_trace_[1];
-    for(unsigned phase=0;phase<4;++phase) {
-        HorizonValidationReport lane{};lane.slots=4;
-        for(size_t i=begin;i+4<=end;++i) {
-            if((records[i].slot_utc/900)%4!=phase)continue;
-            HorizonSample x{};if(!replay(i,4,x))continue;
-            accumulate_horizon_report(lane,x.error,x.timing_bound,x.regime,x.end_utc);
-            accumulate_horizon_error(hour.all_replay,x.error,x.timing_bound);
+    // Each fixed phase contains disjoint endpoints. Preserve rare heating
+    // and cooling examples from the full local archive and fill the rest
+    // by recency. Never add counts from overlapping phase lanes.
+    const auto select_lane=[&](unsigned length,unsigned phase,ShortTraceLane& guard) {
+        std::bitset<learning_validation_capacity> selected{};
+        unsigned heat=0,off=0,kept=0;
+        const auto eligible=[&](size_t i,HorizonSample& x) {
+            return (records[i].slot_utc/900)%length==phase && replay(i,length,x);
+        };
+        for(size_t i=end;i>begin;) {
+            --i;HorizonSample x{};if(!eligible(i,x))continue;
+            const bool reserve=((x.regime&1) && heat<horizon_ring/4) ||
+                               ((x.regime&2) && off<horizon_ring/4);
+            heat+=unsigned((x.regime&1)!=0);off+=unsigned((x.regime&2)!=0);
+            if(reserve){selected[i]=1;++kept;}
+        }
+        for(size_t i=end;i>begin && kept<horizon_ring;) {
+            --i;HorizonSample x{};
+            if(!selected[i] && eligible(i,x)){selected[i]=1;++kept;}
+        }
+        HorizonValidationReport lane{};lane.slots=length;
+        for(size_t i=begin;i<end;++i) {
+            HorizonSample x{};if(!eligible(i,x))continue;
+            accumulate_horizon_error(guard.all_replay,x.error,x.timing_bound);
+            if(now-x.end_utc<=48*3600)
+                accumulate_horizon_error(guard.fresh_replay,x.error,x.timing_bound);
+            if(selected[i])accumulate_horizon_report(lane,x.error,x.timing_bound,x.regime,x.end_utc);
         }
         finish_horizon_report(lane);
-        if(better_short_coverage(lane,hour.evidence)) {hour.evidence=lane;hour.phase=phase;}
-    }
-    finish_horizon_error(hour.all_replay);
+        if(better_short_coverage(lane,guard.evidence)) {guard.evidence=lane;guard.phase=phase;}
+    };
+    auto& quarter=short_trace_[0];select_lane(1,0,quarter);
+    finish_horizon_error(quarter.all_replay);finish_horizon_error(quarter.fresh_replay);
+    auto& hour=short_trace_[1];
+    for(unsigned phase=0;phase<4;++phase)select_lane(4,phase,hour);
+    finish_horizon_error(hour.all_replay);finish_horizon_error(hour.fresh_replay);
     // Forecasts with no HEAT request, start or stop transient have a
     // different error distribution from arbitrary switching trajectories.
     // Reuse the same verified journal, frozen coefficients and gap checks.
@@ -534,6 +533,7 @@ bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTra
         std::array<HorizonError,4> lanes{};
         std::array<int64_t,4> ends{};
         for(size_t i=begin;i+lead<=end;++i) {
+            if(now-records[i].slot_utc>48*3600)continue;
             bool stable=true;
             for(size_t j=i;j<i+lead;++j) {
                 const auto& v=records[j];const auto o=v.observation();
@@ -973,7 +973,7 @@ void BuildingIdentifier::report_into(CalibrationReport& r,int64_t now_utc) const
                 now_utc>=lane.evidence.last_end_utc &&
                 now_utc-lane.evidence.last_end_utc<=(v.slots==1?2*3600:6*3600)) {
                 auto& guard=r.short_trace[i];guard.selected=true;guard.phase=lane.phase;
-                guard.primary=v.recent;guard.all_replay=lane.all_replay;
+                guard.primary=v.recent;guard.all_replay=lane.all_replay;guard.fresh_replay=lane.fresh_replay;
                 const auto aborted=v.aborted,overlap=v.overlapping_this_boot;
                 v=lane.evidence;v.aborted=aborted;v.overlapping_this_boot=overlap;
             }
@@ -1052,9 +1052,11 @@ HorizonQualification qualify_horizon(const CalibrationReport& r,int64_t now,size
         if(i<r.short_trace.size() && r.short_trace[i].selected) {
             const auto& g=r.short_trace[i];
             if(!g.all_replay.count || !horizon_error_ok(g.all_replay) ||
+               !g.fresh_replay.count || !horizon_error_ok(g.fresh_replay) ||
                (g.primary.count && !horizon_error_ok(g.primary)))break;
             expand_horizon_margin(g.primary,lower,upper);
             expand_horizon_margin(g.all_replay,lower,upper);
+            expand_horizon_margin(g.fresh_replay,lower,upper);
         }
         // Every preserved error contributes to the robust envelope.
         expand_horizon_margin(e,lower,upper);
@@ -1086,6 +1088,7 @@ HorizonQualification qualify_stable_off(const CalibrationReport& r,int64_t now,
             if(r.short_trace[i].selected) {
                 const auto& g=r.short_trace[i];
                 if(!g.all_replay.count || !horizon_error_ok(g.all_replay) ||
+                   !g.fresh_replay.count || !horizon_error_ok(g.fresh_replay) ||
                    (g.primary.count && !horizon_error_ok(g.primary)))return {};
             }
         }

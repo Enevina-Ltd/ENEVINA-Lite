@@ -3486,18 +3486,19 @@ static void optimizer_worker(void*) {
                 else identifier_nvs_failures++;
                 xSemaphoreGive(lock_data);
             }
-            // Restore sparse short-horizon evidence from the same local
-            // pre-fit journal. Bounded PSRAM, read-only, before the actual
-            // planner. Any missing/corrupt/unpaired journal leaves the
-            // original validation path and authority unchanged.
+            // Restore sparse short-horizon evidence from local pre-fit
+            // observations. The separate, optional archive retains rare
+            // heating evidence across long OFF intervals and restarts.
+            // Identity/revision/primary-anchor checks remain authoritative.
             if(epoch_known && !ota_installing && id->samples()>=CalibrationLimits::min_samples) {
                 auto* trace=static_cast<LearningTraceRecord*>(heap_caps_malloc(
-                    learning_trace_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+                    learning_validation_scratch_capacity*sizeof(LearningTraceRecord),
+                    MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
                 size_t used=0;
-                if(trace)for(size_t i=0;i<learning_trace_capacity;++i)
+                if(trace)for(size_t i=0;i<learning_validation_scratch_capacity;++i)
                     new(&trace[i]) LearningTraceRecord{};
                 if(trace && enevina_firmware::history_learning_trace_snapshot(
-                       trace,learning_trace_capacity,used))
+                       trace,learning_validation_scratch_capacity,used))
                     id->refresh_short_trace(model_store_identity(identity,model_epoch),trace,used,now);
                 else id->clear_short_trace();
                 if(trace)heap_caps_free(trace);

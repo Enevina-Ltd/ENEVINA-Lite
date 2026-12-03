@@ -156,7 +156,7 @@ struct HorizonValidationReport {
 struct ShortTraceGuard {
     bool selected=false;
     unsigned phase=0;
-    HorizonError primary{},all_replay{};
+    HorizonError primary{},all_replay{},fresh_replay{};
 };
 // Conditional evidence for a continuously OFF request after a full
 // observed OFF quarter. The independent lane is chosen by count, never
@@ -365,7 +365,7 @@ private:
     std::array<HorizonState,validation_horizon_slots.size()> horizons_{};
     struct ShortTraceLane {
         HorizonValidationReport evidence{};
-        HorizonError all_replay{};
+        HorizonError all_replay{},fresh_replay{};
         unsigned phase=0;
     };
     std::array<ShortTraceLane,2> short_trace_{};

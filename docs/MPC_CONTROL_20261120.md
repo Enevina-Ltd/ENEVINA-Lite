@@ -538,3 +538,28 @@ a new HEAT or OFF command, invent heat savings or override a lower
 room temperature. The API identifies stable_off_conditioned; the FI/EN
 dashboard identifies the actual validation basis. Negative tariffs and
 unqualified evidence still use the ordinary controller.
+
+### Durable short-horizon validation archive
+
+The original 192-record read-only diagnostic journal remains unchanged. A
+separate optional local archive retains 14 days of exact pre-fit quarter
+records (one daily compaction batch of slack). It joins only checksum-valid,
+chronological records with byte-identical overlapping local evidence or a
+matching revision/identity boundary. The primary model and legacy validation
+checkpoint format are unchanged. Independent short-horizon lanes select
+heating/cooling coverage before recency; all archived and fresh replay errors
+remain conservative guards, and model identity, reset epoch, primary anchors
+and existing error/age thresholds still apply. The 48-hour stable-OFF
+certificate continues to use only recent observations.
+
+An optional private, device-specific signed migration build can initialize an
+absent archive with previously exported exact observations. It requires at
+least twelve byte-identical local overlaps, an exact final overlapping record,
+matching identity and continuous revisions, followed by the normal model
+checkpoint validation. It does not import fitted coefficients, confer control
+authority or expose a network import API. The private header is ignored by
+Git; default releases contain no recovery data. Optional archive writes
+respect the history and OTA storage reserve. A torn final append is repaired
+atomically; corrupt/interior or conflicting evidence falls back to the
+short journal. Archive durability and runtime resource use still require
+physical qualification.
