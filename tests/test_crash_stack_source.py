@@ -37,13 +37,38 @@ class CrashStackSource(unittest.TestCase):
     def test_mpc_web_snapshot_lives_in_psram(self):
         endpoint=MAIN.split('static void mpc_endpoint() {',1)[1].split('static void weather_forecast_endpoint()',1)[0]
         self.assertIn('sizeof(MpcWebScratch),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT',endpoint)
-        self.assertIn('new(&scratch->input) ArbiterInput(build_arbiter_input(',endpoint)
+        self.assertIn('build_arbiter_input_into(scratch->input,',endpoint)
         self.assertIn('scratch->calibration=calibration_snapshot;',endpoint)
         self.assertIn('scratch->record=mpc_plan;',endpoint)
         self.assertNotIn('const CalibrationReport cal=calibration_snapshot;',endpoint)
         self.assertNotIn('const MpcPlanRecord plan=mpc_plan;',endpoint)
         self.assertNotIn('confirmed_shared_meter_identity(site_settings_snapshot())',endpoint)
         self.assertIn('baseload_current(base,base_scope.shared,now)',endpoint)
+    def test_web_authority_snapshots_and_plan_live_in_psram(self):
+        helper=MAIN.split('cottage_web_scratch() {',1)[1].split('\n}',1)[0]
+        self.assertIn('heap_caps_malloc(sizeof(T),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)',helper)
+        self.assertIn('mem?new(mem) T{}:nullptr',helper)
+        status=MAIN.split('static void status_endpoint() {',1)[1].split('static void plan_endpoint()',1)[0]
+        plan=MAIN.split('static void plan_endpoint() {',1)[1].split('static void json_number_or_null',1)[0]
+        mpc=MAIN.split('static void mpc_endpoint() {',1)[1].split('static void weather_forecast_endpoint()',1)[0]
+        for endpoint in (status,mpc):
+            self.assertIn('AuthorityTelemetry authority{};',endpoint)
+            self.assertIn('scratch->authority=authority_snapshot;',endpoint)
+            self.assertIn('const auto& authority_info=scratch->authority;',endpoint)
+            self.assertNotIn('const auto authority_info=authority_snapshot;',endpoint)
+        for endpoint in (status,plan,mpc):
+            self.assertIn('build_arbiter_input_into(scratch->input,',endpoint)
+            self.assertNotIn('const auto inputs=build_arbiter_input(',endpoint)
+            self.assertIn('web.send(503,',endpoint)
+        self.assertIn('cottage_web_scratch<StatusWebScratch>()',status)
+        self.assertIn('cottage_web_scratch<PlanWebScratch>()',plan)
+        self.assertNotIn('MpcResult plan;',status)
+        self.assertIn('scratch->record=mpc_plan;',plan)
+        self.assertIn('auto& buf=scratch->buf;',plan)
+        self.assertIn('SET_LOOP_TASK_STACK_SIZE(cottage_loop_stack_bytes)',MAIN)
+        self.assertIn('cottage_loop_stack_bytes=10*1024',MAIN)
+        self.assertIn('cJSON_AddNumberToObject(root,"loop_stack_capacity",cottage_loop_stack_bytes)',status)
+
     def test_only_readonly_summary_not_raw_core(self):
         self.assertEqual(MAIN.count('capture_boot_crash();'),1)
         self.assertIn('esp_core_dump_image_check()',MAIN)

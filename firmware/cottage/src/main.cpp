@@ -85,6 +85,23 @@
 // hook so only Enevina's own post-boot health gate commits a new image.
 extern "C" bool verifyRollbackLater() { return true; }
 
+// The loaded cottage reported only 96 B on the default 8 KiB loop stack.
+// Move aggregate web snapshots to PSRAM below, and retain an additional
+// 2 KiB internal stack reserve for WebServer/formatting and adapter paths.
+// This is the Arduino core's supported stack-size override, not a new task.
+static constexpr size_t cottage_loop_stack_bytes=10*1024;
+SET_LOOP_TASK_STACK_SIZE(cottage_loop_stack_bytes)
+
+struct CottageWebPsramFree {
+    void operator()(void* p) const {heap_caps_free(p);}
+};
+template<class T> static std::unique_ptr<T,CottageWebPsramFree> cottage_web_scratch() {
+    static_assert(std::is_trivially_destructible<T>::value,"POD web scratch");
+    auto* mem=heap_caps_malloc(sizeof(T),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    return std::unique_ptr<T,CottageWebPsramFree>(mem?new(mem) T{}:nullptr);
+}
+
+
 using namespace enevina::cottage;
 static CottageWebServer web(80);
 static SemaphoreHandle_t lock_data=nullptr;
@@ -1190,8 +1207,8 @@ static bool plan_forecast_current(int64_t now,const enevina_firmware::MarketStat
 // ONE proposal for the physical control path: a calibrated, current MPC
 // plan's first decision, otherwise the price controller, which itself falls
 // back to a thermostat without prices. Never authorises a write by itself.
-static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) {
-    ArbiterInput in{};
+static void build_arbiter_input_into(ArbiterInput& in,int64_t now,const TemperatureSample& t) {
+    new(&in) ArbiterInput{};
     in.now_utc=now;
     in.temperature_fresh=control_temperature_fresh(t,now);
     in.indoor_c=t.indoor_c;
@@ -1304,6 +1321,11 @@ static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) 
         state.automatic_confirmed_utc<in.plan.first_utc+900:
         mpc_confirmed_slot_utc.load()==in.plan.first_utc &&
         mpc_confirmed_heat.load()==(in.plan.first_heat?1:0));
+}
+// Existing non-web callers retain their value-returning interface.
+static ArbiterInput build_arbiter_input(int64_t now,const TemperatureSample& t) {
+    ArbiterInput in{};
+    build_arbiter_input_into(in,now,t);
     return in;
 }
 static bool mpc_state_read_back(const ArbiterInput& in) {
@@ -4014,15 +4036,31 @@ static void add_control_phase(cJSON* root,const char* key,const MitsubishiComman
     }
 }
 static void status_endpoint() {
-    MitsubishiCommandReadback cn105_command{};
-    CN105Telemetry cp;ShellyTelemetry st;TemperatureSample te;
-    CN105Telemetry observed; // SSE-only values, never source-verified
-    BridgeStatus bs;MpcResult plan;MpcStatus plan_record_status=MpcStatus::InvalidInput;Decision current_safety;
+    struct StatusWebScratch {
+        MitsubishiCommandReadback cn105_command{};
+        CN105Telemetry pump{},observed{}; // SSE-only observed values
+        ShellyTelemetry meter{};
+        TemperatureSample independent{};
+        ArbiterInput input{};
+        AuthorityTelemetry authority{};
+        SiteSettings site{};
+    };
+    auto scratch=cottage_web_scratch<StatusWebScratch>();
+    if(!scratch) {
+        web.send(503,"application/json; charset=utf-8","{\"error\":\"web_memory\"}");
+        return;
+    }
+    auto& cn105_command=scratch->cn105_command;
+    auto& cp=scratch->pump;
+    auto& observed=scratch->observed;
+    auto& st=scratch->meter;
+    auto& te=scratch->independent;
+    BridgeStatus bs;MpcStatus plan_record_status=MpcStatus::InvalidInput;Decision current_safety;
     int64_t optimized=0,climate_time=0,compressor_time=0,link_time=0;
     double link_uptime_s=0;
     bool relay_on=false;
     char reason[80];
-    uint32_t ms,worst,heap,psram,stack;
+    uint32_t ms,worst,heap,stack;
     xSemaphoreTake(lock_data,portMAX_DELAY);
     if(verified_cn105_link.current())cp=pump;
     if(sse_observed_link.current())observed=sse_observed_pump;
@@ -4034,10 +4072,10 @@ static void status_endpoint() {
     compressor_time=compressor_utc;
     link_time=cn105_link_event_utc;
     link_uptime_s=cn105_link_uptime_s;
-    plan=last_plan;optimized=last_optimized_utc;
+    optimized=last_optimized_utc;
     plan_record_status=mpc_plan.has_plan?mpc_plan.status:MpcStatus::InvalidInput;
     strlcpy(reason,reason_text,sizeof(reason));
-    ms=optimizer_ms;worst=max_optimizer_ms;heap=free_heap;psram=free_psram;
+    ms=optimizer_ms;worst=max_optimizer_ms;heap=free_heap;
     stack=stack_watermark;
     xSemaphoreGive(lock_data);
     const int64_t now=time(nullptr);
@@ -4047,12 +4085,17 @@ static void status_endpoint() {
     const auto price=enevina_firmware::market_status();
     const auto weather=enevina_firmware::weather_status();
     double total=0;
-    const bool valid_total=price.current_price_valid && market_matches_site(price,site_settings_snapshot()) &&
+    new(&scratch->site) SiteSettings(site_settings_snapshot());
+    const bool valid_total=price.current_price_valid && market_matches_site(price,scratch->site) &&
         site_slot_total_price((now/900)*900,price.current_spot_eur_per_kwh,total);
     const bool midea=cottage_midea_selected();
     const auto request=optimizer_pump_state(now,midea);
     const BootstrapDecision bootstrap=bootstrap_preview(now,selected,request.heating);
     cJSON* root=cJSON_CreateObject();
+    if(!root) {
+        web.send(503,"application/json; charset=utf-8","{\"error\":\"web_memory\"}");
+        return;
+    }
     xSemaphoreTake(lock_data,portMAX_DELAY);
     const auto trial=current_cycle_trial(now,request,site_settings_generation(),c23_config_generation())?
         cycle_trial:CycleTrial{};
@@ -4292,7 +4335,8 @@ static void status_endpoint() {
         cJSON_AddNullToObject(root,"bootstrap_median_2h");
     }
     {   // The profile that shaped the decision above (never authorizes a write).
-        const SiteSettings profile_site=site_settings_snapshot();
+        new(&scratch->site) SiteSettings(site_settings_snapshot());
+        const auto& profile_site=scratch->site;
         cJSON_AddStringToObject(root,"optimization_profile",profile_name(profile_site.profile));
         cJSON_AddStringToObject(root,"shelly_scope",shelly_scope_name(profile_site.shelly_scope));
         if(profile_site.comfort_min_c>0)
@@ -4446,7 +4490,8 @@ static void status_endpoint() {
     cJSON_AddStringToObject(root,"reason",reason);
     cJSON_AddNumberToObject(root,"bad_reads",failed_reads.load());
     {   // Live MPC chain: which controller would act now, and why.
-        const auto inputs=build_arbiter_input(now,selected);
+        build_arbiter_input_into(scratch->input,now,selected);
+        const auto& inputs=scratch->input;
         const auto arb=arbitrate(inputs);
         const auto& mp=inputs.plan;
         xSemaphoreTake(lock_data,portMAX_DELAY);
@@ -4455,7 +4500,8 @@ static void status_endpoint() {
         const bool cal_has_samples=calibration_snapshot.samples>0;
         const auto cal_slots=qualify_horizon(calibration_snapshot,now).slots;
         const auto base=baseload_snapshot;
-        const auto authority_info=authority_snapshot;
+        scratch->authority=authority_snapshot;
+        const auto& authority_info=scratch->authority;
         xSemaphoreGive(lock_data);
         const int64_t current_slot=(now/900)*900;
         cJSON_AddBoolToObject(root,"model_calibrated",cal_state==CalibrationState::Calibrated);
@@ -4675,8 +4721,9 @@ static void status_endpoint() {
                             enevina_firmware::weather_reader_stack_free());
     cJSON_AddNumberToObject(root,"market_stack_free",
                             enevina_firmware::market_reader_stack_free());
-    // This handler runs in the Arduino loop task (8 KiB stack): its own
-    // high-water mark covers /api/status and /api/mpc serialization.
+    // The global Arduino loop high-water mark covers all web routes and
+    // background loop work. It is not a per-handler measurement.
+    cJSON_AddNumberToObject(root,"loop_stack_capacity",cottage_loop_stack_bytes);
     cJSON_AddNumberToObject(root,"loop_stack_free",uxTaskGetStackHighWaterMark(nullptr));
     cJSON_AddNumberToObject(root,"web_response_aborts",web.responseAborts());
     cJSON_AddNumberToObject(root,"web_deferred_api_responses",web.deferredApiCount());
@@ -4704,11 +4751,21 @@ static void plan_endpoint() {
     // The SAME plan record and rows /api/mpc serves (not a separate legacy
     // copy that the pump's own acknowledged transition would clear), so both
     // endpoints share one validity (Codex P2, PR #63).
-    struct PsramFree {void operator()(void* x) const {heap_caps_free(x);}};
-    std::unique_ptr<PlanRow,PsramFree> rows_mem(static_cast<PlanRow*>(heap_caps_malloc(
+    struct PlanWebScratch {
+        MpcPlanRecord record{};
+        ArbiterInput input{};
+        char buf[256]{};
+    };
+    auto scratch=cottage_web_scratch<PlanWebScratch>();
+    std::unique_ptr<PlanRow,CottageWebPsramFree> rows_mem(static_cast<PlanRow*>(heap_caps_malloc(
         sizeof(PlanRow)*max_horizon_slots,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+    if(!scratch || !rows_mem) {
+        web.send(503,"application/json; charset=utf-8","{\"valid\":false}");
+        return;
+    }
     xSemaphoreTake(lock_data,portMAX_DELAY);
-    const MpcPlanRecord record=mpc_plan;
+    scratch->record=mpc_plan;
+    const auto& record=scratch->record;
     const size_t n=(mpc_rows && rows_mem)?mpc_row_count:0;
     if(n>0 && n<=max_horizon_slots) std::copy(mpc_rows,mpc_rows+n,rows_mem.get());
     const bool energy=mpc_energy_in_kwh;
@@ -4719,12 +4776,13 @@ static void plan_endpoint() {
     // The same predicate the controller uses: a plan invalidated by a mode
     // change (Cold, drying block), a rebound sensor, new settings or an
     // external pump change is never shown as valid (Codex P2, PR #63).
-    const auto inputs=build_arbiter_input(current_utc,selected_room_sample(current_utc));
+    build_arbiter_input_into(scratch->input,current_utc,selected_room_sample(current_utc));
+    const auto& inputs=scratch->input;
     const MpcFallback validity=plan_validity(inputs);
     web.setContentLength(CONTENT_LENGTH_UNKNOWN);
     web.sendHeader("Cache-Control","no-store");
     web.send(200,"application/json; charset=utf-8","");
-    char buf[256];
+    auto& buf=scratch->buf;
     // Only the CURRENT slot's plan from a calibrated model is ever shown:
     // a plan from an earlier slot is stale and never displayed as valid.
     const bool ok=rows_mem && record.has_plan && record.status==MpcStatus::Ok &&
@@ -4778,6 +4836,7 @@ static void mpc_endpoint() {
         ArbiterInput input{};
         CalibrationReport calibration{};
         MpcPlanRecord record{};
+        AuthorityTelemetry authority{};
         BaseloadEstimate baseline{};
         ShellyTelemetry meter{};
         CN105Telemetry pump{};
@@ -4799,7 +4858,7 @@ static void mpc_endpoint() {
         return;
     }
     new(scratch.get()) MpcWebScratch{};
-    new(&scratch->input) ArbiterInput(build_arbiter_input(now,selected_room_sample(now)));
+    build_arbiter_input_into(scratch->input,now,selected_room_sample(now));
     const ArbiterInput& arb_in=scratch->input;
     const ArbiterOutput arb=arbitrate(arb_in);
     const MpcFallback validity=plan_validity(arb_in);
@@ -4826,7 +4885,8 @@ static void mpc_endpoint() {
                    failures=mpc_solver_failures,infeasible=mpc_infeasible_solves,saves=identifier_nvs_saves,
                    save_failures=identifier_nvs_failures,save_skips=identifier_nvs_skipped;
     const bool restored=identifier_restored;
-    const auto authority_info=authority_snapshot;
+    scratch->authority=authority_snapshot;
+    const auto& authority_info=scratch->authority;
     const uint32_t file_saves=identifier_file_saves,file_failures=identifier_file_failures;
     const int64_t last_saved_sample=identifier_last_saved_sample_utc;
     const int reset_state=identifier_reset_state.load();
