@@ -13,6 +13,7 @@
 //                           slot, only the first decision executed.
 // Nothing here is a device test or a field result.
 #include "cottage/building_identification.hpp"
+#include "cottage/model_authority.hpp"
 #include "cottage/finnish_tariff.hpp"
 #include "cottage/forecast_bridge.hpp"
 #include "cottage/mpc_arbiter.hpp"
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -83,6 +85,7 @@ struct Scenario {
     // Identifier prior: a deliberately wrong capacity/lift guess.
     bool wrong_prior=false;
     bool meter_pump_only=false;
+    bool fixed_model_authority=false;
 };
 
 inline enevina::Tariff tariff_for(int64_t utc,double spot) {
@@ -123,6 +126,7 @@ struct Metrics {
     unsigned violation_slots=0, starts=0;
     double equalized_cost=0;         // cost + energy to return to the initial state
     unsigned mpc_active=0, mpc_attempts=0, solver_failures=0;
+    unsigned mpc_heat=0,mpc_off=0,authority_generation=0;
     unsigned learned_range_limited_plans=0, invalid_learned_range_plans=0;
     unsigned calibrated_at_slot=0;   // 0 = calibrated before evaluation
     bool calibrated_at_end=false;
@@ -172,6 +176,13 @@ public:
         m.controller=kind==Kind::Thermostat?"thermostat":kind==Kind::Price?
             "lite_price":"calibrated_mpc";
         BuildingIdentifier id;
+        std::unique_ptr<ModelAuthority> authority;
+        if(s_.fixed_model_authority) {
+            authority=std::make_unique<ModelAuthority>();
+            if(s_.meter_pump_only)id.select_electric_meter(1);
+        }
+        CalibrationReport authority_scratch{};
+        std::vector<uint8_t> authority_checkpoint(authority?ModelAuthority::blob_capacity:0);
         if(s_.wrong_prior) id.set_prior(4*16.67,3*26.0,50.0);
         Parameters plant=s_.plant;
         State st{s_.initial_c,false,120};
@@ -210,7 +221,7 @@ public:
                 BootstrapInput ti=bi;ti.prices_contiguous_and_fresh=false;
                 proposal=bootstrap_price_decision(ti);
             } else if(kind==Kind::Mpc && eval) {
-                proposal=mpc_proposal(id,i,now,t_meas,sensor_ok,weather_ok,prices_ok,
+                proposal=mpc_proposal(authority?authority->active():&id,i,now,t_meas,sensor_ok,weather_ok,prices_ok,
                                       st,since_change,boot,m);
             }
             if(!sensor_ok && kind!=Kind::Mpc) {
@@ -257,7 +268,16 @@ public:
                 o.electric_valid=true;
                 o.electric_kwh=std::max(0.0,step.electric_kwh*(1.0+0.02*meter_noise.normal()));
                 o.meter_pump_only=s_.meter_pump_only;
+                if(authority)authority->observe(o);
                 id.add(o);
+                if(authority) {
+                    authority->consider(id,now+900,authority_scratch,s_.meter_pump_only);
+                    authority->advance(now+900,s_.meter_pump_only,authority_scratch,[&](const ModelAuthority& model) {
+                        size_t n=0;
+                        return model.save(42,authority_checkpoint.data(),authority_checkpoint.size(),n);
+                    });
+                    m.authority_generation=authority->generation();
+                }
                 if(eval && !calibrated_logged && id.calibrated(now+900)) {
                     calibrated_logged=true;m.calibrated_at_slot=static_cast<unsigned>(i-s_.learn_slots+1);
                 }
@@ -295,7 +315,7 @@ public:
     }
 
 private:
-    BootstrapDecision mpc_proposal(const BuildingIdentifier& id,size_t i,int64_t now,
+    BootstrapDecision mpc_proposal(const BuildingIdentifier* id,size_t i,int64_t now,
         double t_meas,bool sensor_ok,bool weather_ok,bool prices_ok,const State& st,
         uint32_t since_change,const BootstrapDecision& boot,Metrics& m) {
         // Price cache as the firmware sees it: known slots, possibly missing.
@@ -323,7 +343,7 @@ private:
                 prices.size(),weather.data(),weather.size(),sim_pricer,nullptr,192,
                 mpc_min_horizon_slots);
         PlannerInput pi{};pi.pump_limits={16,26,0.5,true,true};
-        pi.now_utc=now;pi.identifier=&id;pi.meter_pump_only=s_.meter_pump_only;
+        pi.now_utc=now;pi.identifier=id;pi.meter_pump_only=s_.meter_pump_only;
         pi.currency_scale=1.0;
         pi.heating_allowed=true;pi.target_valid=true;pi.target_c=s_.target_c;
         pi.temperature_fresh=sensor_ok;pi.indoor_c=t_meas;
@@ -332,7 +352,7 @@ private:
         pi.minutes_in_mode=since_change;
         pi.horizon=(prices.empty()||weather.size()<2)?nullptr:&hz;
         pi.controls.runtime_budget_ms=60000;
-        const auto rep=id.report(now);
+        const auto rep=id?id->report(now):CalibrationReport{};
         const auto qualification=qualify_horizon(rep,now);
         const bool calibrated=qualification.slots>=mpc_min_horizon_slots;
         PlannerOutput po{};
@@ -367,8 +387,9 @@ private:
         const ArbiterOutput out=arbitrate(ai);
         if(out.source==ProposalSource::Mpc) {
             m.mpc_active++;
+            if(po.record.first_heat)++m.mpc_heat;else ++m.mpc_off;
             if(hz.limit==HorizonLimit::LearnedOutdoorRange)++m.learned_range_limited_plans;
-            const auto estimate=id.report(now).model;
+            const auto estimate=rep.model;
             for(size_t k=0;k<po.record.count;++k) {
                 const double to=hz.bridge.periods[k].outdoor_c;
                 if(!std::isfinite(to) || to<estimate.outdoor_min_c-CalibrationLimits::outdoor_margin_c ||

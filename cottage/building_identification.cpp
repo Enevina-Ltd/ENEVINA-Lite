@@ -185,7 +185,69 @@ void BuildingIdentifier::reset() {
     new(this) BuildingIdentifier(variable);
 }
 
+bool BuildingIdentifier::freeze_from(const BuildingIdentifier& source) {
+    if(&source==this || source.frozen() || source.last_sample_utc_<=0 ||
+       source.samples_<CalibrationLimits::min_samples ||
+       source.heating_<CalibrationLimits::min_heating || source.off_<CalibrationLimits::min_off ||
+       source.starts_<CalibrationLimits::min_starts || source.stops_<CalibrationLimits::min_stops) return false;
+    *this=source;
+    // A small excursion of an uncertain fitted heating response can be
+    // projected onto the existing physical domain without modifying the
+    // adaptive fit. Never turn a severely inconsistent model into a
+    // qualified one: the projection must be within 2 standard deviations
+    // of the fitted heating response at BOTH ends, and must subsequently
+    // pass independent observations. No constraint is relaxed.
+    const double a=thermal_.theta[0],om=1.0-a;
+    if(!(a>0 && a<1)) {reset();return false;}
+    const double endpoints[2]={outdoor_min_,outdoor_max_};
+    for(double to:endpoints) {
+        const double g=(thermal_.theta[1]+thermal_.theta[2]*to)/om;
+        const double v=thermal_.residual_var*(thermal_.p[1][1]+2*to*thermal_.p[1][2]+to*to*thermal_.p[2][2]);
+        const double excess=std::max(0.,g-CalibrationLimits::max_lift_k);
+        if(!id_finite(g) || g<CalibrationLimits::min_lift_k || !id_finite(v) || (excess>0 && (v<=0 || excess*om>2*std::sqrt(v)))) {
+            reset();return false;
+        }
+    }
+    for(unsigned pass=0;pass<16;++pass)for(double to:endpoints) {
+        const double h=thermal_.theta[1]+thermal_.theta[2]*to;
+        const double target=std::min(h,(CalibrationLimits::max_lift_k-1e-6)*om);
+        const double v1=thermal_.p[1][1]+to*thermal_.p[1][2];
+        const double v2=thermal_.p[2][1]+to*thermal_.p[2][2],v=v1+to*v2;
+        if(h!=target) {
+            if(!(v>0) || !id_finite(v)) {reset();return false;}
+            thermal_.theta[1]+=(target-h)*v1/v;
+            thermal_.theta[2]+=(target-h)*v2/v;
+        }
+    }
+    for(double to:endpoints) {
+        const double change=thermal_.theta[1]+thermal_.theta[2]*to-
+            (source.thermal_.theta[1]+source.thermal_.theta[2]*to);
+        const double v=source.thermal_.residual_var*(source.thermal_.p[1][1]+
+            2*to*source.thermal_.p[1][2]+to*to*source.thermal_.p[2][2]);
+        if(!id_finite(change) || !id_finite(v) ||
+           std::fabs(change)>2*std::sqrt(std::max(0.,v))+1e-10) {reset();return false;}
+    }
+    if(!estimate().plausible) {reset();return false;}
+    frozen_since_=source.last_sample_utc_+900;
+    frozen_electric_utc_=0;frozen_electric_count_=frozen_electric_heat_=0;
+    frozen_electric_sq_=frozen_electric_err_sq_=0;
+    ring_count_=ring_head_=window_count_=windows_aborted_=0;
+    window_active_=false;was_calibrated_=false;
+    clear_horizons();
+    clear_short_trace();
+    trend_count_=trend_head_=0;
+    refresh_state();
+    if(!learning_ok_) {reset();return false;}
+    return true;
+}
+
+bool BuildingIdentifier::same_baseload(double watts) const {
+    return !electric_incremental_ || (baseload_reference_w_>=0 && id_finite(watts) &&
+        std::fabs(watts-baseload_reference_w_)<=std::max(25.0,0.15*baseload_reference_w_));
+}
+
 void BuildingIdentifier::select_electric_meter(uint32_t identity,bool incremental) {
+    if(frozen())return; // authority invalidates a changed binding; never refit it
     incremental=identity!=0 && incremental;
     if(identity==electric_meter_identity_ && incremental==electric_incremental_)return;
     electric_meter_identity_=identity;
@@ -196,6 +258,7 @@ void BuildingIdentifier::select_electric_meter(uint32_t identity,bool incrementa
     revision_++;
 }
 bool BuildingIdentifier::note_baseload_regime(double watts) {
+    if(frozen())return false;
     if(!electric_incremental_ || !id_finite(watts) || watts<0 || watts>20000)return false;
     if(baseload_reference_w_>=0 &&
        std::fabs(watts-baseload_reference_w_)<=std::max(25.0,0.15*baseload_reference_w_))
@@ -218,6 +281,7 @@ bool BuildingIdentifier::note_baseload_regime(double watts) {
 }
 
 void BuildingIdentifier::set_prior(double tau_h,double lift_k,double weight) {
+    if(frozen())return;
     if(!id_finite(tau_h) || tau_h<=0.5 || !id_finite(lift_k) || !id_finite(weight) || weight<=0)
         return;
     const double a=std::exp(-slot_hours/tau_h);
@@ -383,18 +447,18 @@ bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTra
                 uint32_t(r.reason==static_cast<uint32_t>(LearningObservation::Accepted));
     };
     if(!same_binding(records[end-1]) || records[end-1].slot_utc!=last_sample_utc_ ||
-       records[end-1].revision_after!=revision_)return false;
+       (!frozen() && records[end-1].revision_after!=revision_))return false;
     size_t begin=end-1;
     while(begin>0) {
         const auto& p=records[begin-1];const auto& n=records[begin];
-        if(!same_binding(p) || p.slot_utc+900<earliest ||
+        if(!same_binding(p) || (frozen() && p.slot_utc<frozen_since_) || p.slot_utc+900<earliest ||
            p.slot_utc>=n.slot_utc || p.revision_after!=n.revision_before)break;
         --begin;
     }
-    if(records[begin].slot_utc+900<earliest)return false;
+    if(records[begin].slot_utc+900<earliest || (frozen() && records[begin].slot_utc<frozen_since_))return false;
     const auto replay=[&](size_t i,unsigned length,HorizonSample& sample) {
         if(i+length>end)return false;
-        const double* t=records[i].thermal_before;
+        const double* t=frozen()?thermal_.theta:records[i].thermal_before;
         for(size_t j=0;j<thermal_n;++j)if(!id_finite(t[j]))return false;
         if(t[0]<=0 || t[0]>=1)return false;
         double pred=records[i].indoor_start_c,timing=0;
@@ -416,6 +480,9 @@ bool BuildingIdentifier::refresh_short_trace(uint32_t identity,const LearningTra
             const bool single=f>0 && f<1;
             const bool transition=multi || single;
             const bool contains_heat=o.heat_requested || transition;
+            if(frozen() && (o.slot_utc<frozen_since_ ||
+               o.outdoor_c<outdoor_min_-CalibrationLimits::outdoor_margin_c ||
+               o.outdoor_c>outdoor_max_+CalibrationLimits::outdoor_margin_c))return false;
             if(o.indoor_start_c<=-10 || o.indoor_start_c>=40 ||
                o.indoor_end_c<=-10 || o.indoor_end_c>=40 ||
                std::fabs(o.indoor_end_c-o.indoor_start_c)>=3 ||
@@ -664,7 +731,8 @@ void BuildingIdentifier::validation_step(const SlotObservation& o,unsigned start
 
 bool BuildingIdentifier::add(const SlotObservation& o) {
     if(o.slot_utc<=0 || o.slot_utc%900!=0 ||
-       (last_sample_utc_>0 && o.slot_utc<=last_sample_utc_))
+       (last_sample_utc_>0 && o.slot_utc<=last_sample_utc_) ||
+       (frozen() && o.slot_utc<=prev_slot_utc_))
         return false; // duplicate, replay or clock step backwards
     const bool contiguous=prev_slot_utc_>0 && prev_slot_utc_==o.slot_utc-900 &&
         prev_heat_>=0;
@@ -708,7 +776,10 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
     const bool timing_ok=id_finite(o.request_timing_uncertainty_fraction) &&
         o.request_timing_uncertainty_fraction>=0 && o.request_timing_uncertainty_fraction<=1;
     const bool slot_ok=timing_ok && !o.defrost_observed && valid_fraction && o.heat_valid && room_ok && outdoor_ok && domain_ok;
-    const bool thermal_ok=initial_known && slot_ok && transition_contiguous;
+    const bool frozen_domain=!frozen() ||
+        (o.slot_utc>=frozen_since_ && o.outdoor_c>=outdoor_min_-CalibrationLimits::outdoor_margin_c &&
+         o.outdoor_c<=outdoor_max_+CalibrationLimits::outdoor_margin_c);
+    const bool thermal_ok=initial_known && slot_ok && transition_contiguous && frozen_domain;
     if(o.defrost_observed)++defrost_skipped_this_boot_;
     last_observation_=o.defrost_observed?LearningObservation::DefrostObserved:
         !room_ok?LearningObservation::RoomInvalid:
@@ -719,14 +790,15 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
         !initial_known?LearningObservation::NeedPrevious:
         !transition_contiguous?LearningObservation::InvalidTransition:
         LearningObservation::NumericalReject;
-    last_sample_utc_=o.slot_utc;
+    // A rejected input is not proof of fresh monitoring for a fixed model.
+    if(!frozen() || thermal_ok)last_sample_utc_=o.slot_utc;
     prev_slot_utc_=o.slot_utc;
     // A start/stop is only ever inferred between two ACCEPTED slots: a slot
     // the model rejected (HEAT above 16 C, missing indoor/outdoor/pump data,
     // implausible step) breaks the chain, so the next slot is never counted
     // as the stop/start of a heating run the model did not observe
     // (Codex P2, PR #63). Learning resumes with the next accepted pair.
-    prev_heat_=slot_ok?(heat?1:0):-1;
+    prev_heat_=(slot_ok && frozen_domain)?(heat?1:0):-1;
     bool updated=false;
     if(thermal_ok) {
         const double to=o.outdoor_c,u=requested_heat_fraction(o,o.indoor_start_c);
@@ -740,9 +812,11 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
             window_pred_:nan;
         const double timing=std::fabs(thermal_.theta[1]+thermal_.theta[2]*to)*
             o.request_timing_uncertainty_fraction;
-        updated=rls_update(thermal_,phi,y,thermal_lambda,true,timing*timing);
+        updated=frozen() || rls_update(thermal_,phi,y,thermal_lambda,true,timing*timing);
         push_trend(o.slot_utc+900,o.indoor_end_c,one_step,learning_ok_?open_loop:nan);
-        if(updated) {
+        if(updated && frozen()) {
+            last_observation_=LearningObservation::Accepted;
+        } else if(updated) {
             samples_++;
             last_observation_=LearningObservation::Accepted;
             if(u>0.05) heating_++;
@@ -778,13 +852,26 @@ bool BuildingIdentifier::add(const SlotObservation& o) {
         const double to=o.outdoor_c,u=requested_heat_fraction(o,o.indoor_start_c);
         const double phi[electric_n]={u,u*to,starts*heat_demand(o,o.indoor_start_c),1.0};
         const double y=o.electric_kwh/slot_hours;
-        if(electric_.updates>=48) {
-            const double e=y-rls_dot(electric_,phi);
-            elec_err_sq_+=e*e;elec_sq_+=y*y;
+        if(frozen()) {
+            if(thermal_ok) {
+                const double err=y-rls_dot(electric_,phi);
+                // Independent exponentially weighted metered residuals.
+                // Keep the learned coefficients and training counts fixed.
+                frozen_electric_sq_=0.98*frozen_electric_sq_+y*y;
+                frozen_electric_err_sq_=0.98*frozen_electric_err_sq_+err*err;
+                ++frozen_electric_count_;
+                if(u>0.05)++frozen_electric_heat_;
+                frozen_electric_utc_=o.slot_utc;
+            }
+        } else {
+            if(electric_.updates>=48) {
+                const double e=y-rls_dot(electric_,phi);
+                elec_err_sq_+=e*e;elec_sq_+=y*y;
+            }
+            const double timing=std::fabs(electric_.theta[0]+electric_.theta[1]*to)*
+                o.request_timing_uncertainty_fraction;
+            if(rls_update(electric_,phi,y,electric_lambda,true,timing*timing) && u>0.05) elec_on_++;
         }
-        const double timing=std::fabs(electric_.theta[0]+electric_.theta[1]*to)*
-            o.request_timing_uncertainty_fraction;
-        if(rls_update(electric_,phi,y,electric_lambda,true,timing*timing) && u>0.05) elec_on_++;
     }
     ++observation_counts_this_boot_[static_cast<size_t>(last_observation_)];
     refresh_state();
@@ -851,6 +938,12 @@ ModelEstimate BuildingIdentifier::estimate() const {
         m.electric_trusted=electric_.updates>=96 && elec_on_>=32 &&
             m.electric_rel_error<=0.25 && std::min(plo,phi)>0.05 && std::max(plo,phi)<10.0 &&
             (!electric_incremental_ || std::fabs(e[3])<=0.04);
+        if(frozen()) {
+            const double err=frozen_electric_sq_>0?std::sqrt(frozen_electric_err_sq_/frozen_electric_sq_):1.;
+            m.electric_trusted=m.electric_trusted && frozen_electric_count_>=12 &&
+                frozen_electric_heat_>=4 && id_finite(err) && err<=0.25;
+            m.electric_rel_error=err;
+        }
     }
     if(m.electric_trusted && m.plausible && !electric_incremental_) {
         // COP >= 1 => Q(To) >= P(To) => UA >= P(To)/G(To) for every To.
@@ -941,6 +1034,11 @@ void BuildingIdentifier::report_into(CalibrationReport& r,int64_t now_utc) const
     r.defrost_skipped_this_boot=defrost_skipped_this_boot_;
     r.observation_counts_this_boot=observation_counts_this_boot_;
     r.model=estimate();
+    if(frozen() && (frozen_electric_utc_<=0 || now_utc<frozen_electric_utc_ ||
+                    now_utc-frozen_electric_utc_>2*3600)) {
+        r.model.electric_trusted=false;r.model.absolute_bounds=false;
+        r.model.ua_lower_kw_per_c=r.model.capacity_lower_kwh_per_c=0;
+    }
     if(short_trace_revision_==revision_ && short_trace_sample_utc_==last_sample_utc_ &&
        last_sample_utc_>0 && now_utc>=last_sample_utc_ && now_utc-last_sample_utc_<=2*3600)
         r.stable_off=stable_off_;
@@ -1433,6 +1531,68 @@ bool BuildingIdentifier::load_validation(uint32_t identity,uint64_t model_finger
             if(previous!=e.last_end_utc)return false;
         }
     }
+    return true;
+}
+
+namespace {
+struct FrozenHeader {
+    uint32_t magic=0x454E4631u,version=1,identity=0,model_bytes=0,validation_bytes=0,reserved=0;
+    int64_t since=0,electric_utc=0;
+    uint32_t electric_count=0,electric_heat=0;
+    double electric_sq=0,electric_err_sq=0;
+};
+}
+bool BuildingIdentifier::save_frozen(uint32_t identity,uint8_t* out,size_t cap,size_t& used) const {
+    used=0;
+    if(!frozen() || !identity || !out || cap<sizeof(FrozenHeader)+blob_capacity+validation_blob_capacity+4)return false;
+    FrozenHeader h{};h.identity=identity;h.since=frozen_since_;
+    h.electric_utc=frozen_electric_utc_;h.electric_count=frozen_electric_count_;
+    h.electric_heat=frozen_electric_heat_;h.electric_sq=frozen_electric_sq_;
+    h.electric_err_sq=frozen_electric_err_sq_;
+    size_t model=0,validation=0;
+    auto* body=out+sizeof(h);
+    if(!save(identity,body,cap-sizeof(h)-4,model) ||
+       !save_validation(identity,checkpoint_fingerprint(body,model),body+model,
+                        cap-sizeof(h)-model-4,validation))return false;
+    h.model_bytes=model;h.validation_bytes=validation;
+    std::memcpy(out,&h,sizeof(h));
+    size_t n=sizeof(h)+model+validation;
+    const auto crc=id_crc32(out,n);
+    std::memcpy(out+n,&crc,4);used=n+4;
+    return true;
+}
+bool BuildingIdentifier::load_frozen(uint32_t identity,const uint8_t* in,size_t size) {
+    if(!in || !identity || size<sizeof(FrozenHeader)+4 || size>frozen_blob_capacity)return false;
+    FrozenHeader h{};std::memcpy(&h,in,sizeof(h));
+    uint32_t crc=0;std::memcpy(&crc,in+size-4,4);
+    if(h.magic!=0x454E4631u || h.version!=1 || h.identity!=identity || h.reserved ||
+       h.since<=0 || h.since%900 || h.electric_heat>h.electric_count ||
+       h.electric_utc<0 || (h.electric_count && (h.electric_utc<h.since || h.electric_utc%900)) ||
+       (!h.electric_count && h.electric_utc) ||
+       !id_finite(h.electric_sq) || !id_finite(h.electric_err_sq) ||
+       h.electric_sq<0 || h.electric_err_sq<0 || h.model_bytes>blob_capacity || h.validation_bytes>validation_blob_capacity ||
+       sizeof(h)+size_t(h.model_bytes)+size_t(h.validation_bytes)+4!=size || crc!=id_crc32(in,size-4))return false;
+    const auto* body=in+sizeof(h);
+    if(!load(identity,body,h.model_bytes))return false;
+    if(!learning_ok_ || !estimate().plausible || last_sample_utc_+900<h.since || h.electric_utc>last_sample_utc_ ||
+       !load_validation(identity,checkpoint_fingerprint(body,h.model_bytes),body+h.model_bytes,h.validation_bytes)) {
+        reset();return false;
+    }
+    // Never let an earlier adaptive validation masquerade as fixed-model evidence.
+    for(size_t i=0;i<horizons_.size();++i) {
+        const auto& lane=horizons_[i];
+        for(unsigned j=0;j<lane.count;++j) {
+            if(lane.recent[j].end_utc<h.since+900LL*validation_horizon_slots[i]) {
+                reset();return false;
+            }
+        }
+    }
+    for(unsigned j=0;j<ring_count_;++j)
+        if(ring_[j].end_utc<h.since+900LL*static_cast<int64_t>(window_slots)) {reset();return false;}
+    frozen_since_=h.since;frozen_electric_utc_=h.electric_utc;
+    frozen_electric_count_=h.electric_count;frozen_electric_heat_=h.electric_heat;
+    frozen_electric_sq_=h.electric_sq;frozen_electric_err_sq_=h.electric_err_sq;
+    clear_short_trace();
     return true;
 }
 
