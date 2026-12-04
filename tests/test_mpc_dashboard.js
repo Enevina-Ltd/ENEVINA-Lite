@@ -80,6 +80,22 @@ const active={...learning,state:'ACTIVE',fallback:'NONE',source:'MPC',armed:true
   assert.ok(text.includes('voi sisältää muuta kulutusta'));
   assert.ok(!text.includes('kWh ·'));
   assert.ok(!text.includes('lähdetodennettu'));      // field absent -> no claim
+  for(const language of ['fi','en']) {
+    const candidate={...learning,calibration:{...learning.calibration,
+      authority:{champion:false,challenger:true,generation:0,learner_samples:684,
+        challenger_validated_slots:0,energy_required:true},
+      challenger_evidence:{thermal:'THERMAL_REGIMES',electric:'ELECTRIC_HEATING',
+        samples15:48,heat15:2,off15:48,samples60:17,heat60:2,off60:17,
+        electric_samples:65,electric_heat:2,electric_relative_error:.12}}};
+    r=await run(candidate,language);
+    assert.ok(r.card.textContent.includes(language==='fi'?'Tarvitaan lämmitys- ja jäähtymisjaksoja':'More heating/cooling evidence needed'));
+    assert.ok(r.card.textContent.includes('HEAT/OFF 2/17 (4/4)'));
+    assert.ok(r.card.textContent.includes(language==='fi'?'Tarvitaan mitattuja lämmitysjaksoja':'More metered heating needed'));
+    assert.ok(r.card.textContent.includes('HEAT 2/4'));
+    candidate.calibration.authority.energy_required=false;
+    r=await run(candidate,language);
+    assert.ok(r.card.textContent.includes(language==='fi'?'Ei hyväksyntävaatimus':'Not required'));
+  }
   r=await run({...learning,pump_source_verified:false},'en');
   assert.ok(r.card.textContent.includes('A fresh pump reading is unavailable.'));
   r=await run({...learning,pump_source_verified:true},'en');

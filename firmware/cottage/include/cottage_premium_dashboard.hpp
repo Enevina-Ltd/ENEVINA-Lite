@@ -5552,6 +5552,25 @@ function render(){
       LEARNING_BLOCK[lang()][a.learner_block]||a.learner_block||''));
     ag.append(box(en?'Candidate validation':'Ehdokkaan validointi',a.challenger?f((a.challenger_validated_slots??0)/4,1)+' '+t('h'):'—',
       a.previous?(en?'Previous model retained':'Edellinen malli säilytetty'):null));
+    const q=cal.challenger_evidence;
+    if(a.challenger&&q){
+      const reason={MISSING:en?'Missing':'Puuttuu',READY:en?'Ready':'Valmis',STALE:en?'Stale':'Vanhentunut',
+        THERMAL_SAMPLES:en?'More thermal windows needed':'Tarvitaan lisää lämpötilajaksoja',
+        THERMAL_REGIMES:en?'More heating/cooling evidence needed':'Tarvitaan lämmitys- ja jäähtymisjaksoja',
+        THERMAL_ERROR:en?'Thermal prediction error':'Lämpöennusteen virhe',
+        PHYSICAL:en?'Physical model rejected':'Fysikaalinen malli hylätty',
+        ELECTRIC_SAMPLES:en?'More meter observations needed':'Tarvitaan lisää kulutusmittauksia',
+        ELECTRIC_HEATING:en?'More metered heating needed':'Tarvitaan mitattuja lämmitysjaksoja',
+        ELECTRIC_STALE:en?'Meter evidence stale':'Kulutusnäyttö vanhentunut',
+        ELECTRIC_ERROR:en?'Energy prediction error':'Kulutusennusteen virhe',
+        ELECTRIC_FIT:en?'Energy model rejected':'Kulutusmalli hylätty',
+        FULL_WINDOW_ERROR:en?'Long-window prediction failed':'Pitkän ennustejakson virhe'};
+      ag.append(box(en?'Candidate thermal evidence':'Ehdokkaan lämpönäyttö',reason[q.thermal]||q.thermal,
+        '15 min '+q.samples15+'/12 · 60 min '+q.samples60+'/12 · HEAT/OFF '+q.heat60+'/'+q.off60+' (4/4)'));
+      ag.append(box(en?'Candidate energy evidence':'Ehdokkaan kulutusnäyttö',a.energy_required===false?(en?'Not required':'Ei hyväksyntävaatimus'):(reason[q.electric]||q.electric),
+        (en?'Metered ':'Mitattu ')+q.electric_samples+'/12 · HEAT '+q.electric_heat+'/4'+
+        (num(q.electric_relative_error)!==null?' · '+f(100*q.electric_relative_error,1)+' %':'')));
+    }
     c.append(ag);
   }
   const progress=node('div','mpc-grid');

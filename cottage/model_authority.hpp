@@ -29,6 +29,97 @@ private:
     bool pending_=true;
 };
 
+// Evidence insufficiency is not a failed predictive test. These reasons
+// describe the existing promotion gates, never grant additional authority.
+enum class AuthorityEvidence : uint8_t {
+    Missing, Ready, Stale, ThermalSamples, ThermalRegimes, ThermalError,
+    Physical, ElectricSamples, ElectricHeating, ElectricStale, ElectricError,
+    ElectricFit, FullWindowError
+};
+inline const char* authority_evidence_name(AuthorityEvidence e) {
+    switch(e) {
+    case AuthorityEvidence::Missing:return "MISSING";
+    case AuthorityEvidence::Ready:return "READY";
+    case AuthorityEvidence::Stale:return "STALE";
+    case AuthorityEvidence::ThermalSamples:return "THERMAL_SAMPLES";
+    case AuthorityEvidence::ThermalRegimes:return "THERMAL_REGIMES";
+    case AuthorityEvidence::ThermalError:return "THERMAL_ERROR";
+    case AuthorityEvidence::Physical:return "PHYSICAL";
+    case AuthorityEvidence::ElectricSamples:return "ELECTRIC_SAMPLES";
+    case AuthorityEvidence::ElectricHeating:return "ELECTRIC_HEATING";
+    case AuthorityEvidence::ElectricStale:return "ELECTRIC_STALE";
+    case AuthorityEvidence::ElectricError:return "ELECTRIC_ERROR";
+    case AuthorityEvidence::ElectricFit:return "ELECTRIC_FIT";
+    case AuthorityEvidence::FullWindowError:return "FULL_WINDOW_ERROR";
+    }
+    return "UNKNOWN";
+}
+inline AuthorityEvidence authority_thermal_evidence(const CalibrationReport& r,int64_t now) {
+    if(!r.model.plausible || r.state==CalibrationState::Learning ||
+       r.state==CalibrationState::NoData)return AuthorityEvidence::Physical;
+    if(r.last_sample_utc<=0 || now<r.last_sample_utc || now-r.last_sample_utc>7200)
+        return AuthorityEvidence::Stale;
+    if(r.block==CalibrationBlock::RecentValidationFailed ||
+       r.block==CalibrationBlock::ValidationErrorHigh ||
+       r.block==CalibrationBlock::ValidationBiasHigh)return AuthorityEvidence::FullWindowError;
+    // Examine both short lanes before returning an insufficiency. A fresh,
+    // sufficiently sampled hour can disprove a model even when the 15 min
+    // lane lacks heating coverage (or is itself incomplete). A stale or
+    // undersampled lane is never evidence of a predictive failure.
+    AuthorityEvidence pending=r.block==CalibrationBlock::ValidationStale?
+        AuthorityEvidence::Stale:AuthorityEvidence::Ready;
+    const auto remember=[&](AuthorityEvidence reason) {
+        if(pending==AuthorityEvidence::Ready)pending=reason;
+    };
+    for(unsigned i=0;i<2;++i) {
+        const auto& h=r.horizons[i];
+        const unsigned slots=validation_horizon_slots[i],needed=horizon_windows_needed(slots);
+        if(h.slots!=slots || h.completed<needed || h.recent.count<needed) {
+            remember(AuthorityEvidence::ThermalSamples);
+            continue;
+        }
+        if(h.last_end_utc<=0 || now<h.last_end_utc ||
+           now-h.last_end_utc>(slots==1?7200:21600)) {
+            remember(AuthorityEvidence::Stale);
+            continue;
+        }
+        if(!identification_detail::horizon_error_ok(h.recent))return AuthorityEvidence::ThermalError;
+        const auto& guard=r.short_trace[i];
+        if(guard.selected) {
+            if((guard.all_replay.count && !identification_detail::horizon_error_ok(guard.all_replay)) ||
+               (guard.fresh_replay.count && !identification_detail::horizon_error_ok(guard.fresh_replay)) ||
+               (guard.primary.count && !identification_detail::horizon_error_ok(guard.primary)))
+                return AuthorityEvidence::ThermalError;
+            if(!guard.all_replay.count || !guard.fresh_replay.count)
+                remember(AuthorityEvidence::ThermalSamples);
+        }
+        if(h.heating.count+h.mixed.count<4 || h.cooling.count+h.mixed.count<4)
+            remember(AuthorityEvidence::ThermalRegimes);
+    }
+    if(pending!=AuthorityEvidence::Ready)return pending;
+    return qualify_horizon(r,now).slots>=4?AuthorityEvidence::Ready:AuthorityEvidence::ThermalError;
+}
+inline AuthorityEvidence authority_electric_evidence(const BuildingIdentifier& lane,
+                                                     const CalibrationReport& r,int64_t now) {
+    if(lane.frozen_electric_count()<12)return AuthorityEvidence::ElectricSamples;
+    if(lane.frozen_electric_heat()<4)return AuthorityEvidence::ElectricHeating;
+    const auto utc=lane.frozen_electric_utc();
+    if(utc<=0 || now<utc || now-utc>7200)return AuthorityEvidence::ElectricStale;
+    const double err=lane.frozen_electric_relative_error();
+    if(!std::isfinite(err) || err>0.25)return AuthorityEvidence::ElectricError;
+    return r.model.electric_trusted?AuthorityEvidence::Ready:AuthorityEvidence::ElectricFit;
+}
+inline bool authority_failed(AuthorityEvidence e) {
+    return e==AuthorityEvidence::ThermalError || e==AuthorityEvidence::Physical ||
+        e==AuthorityEvidence::FullWindowError || e==AuthorityEvidence::ElectricError ||
+        e==AuthorityEvidence::ElectricFit;
+}
+inline bool authority_qualified(const BuildingIdentifier& lane,const CalibrationReport& r,
+                                int64_t now,bool need_energy) {
+    return authority_thermal_evidence(r,now)==AuthorityEvidence::Ready &&
+        (!need_energy || authority_electric_evidence(lane,r,now)==AuthorityEvidence::Ready);
+}
+
 // Owner-task only. The adaptive learner is deliberately not an authority.
 // Each lane contains one immutable vector and only its own post-freeze
 // validation. The role indices rotate; no multi-KiB swap on the task stack.
@@ -88,23 +179,50 @@ public:
     void clear_replay() {
         for(unsigned i=0;i<3;++i)if(present_[i])lanes_[role_[i]].clear_short_trace();
     }
-    // A frozen candidate starts prospectively, never backdates its evidence.
-    // Retry an unqualified challenger after 48 h; keep a qualified one for
-    // paired comparison for up to 14 days. The source continues to learn.
+    // Replace only after a failed, sufficiently observed test, or a fresh
+    // challenger is useful to compare against a healthy champion. Sparse
+    // measurements and stale input do not spend a candidate's lifetime.
+    // Stage a replacement outside the three role lanes: a failed freeze
+    // must not erase the existing candidate or its accumulated evidence.
     void consider(const BuildingIdentifier& learner,int64_t now,CalibrationReport& scratch,bool need_energy=false) {
         if(present_[1]) {
             const auto& c=lanes_[role_[1]];
+            if(learner.revision()==c.revision())return;
             c.report_into(scratch,now);
-            const auto age=now-c.frozen_since();
-            if(age<48*3600 || (age<14*86400 && qualify_horizon(scratch,now).slots>=4))return;
+            const auto thermal=authority_thermal_evidence(scratch,now);
+            const auto electric=need_energy?authority_electric_evidence(c,scratch,now):AuthorityEvidence::Ready;
+            const bool failed=authority_failed(thermal) || authority_failed(electric);
+            // A qualified candidate must first be offered promotion. If a
+            // healthy champion remains superior, periodically refresh the
+            // challenger, not the current control authority.
+            const auto candidate_leads=qualify_horizon(scratch,now).slots;
+            const double candidate_hour=scratch.horizons[1].recent.rms_c;
+            bool comparison_complete=false;
+            if(thermal==AuthorityEvidence::Ready && electric==AuthorityEvidence::Ready &&
+               present_[0] && pair_count_>=48 && paired_coverage() &&
+               now-c.frozen_since()>=48*3600) {
+                const auto& active=lanes_[role_[0]];
+                active.report_into(scratch,now);
+                // Keep a candidate eligible for promotion if the current
+                // model is not qualified or a promotion save must be retried.
+                comparison_complete=authority_qualified(active,scratch,now,need_energy) &&
+                    !(candidate_leads>=qualify_horizon(scratch,now).slots &&
+                      candidate_hour<=scratch.horizons[1].recent.rms_c+0.02 &&
+                      paired_improved());
+            }
+            if(!failed && !comparison_complete)return;
         }
         if(present_[0] && learner.revision()==lanes_[role_[0]].revision())return;
-        // Retry only after the age gate, and only from sufficiently fresh learning.
         learner.report_into(scratch,now);
         if(scratch.samples<CalibrationLimits::min_samples || scratch.last_sample_utc<=0 ||
            now<scratch.last_sample_utc || now-scratch.last_sample_utc>2*3600 ||
            (need_energy && !scratch.model.electric_trusted))return;
-        present_[1]=lanes_[role_[1]].freeze_from(learner);
+        // The extra lane is private scratch, never persisted or authorized.
+        // On ESP32 the owner constructs the entire authority in PSRAM.
+        if(!replacement_.freeze_from(learner))return;
+        lanes_[role_[1]]=replacement_;
+        replacement_.reset();
+        present_[1]=true;
         clear_pairs();
     }
     // Promote only a fully independent, physically plausible short-horizon
@@ -116,12 +234,7 @@ public:
         const auto qualified=[&](unsigned role) {
             if(!present_[role])return false;
             lanes_[role_[role]].report_into(scratch,now);
-            return qualify_horizon(scratch,now).slots>=4 &&
-                (!need_energy || scratch.model.electric_trusted) &&
-                scratch.block!=CalibrationBlock::RecentValidationFailed &&
-                scratch.block!=CalibrationBlock::ValidationErrorHigh &&
-                scratch.block!=CalibrationBlock::ValidationBiasHigh &&
-                scratch.block!=CalibrationBlock::ValidationStale;
+            return authority_qualified(lanes_[role_[role]],scratch,now,need_energy);
         };
         const bool current_ok=qualified(0);
         const unsigned current_leads=current_ok?qualify_horizon(scratch,now).slots:0;
@@ -192,6 +305,11 @@ private:
         uint32_t bytes[3]{},reserved=0;
     };
     struct Pair {double current=0,candidate=0;bool heat=false;};
+    bool paired_coverage() const {
+        unsigned heat=0,off=0;
+        for(unsigned i=0;i<pair_count_;++i)(pairs_[i].heat?heat:off)++;
+        return heat>=4 && off>=12;
+    }
     bool paired_improved() const {
         double a=0,b=0,ba=0,bb=0,regime_a[2]{},regime_b[2]{};
         unsigned n[2]{};
@@ -211,6 +329,7 @@ private:
     }
     void clear_pairs(){pair_count_=pair_head_=0;}
     std::array<BuildingIdentifier,3> lanes_;
+    BuildingIdentifier replacement_;
     std::array<unsigned,3> role_{0,1,2};
     std::array<bool,3> present_{false,false,false};
     std::array<Pair,96> pairs_{};
