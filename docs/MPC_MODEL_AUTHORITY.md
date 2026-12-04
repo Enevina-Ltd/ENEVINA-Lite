@@ -54,3 +54,23 @@ controller uses its existing fallback until a fixed model earns independent
 qualification; qualification time depends on actual heat/off cycles and data.
 Native simulations are not proof of ESP32 resource behavior, OTA recovery or
 field savings. Those require separate bench and physical acceptance.
+
+
+## Web diagnostics resource budget
+
+Large request-local status, plan and authority snapshots use fallible,
+PSRAM-only storage. Allocation failure returns an unavailable HTTP response,
+not a valid control decision or a partial snapshot. Copy the protected
+authority snapshot under its existing data lock, and build the arbiter
+input directly into the caller's allocated storage. The existing optimizer,
+persistence formats and control authorization are unchanged.
+
+The Arduino loop task has an explicit 10 KiB stack, a 2 KiB reserve increase
+over the framework's 8 KiB default, justified by a measured previous
+low-water mark of 96 bytes under field load. Check both the linked Xtensa
+function frames and live `loop_stack_free`, `loop_stack_capacity`, internal
+heap and worker failure counters when qualifying a release. The loop
+watermark is global, not an individual route's peak. A successful compile
+or an idle test card cannot substitute for representative load, including
+the status, plan and MPC endpoints with the actual adapter, temperature,
+meter, forecast and history paths active.

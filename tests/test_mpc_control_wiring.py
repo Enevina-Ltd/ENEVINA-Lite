@@ -142,7 +142,7 @@ class MpcControlWiring(unittest.TestCase):
         self.assertNotIn("cn105_bridge_get", WORKER)
         self.assertIn("common_request_history.interval(slot.pump_start,view)", WORKER)
         self.assertIn("o.heat_requested=view_heat;", WORKER)
-        arb = MAIN.split("static ArbiterInput build_arbiter_input(", 1)[1].split("\n}\n", 1)[0]
+        arb = MAIN.split("static void build_arbiter_input_into(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("const auto state=optimizer_pump_state(now,midea);", arb)
         self.assertIn("mpc_confirmed_slot_utc.load()==in.plan.first_utc", arb)
         self.assertIn("state.automatic_queued_utc>=in.plan.computed_utc", arb)
@@ -246,7 +246,8 @@ class MpcControlWiring(unittest.TestCase):
         # Codex P2 (PR #63): the legacy rows are cleared on every verified mode
         # change, including the plan's own acknowledged transition.
         plan = MAIN.split("static void plan_endpoint() {", 1)[1].split("static void json_number_or_null", 1)[0]
-        self.assertIn("const MpcPlanRecord record=mpc_plan;", plan)
+        self.assertIn("scratch->record=mpc_plan;", plan)
+        self.assertIn("const auto& record=scratch->record;", plan)
         self.assertIn("mpc_row_count", plan)
         self.assertIn("std::copy(mpc_rows,mpc_rows+n,rows_mem.get());", plan)
         self.assertIn("record.status==MpcStatus::Ok", plan)
@@ -255,7 +256,7 @@ class MpcControlWiring(unittest.TestCase):
         self.assertNotIn("plan_rows", plan)
 
     def test_owner_comfort_limits_reach_planner_and_controller(self):
-        arb = MAIN.split("static ArbiterInput build_arbiter_input(", 1)[1].split("\n}\n", 1)[0]
+        arb = MAIN.split("static void build_arbiter_input_into(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("in.limits=owner_comfort_limits();", arb)
         self.assertIn("pi.limits=owner_comfort_limits();", WORKER)
         self.assertIn("static ComfortLimits owner_comfort_limits()", MAIN)
