@@ -42,6 +42,9 @@ enevina::cottage::CheckpointRead history_model_read(bool variable,uint8_t* data,
 bool history_model_write(bool variable,const uint8_t* data,size_t used);
 enevina::cottage::CheckpointRead history_validation_read(bool variable,unsigned slot,uint8_t* data,size_t cap,size_t& used);
 bool history_validation_write(bool variable,unsigned slot,const uint8_t* data,size_t used);
+enevina::cottage::CheckpointRead history_authority_read(bool variable,uint8_t* data,size_t cap,size_t& used);
+bool history_authority_write(bool variable,const uint8_t* data,size_t used);
+bool history_authority_present(bool variable);
 bool history_model_erase(bool variable);
 bool history_model_present(bool variable); // true also when absence cannot be verified
 // Completed maintenance observations, same atomic file/lock as model storage.

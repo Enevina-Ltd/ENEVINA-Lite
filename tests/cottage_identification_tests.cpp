@@ -1,6 +1,7 @@
 // Building identification: parameter recovery, honest calibration states,
 // meter-scope rule, walk-forward validation, degradation and persistence.
 #include "cottage/building_identification.hpp"
+#include "cottage/model_authority.hpp"
 #include "cottage/learning_trace.hpp"
 #include "cottage/model_persistence.hpp"
 #include "cottage/mpc_planner.hpp"
@@ -67,6 +68,98 @@ struct Sim {
     }
 };
 double rel(double a,double b){return std::fabs(a-b)/std::fabs(b);}
+
+void test_fixed_model_authority() {
+    Sim sim;
+    sim.pump_meter=true;
+    BuildingIdentifier learner;
+    learner.select_electric_meter(77);
+    for(unsigned i=0;i<12*96;++i)learner.add(sim.step());
+    const auto trained=learner.report(sim.utc);
+    CHECK(qualify_horizon(trained,sim.utc).slots>=4);
+    CHECK(trained.model.electric_trusted);
+    ModelAuthority authority;
+    CalibrationReport scratch{};
+    authority.consider(learner,sim.utc,scratch);
+    CHECK(authority.active()==nullptr);
+    CHECK(authority.candidate()!=nullptr);
+    if(!authority.candidate())return;
+    const auto initial=authority.candidate()->report(sim.utc);
+    CHECK(initial.samples==trained.samples);
+    CHECK(qualify_horizon(initial,sim.utc).slots==0);
+    CHECK(!initial.model.electric_trusted);
+    CHECK(initial.horizons[0].completed==0);
+    double thermal[BuildingIdentifier::thermal_n],electric[BuildingIdentifier::electric_n];
+    int64_t previous_utc=0;int mode=0;
+    authority.candidate()->replay_coefficients(thermal,electric,previous_utc,mode);
+    std::vector<uint8_t> disk(ModelAuthority::blob_capacity);
+    size_t written=0;
+    const auto persist=[&](const ModelAuthority& model){return model.save(42,disk.data(),disk.size(),written);};
+    bool promotion_attempt=false;
+    for(unsigned i=0;i<7*96 && !promotion_attempt;++i) {
+        const auto o=sim.step();
+        authority.observe(o);learner.add(o);
+        authority.advance(sim.utc,true,scratch,[&](const ModelAuthority& model){
+            promotion_attempt=true;CHECK(model.active()!=nullptr);return false;
+        });
+    }
+    CHECK(promotion_attempt);
+    CHECK(authority.active()==nullptr);
+    CHECK(authority.candidate()!=nullptr);
+    CHECK(authority.advance(sim.utc,true,scratch,persist));
+    CHECK(authority.active()!=nullptr);
+    if(!authority.active())return;
+    CHECK(authority.generation()==1);
+    CHECK(authority.candidate()==nullptr);
+    CHECK(learner.samples()>trained.samples);
+    double after[BuildingIdentifier::thermal_n],after_e[BuildingIdentifier::electric_n];
+    authority.active()->replay_coefficients(after,after_e,previous_utc,mode);
+    CHECK(std::memcmp(after,thermal,sizeof(after))==0);
+    CHECK(std::memcmp(after_e,electric,sizeof(after_e))==0);
+    CHECK(qualify_horizon(authority.active()->report(sim.utc),sim.utc).slots>=4);
+    CHECK(authority.active()->report(sim.utc).model.electric_trusted);
+    CHECK(authority.binding_current(77,false,false,0));
+    CHECK(!authority.binding_current(78,false,false,0));
+    // The adaptive model can become implausible without revoking the
+    // champion, its exact coefficients or the independent evidence.
+    learner.set_prior(16,150,1000);
+    for(unsigned i=0;i<8;++i) {
+        const auto o=sim.step();
+        authority.observe(o);learner.add(o);
+    }
+    CHECK(!learner.report(sim.utc).model.plausible);
+    authority.consider(learner,sim.utc,scratch);
+    CHECK(authority.active()!=nullptr && authority.generation()==1);
+    authority.active()->replay_coefficients(after,after_e,previous_utc,mode);
+    CHECK(std::memcmp(after,thermal,sizeof(after))==0);
+    CHECK(qualify_horizon(authority.active()->report(sim.utc),sim.utc).slots>=4);
+    CHECK(authority.active()->report(sim.utc).horizons[0].completed>0);
+    CHECK(persist(authority));
+    ModelAuthority restored;
+    CHECK(restored.load(42,disk.data(),written));
+    CHECK(restored.active()!=nullptr && restored.generation()==1);
+    if(restored.active()) {
+        CHECK(restored.active()->frozen_since()==authority.active()->frozen_since());
+        CHECK(qualify_horizon(restored.active()->report(sim.utc),sim.utc).slots>=4);
+        restored.active()->replay_coefficients(after,after_e,previous_utc,mode);
+        CHECK(std::memcmp(after,thermal,sizeof(after))==0);
+    }
+    ModelAuthority invalid;
+    CHECK(!invalid.load(43,disk.data(),written));
+    CHECK(!invalid.active());
+    disk[written/2]^=1;
+    CHECK(!invalid.load(42,disk.data(),written));
+    CHECK(!invalid.active());
+    // An outage must age the active model out, not refresh its timestamp
+    // with invalid measurements or silently grant authority to the learner.
+    for(unsigned i=0;i<12;++i) {
+        auto o=sim.step();o.indoor_valid=false;
+        restored.observe(o);
+    }
+    if(restored.active())CHECK(qualify_horizon(restored.active()->report(sim.utc),sim.utc).slots==0);
+    restored.reset(false);
+    CHECK(!restored.has_state());
+}
 
 void test_last_observation_reason() {
     BuildingIdentifier id;
@@ -1448,6 +1541,7 @@ void test_transition_continuity() {
 } // namespace
 
 int main() {
+    test_fixed_model_authority();
     test_transition_continuity();
     test_no_data_is_honest();
     test_last_observation_reason();

@@ -59,6 +59,22 @@ int main() {
         }
         CHECK(m.solve_ms_max<2000.0);
     }
+    // Exercise the new actual authority path through the same planner
+    // and arbiter, not just model selection in isolation.
+    for(auto s:scenarios())if(s.name=="price_spike" || s.name=="price_spike_pump_meter") {
+        s.fixed_model_authority=true;
+        Harness h(s);
+        const auto price=h.run(Kind::Price);
+        const auto m=h.run(Kind::Mpc);
+        std::printf("FIXED %s generation=%u MPC=%u/%zu HEAT=%u OFF=%u cost %.3f vs price %.3f EUR(eq), below %.3f vs %.3f K*h\n",
+            s.name.c_str(),m.authority_generation,m.mpc_active,s.eval_slots,m.mpc_heat,m.mpc_off,
+            m.equalized_cost,price.equalized_cost,m.below_kh,price.below_kh);
+        CHECK(m.authority_generation>0);
+        CHECK(m.mpc_active>0 && m.mpc_heat>0 && m.mpc_off>0);
+        CHECK(m.invalid_learned_range_plans==0);
+        CHECK(m.below_kh<=price.below_kh+0.1);
+        CHECK(m.above_kh<=price.above_kh+0.1);
+    }
     if(failures) {std::printf("%d closed-loop check(s) failed\n",failures);return 1;}
     std::puts("cottage_closed_loop_tests: all passed");
     return 0;

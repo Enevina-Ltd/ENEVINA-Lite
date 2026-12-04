@@ -254,6 +254,19 @@ public:
 
     explicit BuildingIdentifier(bool variable_setpoints=false);
     void reset();
+    // A fixed, independently validated control snapshot. Learning evidence
+    // remains with the source; only observations AFTER the freeze may
+    // qualify this specific coefficient vector for actuation.
+    bool freeze_from(const BuildingIdentifier& source);
+    bool frozen() const {return frozen_since_>0;}
+    int64_t frozen_since() const {return frozen_since_;}
+    bool same_meter(uint32_t identity,bool incremental) const {
+        return electric_meter_identity_==identity && electric_incremental_==(identity!=0 && incremental);
+    }
+    bool same_baseload(double watts) const;
+    static constexpr size_t frozen_blob_capacity=12288;
+    bool save_frozen(uint32_t identity,uint8_t* out,size_t cap,size_t& used) const;
+    bool load_frozen(uint32_t identity,const uint8_t* in,size_t size);
     bool variable_setpoints() const { return variable_setpoints_; }
     // Retain the electric fit only while it belongs to the selected meter.
     // Identity zero withdraws consent for the electric fit.
@@ -377,6 +390,10 @@ private:
     void push_trend(int64_t utc, double measured, double one_step, double open_loop);
     void refresh_state();
 
+    int64_t frozen_since_=0; // separate format; legacy adaptive checkpoint unchanged
+    int64_t frozen_electric_utc_=0;
+    uint32_t frozen_electric_count_=0,frozen_electric_heat_=0;
+    double frozen_electric_sq_=0,frozen_electric_err_sq_=0;
     bool variable_setpoints_=false;
     RlsState<thermal_n> thermal_{};
     RlsState<electric_n> electric_{};

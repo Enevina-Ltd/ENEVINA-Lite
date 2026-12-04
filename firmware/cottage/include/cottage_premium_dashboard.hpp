@@ -5544,6 +5544,16 @@ function render(){
   g.append(box(t('valid'),num(cal.validation_rms_c)===null?'—':f(cal.validation_rms_c,2)+' °C',
     num(cal.validation_bias_c)===null?null:t('bias')+' '+f(cal.validation_bias_c,2)+' °C · '+t('margin')+' '+f(cal.planning_uncertainty_c,2)+' °C'));
   c.append(g);
+  if(cal.authority){
+    const a=cal.authority,en=lang()==='en',ag=node('div','mpc-grid');
+    ag.append(box(en?'Control model':'Ohjausmalli',a.champion?(en?'Approved snapshot':'Hyväksytty malli'):(en?'Not yet approved':'Ei vielä hyväksytty'),
+      (en?'Generation ':'Malliversio ')+(a.generation??0)));
+    ag.append(box(en?'Learning model':'Oppiva malli',(a.learner_samples??0)+' '+t('samples'),
+      LEARNING_BLOCK[lang()][a.learner_block]||a.learner_block||''));
+    ag.append(box(en?'Candidate validation':'Ehdokkaan validointi',a.challenger?f((a.challenger_validated_slots??0)/4,1)+' '+t('h'):'—',
+      a.previous?(en?'Previous model retained':'Edellinen malli säilytetty'):null));
+    c.append(ag);
+  }
   const progress=node('div','mpc-grid');
   for(const [label,value,needed] of [[t('samples'),cal.samples,cal.samples_needed??192],[lang()==='en'?'Heating samples':'Lämmitysjaksoja',cal.heating_slots,cal.heating_needed??32],[t('windows'),cal.windows,cal.windows_needed??12]]){
     if(num(value)===null||num(needed)===null||needed<=0)continue;

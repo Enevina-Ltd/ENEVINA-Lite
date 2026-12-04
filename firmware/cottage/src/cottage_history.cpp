@@ -18,6 +18,7 @@
 #include "cottage_wifi.hpp"
 #include "cottage/history_persist.hpp"
 #include "cottage/history_query.hpp"
+#include "cottage/model_authority.hpp"
 // No private measurements in the public source or default firmware.
 #if __has_include("cottage_learning_recovery_private.hpp")
 #include "cottage_learning_recovery_private.hpp"
@@ -135,6 +136,8 @@ LfsFile fixed_model_file(kFixedModelPath),variable_model_file(kVariableModelPath
 constexpr const char* kValidationPaths[2][2]={{"/valid1a.bin","/valid1b.bin"},{"/valid2a.bin","/valid2b.bin"}};
 LfsFile validation_files[2][2]={{LfsFile(kValidationPaths[0][0]),LfsFile(kValidationPaths[0][1])},
     {LfsFile(kValidationPaths[1][0]),LfsFile(kValidationPaths[1][1])}};
+constexpr const char* kAuthorityPaths[2]={"/auth1.bin","/auth2.bin"};
+LfsFile authority_files[2]={LfsFile(kAuthorityPaths[0]),LfsFile(kAuthorityPaths[1])};
 constexpr char kMaintenancePath[]="/maint1.bin";
 LfsFile maintenance_file(kMaintenancePath);
 constexpr char kMaintenanceTrialsPath[]="/mtrial1.bin";
@@ -231,6 +234,7 @@ void history_initialize() {
     maintenance_file.remove_stale_temp();
     maintenance_trials_file.remove_stale_temp();
     for(auto& domain:validation_files)for(auto& file:domain)file.remove_stale_temp();
+    for(auto& file:authority_files)file.remove_stale_temp();
     open_slot_file.remove_stale_temp();
     baseload_file.remove_stale_temp();
     learning_trace_file.remove_stale_temp();
@@ -424,6 +428,26 @@ bool history_validation_write(bool variable,unsigned slot,const uint8_t* data,si
     const bool ok=write_model_checkpoint(file,data,used,BuildingIdentifier::validation_blob_capacity);
     xSemaphoreGive(guard);return ok;
 }
+CheckpointRead history_authority_read(bool variable,uint8_t* data,size_t cap,size_t& used) {
+    used=0;
+    if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)
+        return CheckpointRead::Error;
+    const auto result=read_model_checkpoint(authority_files[variable?1:0],data,cap,used,ModelAuthority::blob_capacity);
+    xSemaphoreGive(guard);return result;
+}
+bool history_authority_write(bool variable,const uint8_t* data,size_t used) {
+    if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)return false;
+    // The old authority remains intact if the atomic replacement cannot
+    // fit. Never evict history, recovery evidence or a staged image.
+    const bool ok=spool_has_space(used) &&
+        write_model_checkpoint(authority_files[variable?1:0],data,used,ModelAuthority::blob_capacity);
+    xSemaphoreGive(guard);return ok;
+}
+bool history_authority_present(bool variable) {
+    if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)return true;
+    const bool present=authority_files[variable?1:0].exists();
+    xSemaphoreGive(guard);return present;
+}
 bool history_model_erase(bool variable) {
     if(!persistent || !guard || xSemaphoreTake(guard,pdMS_TO_TICKS(1000))!=pdTRUE)return false;
     auto& file=variable?variable_model_file:fixed_model_file;
@@ -437,6 +461,9 @@ bool history_model_erase(bool variable) {
         const bool erased=(!val.exists() || LittleFS.remove(kValidationPaths[variable?1:0][i])) && !val.exists();
         ok=ok && erased;
     }
+    auto& authority=authority_files[variable?1:0];
+    authority.remove_stale_temp();
+    ok=(!authority.exists() || LittleFS.remove(kAuthorityPaths[variable?1:0])) && !authority.exists() && ok;
     if(!variable) {
         maintenance_file.remove_stale_temp();
         const bool cycle_erased=(!maintenance_file.exists() || LittleFS.remove(kMaintenancePath)) &&
