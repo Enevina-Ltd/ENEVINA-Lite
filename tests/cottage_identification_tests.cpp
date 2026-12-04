@@ -69,6 +69,25 @@ struct Sim {
 };
 double rel(double a,double b){return std::fabs(a-b)/std::fabs(b);}
 
+void test_authority_restore_gate() {
+    AuthorityRestoreGate gate;
+    unsigned reads=0;
+    CHECK(gate.pending() && !gate.writable());
+    CHECK(!gate.attempt([&]{++reads;return AuthorityRestoreResult::Retry;}));
+    CHECK(!gate.writable());
+    CHECK(gate.attempt([&]{++reads;return AuthorityRestoreResult::Restored;}));
+    CHECK(gate.writable() && reads==2);
+    CHECK(!gate.attempt([&]{++reads;return AuthorityRestoreResult::Rejected;}));
+    CHECK(reads==2);
+    gate.begin();CHECK(!gate.writable());
+    CHECK(gate.attempt([]{return AuthorityRestoreResult::Missing;}));
+    CHECK(gate.writable());
+    gate.begin();
+    CHECK(gate.attempt([]{return AuthorityRestoreResult::Rejected;}));
+    CHECK(gate.writable());
+    gate.begin();gate.reset_epoch_confirmed();CHECK(gate.writable());
+}
+
 void test_fixed_model_authority() {
     Sim sim;
     sim.pump_meter=true;
@@ -1541,6 +1560,7 @@ void test_transition_continuity() {
 } // namespace
 
 int main() {
+    test_authority_restore_gate();
     test_fixed_model_authority();
     test_transition_continuity();
     test_no_data_is_honest();

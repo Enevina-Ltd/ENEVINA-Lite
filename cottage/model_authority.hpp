@@ -8,6 +8,27 @@
 
 namespace enevina::cottage {
 
+// A transient read/lock/allocation failure is not evidence that a
+// previously saved model is absent. Nothing may replace it until a complete
+// read (accepted or conclusively rejected) or verified absence.
+enum class AuthorityRestoreResult : uint8_t { Retry, Missing, Restored, Rejected };
+class AuthorityRestoreGate {
+public:
+    bool pending() const {return pending_;}
+    bool writable() const {return !pending_;}
+    void begin() {pending_=true;}
+    void reset_epoch_confirmed() {pending_=false;}
+    template<class Read> bool attempt(Read read) {
+        if(!pending_)return false;
+        const auto result=read();
+        if(result==AuthorityRestoreResult::Retry)return false;
+        pending_=false;
+        return true;
+    }
+private:
+    bool pending_=true;
+};
+
 // Owner-task only. The adaptive learner is deliberately not an authority.
 // Each lane contains one immutable vector and only its own post-freeze
 // validation. The role indices rotate; no multi-KiB swap on the task stack.

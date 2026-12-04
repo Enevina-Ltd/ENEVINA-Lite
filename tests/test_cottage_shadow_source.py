@@ -63,6 +63,10 @@ class ShadowSurfaceTests(unittest.TestCase):
         self.assertIn("authority->advance(now,need_energy",self.main)
         self.assertIn("publish_authority(*id,authority",self.main)
         self.assertIn("history_authority_write",self.main)
+        self.assertIn("authority_restore_gate.attempt",self.main)
+        self.assertIn("authority_restore_gate.pending()",self.main)
+        self.assertIn("AuthorityRestoreResult::Retry",self.main)
+        self.assertGreaterEqual(self.main.count("authority_restore_gate.writable()"),4)
         worker = self.main.split("static void optimizer_worker(void*) {", 1)[1].split(
             "static void status_endpoint()", 1)[0]
         self.assertNotIn("optimize(priced_model", worker)

@@ -357,6 +357,7 @@ struct AuthorityTelemetry {
 };
 static AuthorityTelemetry authority_snapshot{};
 static std::atomic<uint32_t> authority_saves{0},authority_failures{0};
+static std::atomic<bool> authority_checkpoint_restore_pending{true};
 
 static ArbiterOutput last_arbiter{};
 static bool mpc_energy_in_kwh=false;
@@ -2629,13 +2630,15 @@ static bool identifier_restore(BuildingIdentifier& id,uint32_t site_identity,uin
     const uint32_t legacy=legacy_site?model_store_identity(legacy_site,reset_epoch):0;
     return identifier_load(id,current,legacy);
 }
-static bool authority_restore(ModelAuthority& authority,bool variable,uint32_t key) {
+static AuthorityRestoreResult authority_restore(ModelAuthority& authority,bool variable,uint32_t key) {
     auto* buf=static_cast<uint8_t*>(heap_caps_malloc(ModelAuthority::blob_capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-    if(!buf)return false;
+    if(!buf)return AuthorityRestoreResult::Retry;
     size_t used=0;
-    const bool ok=enevina_firmware::history_authority_read(variable,buf,ModelAuthority::blob_capacity,used)==CheckpointRead::Read &&
-        authority.load(key,buf,used);
-    heap_caps_free(buf);return ok;
+    const auto read=enevina_firmware::history_authority_read(variable,buf,ModelAuthority::blob_capacity,used);
+    const auto result=read==CheckpointRead::Read
+        ? (authority.load(key,buf,used)?AuthorityRestoreResult::Restored:AuthorityRestoreResult::Rejected)
+        : (read==CheckpointRead::Missing?AuthorityRestoreResult::Missing:AuthorityRestoreResult::Retry);
+    heap_caps_free(buf);return result;
 }
 static bool authority_store(const ModelAuthority& authority,bool variable,uint32_t key) {
     auto* buf=static_cast<uint8_t*>(heap_caps_malloc(ModelAuthority::blob_capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
@@ -2886,6 +2889,8 @@ static void optimizer_worker(void*) {
     void* authority_mem=heap_caps_malloc(sizeof(ModelAuthority),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     auto* authority=authority_mem?new(authority_mem) ModelAuthority(initial_variable):nullptr;
     bool authority_dirty=false;
+    AuthorityRestoreGate authority_restore_gate;
+    uint32_t authority_restore_last_ms=0;
     int64_t authority_saved_utc=0;
     if(prices) for(size_t i=0;i<200;++i) new(prices+i) enevina_firmware::PricePoint();
     if(weather) for(size_t i=0;i<64;++i) new(weather+i) enevina::OutdoorPoint();
@@ -2910,8 +2915,12 @@ static void optimizer_worker(void*) {
     bool epoch_known=load_model_epoch(model_store,model_epoch);
     const bool restored=id && epoch_known &&
         identifier_restore(*id,identity,model_epoch);
-    if(authority && epoch_known)
-        authority_restore(*authority,initial_variable,model_store_identity(identity,model_epoch));
+    if(authority && epoch_known) {
+        authority_restore_gate.attempt([&]{
+            return authority_restore(*authority,initial_variable,model_store_identity(identity,model_epoch));
+        });
+        authority_restore_last_ms=millis();
+    }
     bool reset_unpersisted=false,reset_by_owner=false;
     if(id) {
         const auto site=site_settings_snapshot();
@@ -2999,8 +3008,14 @@ static void optimizer_worker(void*) {
                     identifier_restore(*id,identity,model_epoch);
                 if(authority) {
                     authority->reset(variable);
-                    if(epoch_known && !owner_reset)
-                        authority_restore(*authority,variable,model_store_identity(identity,model_epoch));
+                    authority_restore_gate.begin();
+                    authority_restore_last_ms=0;
+                    if(epoch_known && !owner_reset) {
+                        authority_restore_gate.attempt([&]{
+                            return authority_restore(*authority,variable,model_store_identity(identity,model_epoch));
+                        });
+                        authority_restore_last_ms=millis();
+                    }
                 }
                 authority_dirty=false;authority_saved_utc=0;
                 const auto site=site_settings_snapshot();
@@ -3030,6 +3045,8 @@ static void optimizer_worker(void*) {
                 cycle_restore_attempted=true; // never resurrect reset-away evidence
                 reset_unpersisted=persist_model_reset(model_store,model_epoch,epoch_known)!=
                     ModelResetResult::Persisted;
+                authority_restore_gate.begin();
+                if(!reset_unpersisted)authority_restore_gate.reset_epoch_confirmed();
                 slot=LearningSlot{};
                 saved_revision=0;saved_sample=0;
                 checkpoint.reset(false);
@@ -3051,9 +3068,25 @@ static void optimizer_worker(void*) {
                 last_reset_retry_ms=millis();
                 reset_unpersisted=persist_model_reset(model_store,model_epoch,epoch_known)!=
                     ModelResetResult::Persisted;
+                if(!reset_unpersisted)authority_restore_gate.reset_epoch_confirmed();
                 if(reset_by_owner) identifier_reset_state.store(reset_unpersisted?3:2);
             }
         }
+        // Never learn, promote or replace an authority checkpoint while a
+        // transient restore is unresolved. Retry after identity/reset handling.
+        if(authority && id && authority_restore_gate.pending() && !reset_unpersisted &&
+           (!authority_restore_last_ms || static_cast<uint32_t>(millis()-authority_restore_last_ms)>=60000u)) {
+            authority_restore_last_ms=millis();
+            if(!epoch_known)epoch_known=load_model_epoch(model_store,model_epoch);
+            if(epoch_known && authority_restore_gate.attempt([&]{
+                return authority_restore(*authority,id->variable_setpoints(),model_store_identity(identity,model_epoch));
+            })) {
+                authority_dirty=false;authority_saved_utc=0;
+                // Do not publish a restored model until the normal meter and
+                // baseload checks have run; the next boundary publishes it.
+            }
+        }
+        authority_checkpoint_restore_pending.store(authority && authority_restore_gate.pending());
         const auto meter_site=site_settings_snapshot();
         const uint32_t meter_id=confirmed_shelly_meter_identity(meter_site,site_pump_epoch());
         const uint32_t shared_id=confirmed_shared_meter_identity(meter_site);
@@ -3068,7 +3101,7 @@ static void optimizer_worker(void*) {
             last_plan.status=MpcStatus::InvalidInput;
             publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now);
             xSemaphoreGive(lock_data);
-            if(epoch_known && !reset_unpersisted &&
+            if(epoch_known && !reset_unpersisted && authority_restore_gate.writable() &&
                authority_store(*authority,id->variable_setpoints(),model_store_identity(identity,model_epoch))) {
                 authority_dirty=false;authority_saved_utc=now;
             }
@@ -3643,7 +3676,7 @@ static void optimizer_worker(void*) {
             // Freeze an eligible candidate only AFTER training on this
             // closed observation. Its independent evidence starts next slot.
             if(authority && epoch_known && !reset_unpersisted && !ota_installing &&
-               (!shared_id || baseload_current(base,shared_id,now))) {
+               authority_restore_gate.writable() && (!shared_id || baseload_current(base,shared_id,now))) {
                 const auto* before=authority->candidate();
                 const auto since=before?before->frozen_since():0;
                 authority->consider(*id,now,report_scratch->learned,shared_id!=0 || (midea && meter_id!=0));
@@ -3675,7 +3708,8 @@ static void optimizer_worker(void*) {
                 id->clear_short_trace();
                 if(authority)authority->clear_replay();
             }
-            if(authority && epoch_known && !reset_unpersisted && !ota_installing) {
+            if(authority && epoch_known && !reset_unpersisted && !ota_installing &&
+               authority_restore_gate.writable()) {
                 const auto key=model_store_identity(identity,model_epoch);
                 const bool need_energy=shared_id!=0 || (midea && meter_id!=0);
                 if(authority->advance(now,need_energy,report_scratch->learned,
@@ -3892,7 +3926,8 @@ static void optimizer_worker(void*) {
                 }
             }
             if(saved && authority && authority_dirty) {
-                saved=epoch_known && authority_store(*authority,id->variable_setpoints(),model_store_identity(identity,model_epoch));
+                saved=epoch_known && authority_restore_gate.writable() &&
+                    authority_store(*authority,id->variable_setpoints(),model_store_identity(identity,model_epoch));
                 if(saved){authority_dirty=false;authority_saved_utc=now;}
             }
             if(saved && maintenance_cycles && maintenance_cycles->checkpoint_dirty()) {
@@ -4407,6 +4442,7 @@ static void status_endpoint() {
         cJSON_AddStringToObject(root,"learner_block",calibration_block_name(authority_info.learner_block));
         cJSON_AddNumberToObject(root,"challenger_validated_slots",authority_info.candidate_slots);
         cJSON_AddNumberToObject(root,"authority_checkpoint_failures",authority_failures.load());
+        cJSON_AddBoolToObject(root,"authority_restore_pending",authority_checkpoint_restore_pending.load());
         cJSON_AddBoolToObject(root,"native_fallback_16_approved",control_native_fallback_approved.load());
         cJSON_AddBoolToObject(root,"native_fallback_16_requested",arb.source==ProposalSource::NativeThermostat);
         cJSON_AddBoolToObject(root,"native_fallback_16_readback",
