@@ -62,25 +62,41 @@ inline AuthorityEvidence authority_thermal_evidence(const CalibrationReport& r,i
     if(r.block==CalibrationBlock::RecentValidationFailed ||
        r.block==CalibrationBlock::ValidationErrorHigh ||
        r.block==CalibrationBlock::ValidationBiasHigh)return AuthorityEvidence::FullWindowError;
-    if(r.block==CalibrationBlock::ValidationStale)return AuthorityEvidence::Stale;
-    // A definite error on a fully sampled lane is distinguished from
-    // missing heat/off coverage. Never infer error from empty accumulators.
+    // Examine both short lanes before returning an insufficiency. A fresh,
+    // sufficiently sampled hour can disprove a model even when the 15 min
+    // lane lacks heating coverage (or is itself incomplete). A stale or
+    // undersampled lane is never evidence of a predictive failure.
+    AuthorityEvidence pending=r.block==CalibrationBlock::ValidationStale?
+        AuthorityEvidence::Stale:AuthorityEvidence::Ready;
+    const auto remember=[&](AuthorityEvidence reason) {
+        if(pending==AuthorityEvidence::Ready)pending=reason;
+    };
     for(unsigned i=0;i<2;++i) {
         const auto& h=r.horizons[i];
         const unsigned slots=validation_horizon_slots[i],needed=horizon_windows_needed(slots);
-        if(h.slots!=slots || h.completed<needed || h.recent.count<needed)
-            return AuthorityEvidence::ThermalSamples;
+        if(h.slots!=slots || h.completed<needed || h.recent.count<needed) {
+            remember(AuthorityEvidence::ThermalSamples);
+            continue;
+        }
         if(h.last_end_utc<=0 || now<h.last_end_utc ||
-           now-h.last_end_utc>(slots==1?7200:21600))return AuthorityEvidence::Stale;
+           now-h.last_end_utc>(slots==1?7200:21600)) {
+            remember(AuthorityEvidence::Stale);
+            continue;
+        }
         if(!identification_detail::horizon_error_ok(h.recent))return AuthorityEvidence::ThermalError;
         const auto& guard=r.short_trace[i];
-        if(guard.selected && (!guard.all_replay.count || !guard.fresh_replay.count ||
-           !identification_detail::horizon_error_ok(guard.all_replay) || !identification_detail::horizon_error_ok(guard.fresh_replay) ||
-           (guard.primary.count && !identification_detail::horizon_error_ok(guard.primary))))
-            return AuthorityEvidence::ThermalError;
+        if(guard.selected) {
+            if((guard.all_replay.count && !identification_detail::horizon_error_ok(guard.all_replay)) ||
+               (guard.fresh_replay.count && !identification_detail::horizon_error_ok(guard.fresh_replay)) ||
+               (guard.primary.count && !identification_detail::horizon_error_ok(guard.primary)))
+                return AuthorityEvidence::ThermalError;
+            if(!guard.all_replay.count || !guard.fresh_replay.count)
+                remember(AuthorityEvidence::ThermalSamples);
+        }
         if(h.heating.count+h.mixed.count<4 || h.cooling.count+h.mixed.count<4)
-            return AuthorityEvidence::ThermalRegimes;
+            remember(AuthorityEvidence::ThermalRegimes);
     }
+    if(pending!=AuthorityEvidence::Ready)return pending;
     return qualify_horizon(r,now).slots>=4?AuthorityEvidence::Ready:AuthorityEvidence::ThermalError;
 }
 inline AuthorityEvidence authority_electric_evidence(const BuildingIdentifier& lane,

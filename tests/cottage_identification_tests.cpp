@@ -168,6 +168,68 @@ void test_authority_sparse_and_energy_lifecycle() {
     CHECK(bad.active()==nullptr);
 }
 
+void test_authority_hourly_failure_not_masked_by_sparse_quarters() {
+    Sim sim;
+    sim.pump_meter=true;
+    BuildingIdentifier learner;
+    learner.select_electric_meter(77);
+    for(unsigned i=0;i<12*96;++i)learner.add(sim.step());
+    CalibrationReport scratch{};
+    ModelAuthority a;
+    a.consider(learner,sim.utc,scratch,false);
+    CHECK(a.candidate()!=nullptr);
+    if(!a.candidate())return;
+    const auto since=a.candidate()->frozen_since();
+    double t[BuildingIdentifier::thermal_n],e[BuildingIdentifier::electric_n];
+    int64_t previous_utc=0;int mode=0;
+    a.candidate()->replay_coefficients(t,e,previous_utc,mode);
+    double indoor=12.;
+    // Every measured OFF slot is only 0.20 K warmer than its one-step
+    // prediction. The hour's accumulated bias is unacceptable. Periodic
+    // missing room data prevent a four-hour window from obscuring the bug.
+    // The independently trained source fixture remains eligible for refit.
+    for(unsigned i=0;i<72*4;++i) {
+        SlotObservation o{};
+        o.slot_utc=sim.utc;
+        o.indoor_valid=i%5!=4;
+        o.outdoor_valid=o.heat_valid=o.in_model_domain=true;
+        o.request_initial_stable=true;o.request_initial_heat=false;o.heat_requested=false;
+        o.outdoor_c=0.;o.indoor_start_c=indoor;
+        o.indoor_end_c=t[0]*indoor+t[5]+0.20;
+        indoor=o.indoor_end_c;
+        a.observe(o);
+        learner.add(sim.step());
+    }
+    const auto r=a.candidate()->report(sim.utc);
+    CHECK(r.horizons[0].recent.count>=12);
+    CHECK(r.horizons[1].recent.count>=12);
+    CHECK(r.horizons[0].heating.count+r.horizons[0].mixed.count==0);
+    CHECK(r.windows==0);
+    CHECK(identification_detail::horizon_error_ok(r.horizons[0].recent));
+    CHECK(!identification_detail::horizon_error_ok(r.horizons[1].recent));
+    CHECK(authority_thermal_evidence(r,sim.utc)==AuthorityEvidence::ThermalError);
+    CHECK(qualify_horizon(r,sim.utc).slots==0);
+    auto missing=r;
+    missing.horizons[0].recent.count=0;
+    CHECK(authority_thermal_evidence(missing,sim.utc)==AuthorityEvidence::ThermalError);
+    auto stale=r;
+    stale.horizons[0].last_end_utc=sim.utc-7201;
+    CHECK(authority_thermal_evidence(stale,sim.utc)==AuthorityEvidence::ThermalError);
+    // An undersampled or stale failing hourly lane is not grounds to
+    // reject a candidate; promotion is still unavailable.
+    auto hourly_missing=r;
+    hourly_missing.horizons[1].recent.count=1;
+    CHECK(authority_thermal_evidence(hourly_missing,sim.utc)==AuthorityEvidence::ThermalRegimes);
+    auto hourly_stale=r;
+    hourly_stale.horizons[1].last_end_utc=sim.utc-21601;
+    CHECK(authority_thermal_evidence(hourly_stale,sim.utc)==AuthorityEvidence::ThermalRegimes);
+    CHECK(!a.advance(sim.utc,false,scratch,[](const ModelAuthority&){return true;}));
+    a.consider(learner,sim.utc,scratch,false);
+    CHECK(a.candidate()!=nullptr && a.candidate()->frozen_since()>since);
+    if(a.candidate())CHECK(a.candidate()->report(sim.utc).horizons[1].recent.count==0);
+    CHECK(!a.active());
+}
+
 void test_fixed_model_authority() {
     Sim sim;
     sim.pump_meter=true;
@@ -1642,6 +1704,7 @@ void test_transition_continuity() {
 int main() {
     test_authority_restore_gate();
     test_authority_sparse_and_energy_lifecycle();
+    test_authority_hourly_failure_not_masked_by_sparse_quarters();
     test_fixed_model_authority();
     test_transition_continuity();
     test_no_data_is_honest();
