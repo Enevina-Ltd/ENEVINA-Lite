@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 // Automatic, deterministic building + heat-pump identification for the
 // HEAT 16 C / OFF cottage model (cottage/physics.hpp). No AI, no training
 // service: a 6-parameter recursive least-squares (RLS) fit of the SAME
@@ -143,6 +144,8 @@ struct HorizonError {
     double over_c=0,under_c=0; // signed extremes as positive magnitudes
     double timing_bound_c=0;
 };
+// Single error policy shared by planner and authority diagnostics.
+namespace identification_detail { bool horizon_error_ok(const HorizonError& e); }
 struct HorizonValidationReport {
     unsigned slots=0;
     uint32_t completed=0,aborted=0; // completed counts only independent windows
@@ -260,6 +263,12 @@ public:
     bool freeze_from(const BuildingIdentifier& source);
     bool frozen() const {return frozen_since_>0;}
     int64_t frozen_since() const {return frozen_since_;}
+    uint32_t frozen_electric_count() const {return frozen_electric_count_;}
+    uint32_t frozen_electric_heat() const {return frozen_electric_heat_;}
+    int64_t frozen_electric_utc() const {return frozen_electric_utc_;}
+    double frozen_electric_relative_error() const {
+        return frozen_electric_sq_>0?std::sqrt(frozen_electric_err_sq_/frozen_electric_sq_):1.;
+    }
     bool same_meter(uint32_t identity,bool incremental) const {
         return electric_meter_identity_==identity && electric_incremental_==(identity!=0 && incremental);
     }

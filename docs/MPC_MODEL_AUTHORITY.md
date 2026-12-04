@@ -32,6 +32,22 @@ The old adaptive checkpoint format remains unchanged. Paired comparisons are
 restarted after reboot; fixed snapshots keep their own valid certificates.
 The dashboard reports learner and control-model state separately.
 
+Candidate lifecycle is evidence-driven. Missing thermal/meter coverage,
+rare heating and stale data do not discard a frozen candidate at a fixed
+48-hour deadline. A sufficiently observed failure in the thermal or
+applicable electrical test permits a fresh candidate from the learner.
+A replacement is prepared in a private PSRAM scratch lane and committed
+to the candidate role only if freezing succeeds; no existing candidate
+is lost when the new source is invalid. Promotion is attempted before
+replacement, and a failed promotion checkpoint cannot be bypassed.
+With a still-qualified champion, another candidate may be evaluated after
+a completed paired comparison (at least 48 hours since freeze), not merely
+because the clock expired. All role checkpoint formats and the independent
+validation thresholds are unchanged. Read-only API diagnostics expose
+each role's thermal and electrical gates, counts, errors and freshness;
+electricity qualification is required where the existing control policy
+requires it. No forced heating is introduced.
+
 Migration from firmware without fixed-model authority preserves the adaptive
 observations but cannot claim an already validated fixed champion. The
 controller uses its existing fallback until a fixed model earns independent

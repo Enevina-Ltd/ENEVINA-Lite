@@ -352,8 +352,15 @@ struct AuthorityTelemetry {
     uint32_t generation=0,learner_samples=0,learner_revision=0;
     uint32_t active_revision=0,candidate_revision=0,candidate_slots=0;
     int64_t active_since=0,candidate_since=0;
-    bool active=false,candidate=false,previous=false;
+    bool active=false,candidate=false,previous=false,energy_required=false;
     CalibrationBlock learner_block=CalibrationBlock::TooFewSamples;
+    struct Lane {
+        AuthorityEvidence thermal=AuthorityEvidence::Missing,electric=AuthorityEvidence::Missing;
+        uint32_t samples15=0,heat15=0,off15=0,samples60=0,heat60=0,off60=0;
+        uint32_t electric_samples=0,electric_heat=0;
+        double rms15=0,rms60=0,bias15=0,bias60=0,electric_error=0;
+        int64_t last_sample=0,last_electric=0;
+    } candidate_evidence{},active_evidence{},previous_evidence{};
 };
 static AuthorityTelemetry authority_snapshot{};
 static std::atomic<uint32_t> authority_saves{0},authority_failures{0};
@@ -2653,8 +2660,8 @@ static bool authority_store(const ModelAuthority& authority,bool variable,uint32
 // approved fixed model. Learner counters and failure reasons remain visible
 // separately, and unpromoted forecasts cannot acquire control authority.
 static void publish_authority(const BuildingIdentifier& learner,const ModelAuthority* authority,
-                              CalibrationReport* scratch,int64_t now) {
-    AuthorityTelemetry info{};
+                              CalibrationReport* scratch,int64_t now,bool need_energy) {
+    AuthorityTelemetry info{};info.energy_required=need_energy;
     info.learner_samples=learner.samples();info.learner_revision=learner.revision();
     if(scratch) {
         learner.report_into(*scratch,now);info.learner_block=scratch->block;
@@ -2664,17 +2671,35 @@ static void publish_authority(const BuildingIdentifier& learner,const ModelAutho
     if(authority) {
         info.generation=authority->generation();info.previous=authority->previous()!=nullptr;
     }
+    const auto evidence=[&](const BuildingIdentifier& lane,const CalibrationReport& report,AuthorityTelemetry::Lane& x) {
+        x.thermal=authority_thermal_evidence(report,now);
+        x.electric=authority_electric_evidence(lane,report,now);
+        const auto& h=report.horizons;
+        x.samples15=h[0].recent.count;x.heat15=h[0].heating.count+h[0].mixed.count;
+        x.off15=h[0].cooling.count+h[0].mixed.count;x.rms15=h[0].recent.rms_c;x.bias15=h[0].recent.bias_c;
+        x.samples60=h[1].recent.count;x.heat60=h[1].heating.count+h[1].mixed.count;
+        x.off60=h[1].cooling.count+h[1].mixed.count;x.rms60=h[1].recent.rms_c;x.bias60=h[1].recent.bias_c;
+        x.electric_samples=lane.frozen_electric_count();x.electric_heat=lane.frozen_electric_heat();
+        x.electric_error=lane.frozen_electric_relative_error();
+        x.last_sample=report.last_sample_utc;x.last_electric=lane.frozen_electric_utc();
+    };
+    if(authority && authority->previous() && scratch) {
+        const auto* prev=authority->previous();
+        prev->report_into(*scratch,now);evidence(*prev,*scratch,info.previous_evidence);
+    }
     if(candidate) {
         info.candidate=true;info.candidate_revision=candidate->revision();
         info.candidate_since=candidate->frozen_since();
         if(scratch) {
             candidate->report_into(*scratch,now);
             info.candidate_slots=qualify_horizon(*scratch,now).slots;
+            evidence(*candidate,*scratch,info.candidate_evidence);
         }
     }
     if(active) {
         info.active=true;info.active_revision=active->revision();info.active_since=active->frozen_since();
         active->report_into(calibration_snapshot,now);
+        evidence(*active,calibration_snapshot,info.active_evidence);
     } else {
         learner.report_into(calibration_snapshot,now);
         calibration_snapshot.state=learner.samples()?CalibrationState::Learning:CalibrationState::NoData;
@@ -2922,16 +2947,19 @@ static void optimizer_worker(void*) {
         authority_restore_last_ms=millis();
     }
     bool reset_unpersisted=false,reset_by_owner=false;
+    bool authority_energy_required=false;
     if(id) {
         const auto site=site_settings_snapshot();
         const auto shared=confirmed_shared_meter_identity(site);
-        id->select_electric_meter(shared?shared:confirmed_shelly_meter_identity(site,site_pump_epoch()),shared!=0);
+        const auto meter=confirmed_shelly_meter_identity(site,site_pump_epoch());
+        authority_energy_required=shared!=0 || (cottage_midea_selected() && meter!=0);
+        id->select_electric_meter(shared?shared:meter,shared!=0);
     }
     uint32_t last_reset_retry_ms=0;
     if(id) {
         xSemaphoreTake(lock_data,portMAX_DELAY);
         identifier=id;mpc_rows=rows;mpc_trend=trend;identifier_restored=restored;
-        publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,time(nullptr));
+        publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,time(nullptr),authority_energy_required);
         identifier_last_saved_sample_utc=restored?id->last_sample_utc():0;
         xSemaphoreGive(lock_data);
     }
@@ -3032,7 +3060,7 @@ static void optimizer_worker(void*) {
                 mpc_plan=MpcPlanRecord{};
                 plan_count=0;
                 last_plan.status=MpcStatus::InvalidInput;
-                publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now);
+                publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now,authority_energy_required);
                 xSemaphoreGive(lock_data);
             }
             if(owner_reset || (variable==id->variable_setpoints() && current_identity!=identity)) {
@@ -3061,7 +3089,7 @@ static void optimizer_worker(void*) {
                 mpc_plan=MpcPlanRecord{};
                 plan_count=0;
                 last_plan.status=MpcStatus::InvalidInput;
-                publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now);
+                publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now,authority_energy_required);
                 xSemaphoreGive(lock_data);
             } else if(reset_unpersisted &&
                       static_cast<uint32_t>(millis()-last_reset_retry_ms)>=60000u) {
@@ -3091,6 +3119,7 @@ static void optimizer_worker(void*) {
         const uint32_t meter_id=confirmed_shelly_meter_identity(meter_site,site_pump_epoch());
         const uint32_t shared_id=confirmed_shared_meter_identity(meter_site);
         const uint32_t observed_id=observed_shelly_meter_identity(meter_site,site_pump_epoch());
+        authority_energy_required=shared_id!=0 || (cottage_midea_selected() && meter_id!=0);
         if(id)id->select_electric_meter(shared_id?shared_id:meter_id,shared_id!=0);
         const auto revoke_authority=[&]() {
             if(!authority || !id)return;
@@ -3099,7 +3128,7 @@ static void optimizer_worker(void*) {
             xSemaphoreTake(lock_data,portMAX_DELAY);
             mpc_plan=MpcPlanRecord{};plan_count=0;mpc_row_count=0;
             last_plan.status=MpcStatus::InvalidInput;
-            publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now);
+            publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now,authority_energy_required);
             xSemaphoreGive(lock_data);
             if(epoch_known && !reset_unpersisted && authority_restore_gate.writable() &&
                authority_store(*authority,id->variable_setpoints(),model_store_identity(identity,model_epoch))) {
@@ -3184,7 +3213,7 @@ static void optimizer_worker(void*) {
             else if(authority->prune_nonactive_baseload(base.watts)) {
                 authority_dirty=true;
                 xSemaphoreTake(lock_data,portMAX_DELAY);
-                if(id)publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now);
+                if(id)publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now,authority_energy_required);
                 xSemaphoreGive(lock_data);
             }
         }
@@ -3194,7 +3223,7 @@ static void optimizer_worker(void*) {
             mpc_plan=MpcPlanRecord{};plan_count=0;
             last_plan.status=MpcStatus::InvalidInput;
             mpc_energy_in_kwh=false;mpc_energy_incremental=false;
-            if(id)publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now);
+            if(id)publish_authority(*id,authority,report_scratch?&report_scratch->learned:nullptr,now,authority_energy_required);
         }
         xSemaphoreGive(lock_data);
         ts=selected_room_sample(now);
@@ -3673,16 +3702,6 @@ static void optimizer_worker(void*) {
                 else identifier_nvs_failures++;
                 xSemaphoreGive(lock_data);
             }
-            // Freeze an eligible candidate only AFTER training on this
-            // closed observation. Its independent evidence starts next slot.
-            if(authority && epoch_known && !reset_unpersisted && !ota_installing &&
-               authority_restore_gate.writable() && (!shared_id || baseload_current(base,shared_id,now))) {
-                const auto* before=authority->candidate();
-                const auto since=before?before->frozen_since():0;
-                authority->consider(*id,now,report_scratch->learned,shared_id!=0 || (midea && meter_id!=0));
-                const auto* after=authority->candidate();
-                if((after?after->frozen_since():0)!=since)authority_dirty=true;
-            }
             // Restore sparse short-horizon evidence from local pre-fit
             // observations. The separate, optional archive retains rare
             // heating evidence across long OFF intervals and restarts.
@@ -3712,11 +3731,22 @@ static void optimizer_worker(void*) {
                authority_restore_gate.writable()) {
                 const auto key=model_store_identity(identity,model_epoch);
                 const bool need_energy=shared_id!=0 || (midea && meter_id!=0);
+                authority_energy_required=need_energy;
                 if(authority->advance(now,need_energy,report_scratch->learned,
                     [&](const ModelAuthority& prospective) {
                         return authority_store(prospective,id->variable_setpoints(),key);
                     })) {
                     authority_dirty=false;authority_saved_utc=now;
+                }
+                // Promotion uses the full current independent evidence
+                // before considering a replacement. A successful freeze
+                // is from the closed observation, never from a future one.
+                if(!shared_id || baseload_current(base,shared_id,now)) {
+                    const auto* before=authority->candidate();
+                    const auto since=before?before->frozen_since():0;
+                    authority->consider(*id,now,report_scratch->learned,need_energy);
+                    const auto* after=authority->candidate();
+                    if((after?after->frozen_since():0)!=since)authority_dirty=true;
                 }
                 if(authority_dirty && (!authority_saved_utc || now-authority_saved_utc>=3600) &&
                    authority_store(*authority,id->variable_setpoints(),key)) {
@@ -3821,7 +3851,7 @@ static void optimizer_worker(void*) {
             horizon_price_slots=hz->price_slots;horizon_weather_slots=hz->weather_slots;
             horizon_slots=hz->bridge.count;horizon_limit=hz->limit;
             bridge_status=hz->bridge.status;
-            publish_authority(*id,authority,&report_scratch->learned,now);
+            publish_authority(*id,authority,&report_scratch->learned,now,authority_energy_required);
             const auto* trend_model=pi.identifier?pi.identifier:id;
             mpc_trend_count=trend?trend_model->trend(trend,BuildingIdentifier::trend_slots):0;
             if(attempt && record.status!=MpcStatus::InvalidInput) {
@@ -4441,6 +4471,9 @@ static void status_endpoint() {
         cJSON_AddNumberToObject(root,"learning_samples",authority_info.learner_samples);
         cJSON_AddStringToObject(root,"learner_block",calibration_block_name(authority_info.learner_block));
         cJSON_AddNumberToObject(root,"challenger_validated_slots",authority_info.candidate_slots);
+        cJSON_AddStringToObject(root,"challenger_thermal_gate",authority_evidence_name(authority_info.candidate_evidence.thermal));
+        cJSON_AddStringToObject(root,"challenger_electric_gate",authority_evidence_name(authority_info.candidate_evidence.electric));
+        cJSON_AddBoolToObject(root,"authority_energy_required",authority_info.energy_required);
         cJSON_AddNumberToObject(root,"authority_checkpoint_failures",authority_failures.load());
         cJSON_AddBoolToObject(root,"authority_restore_pending",authority_checkpoint_restore_pending.load());
         cJSON_AddBoolToObject(root,"native_fallback_16_approved",control_native_fallback_approved.load());
@@ -4849,14 +4882,36 @@ static void mpc_endpoint() {
         "\"authority\":{\"generation\":%u,\"champion\":%s,\"challenger\":%s,\"previous\":%s,"
         "\"champion_revision\":%u,\"champion_since_utc\":%lld,\"challenger_revision\":%u,"
         "\"challenger_since_utc\":%lld,\"challenger_validated_slots\":%u,\"learner_samples\":%u,"
-        "\"learner_revision\":%u,\"learner_block\":\"%s\",\"checkpoint_saves\":%u,\"checkpoint_failures\":%u},",
+        "\"learner_revision\":%u,\"learner_block\":\"%s\",\"checkpoint_saves\":%u,\"checkpoint_failures\":%u,\"energy_required\":%s},",
         authority_info.generation,authority_info.active?"true":"false",
         authority_info.candidate?"true":"false",authority_info.previous?"true":"false",
         authority_info.active_revision,static_cast<long long>(authority_info.active_since),
         authority_info.candidate_revision,static_cast<long long>(authority_info.candidate_since),
         authority_info.candidate_slots,authority_info.learner_samples,authority_info.learner_revision,
-        calibration_block_name(authority_info.learner_block),authority_saves.load(),authority_failures.load());
+        calibration_block_name(authority_info.learner_block),authority_saves.load(),authority_failures.load(),
+        authority_info.energy_required?"true":"false");
     web.streamContent(buf);
+    const auto emit_lane=[&](const char* name,const AuthorityTelemetry::Lane& x) {
+        // Stream independently; never enlarge the shared endpoint buffer.
+        snprintf(buf,buf_capacity,
+            "\"%s\":{\"thermal\":\"%s\",\"electric\":\"%s\","
+            "\"samples15\":%u,\"heat15\":%u,\"off15\":%u,\"rms15\":%.4f,\"bias15\":%.4f,"
+            "\"samples60\":%u,\"heat60\":%u,\"off60\":%u,\"rms60\":%.4f,\"bias60\":%.4f,",
+            name,authority_evidence_name(x.thermal),authority_evidence_name(x.electric),
+            x.samples15,x.heat15,x.off15,x.rms15,x.bias15,
+            x.samples60,x.heat60,x.off60,x.rms60,x.bias60);
+        web.streamContent(buf);
+        char err[24];json_number_or_null(err,sizeof(err),x.electric_error,"%.5f",x.electric_samples>0);
+        snprintf(buf,buf_capacity,
+            "\"electric_samples\":%u,\"electric_heat\":%u,\"electric_relative_error\":%s,"
+            "\"last_sample_utc\":%lld,\"last_electric_utc\":%lld},",
+            x.electric_samples,x.electric_heat,err,static_cast<long long>(x.last_sample),
+            static_cast<long long>(x.last_electric));
+        web.streamContent(buf);
+    };
+    emit_lane("challenger_evidence",authority_info.candidate_evidence);
+    emit_lane("champion_evidence",authority_info.active_evidence);
+    emit_lane("previous_evidence",authority_info.previous_evidence);
     snprintf(buf,buf_capacity,
         "\"last_observation\":\"%s\",\"defrost_skipped_this_boot\":%u,\"last_saved_sample_utc\":%lld,"
         "\"nvs_free_entries\":%ld,\"nvs_required_entries\":%u,"

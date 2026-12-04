@@ -271,11 +271,11 @@ public:
                 if(authority)authority->observe(o);
                 id.add(o);
                 if(authority) {
-                    authority->consider(id,now+900,authority_scratch,s_.meter_pump_only);
                     authority->advance(now+900,s_.meter_pump_only,authority_scratch,[&](const ModelAuthority& model) {
                         size_t n=0;
                         return model.save(42,authority_checkpoint.data(),authority_checkpoint.size(),n);
                     });
+                    authority->consider(id,now+900,authority_scratch,s_.meter_pump_only);
                     m.authority_generation=authority->generation();
                 }
                 if(eval && !calibrated_logged && id.calibrated(now+900)) {
