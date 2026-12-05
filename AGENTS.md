@@ -1,5 +1,11 @@
 # AGENTS.md — Enevina Lite
 
+## P0. Kehityskoneen tallennusraja (2026-12-05)
+
+- Kun projektin kehityskoneella on erillinen kehitysdatalevy, kaikki kehityksen kirjoitukset kuuluvat sille, ei käyttöjärjestelmälevylle. Tämä koskee lähdekoodia, työkopioita, Docker/OCI/BuildKit/containerd-tallennusta, CI:tä, SDK:ta, riippuvuuksia, käännös- ja selainvälimuisteja sekä tilapäistiedostoja.
+- Lue kehityskoneen omat pakolliset agenttiohjeet ennen työtä. Varmenna datalevyn liitos, todelliset kirjoituspolut ja vapaa tila ennen operaatiota ja sen jälkeen. Älä käytä järjestelmälevyn oletustallennusta kehitykseen. Jos kirjoituspolkua ei voi varmentaa, älä käynnistä kyseistä operaatiota.
+- Älä muuta globaaleja palveluasetuksia, siirrä tuotantopalveluita tai poista muiden projektien aineistoa tämän ohjeen perusteella. Säilytä kaikki aiemmat aineistot ja noudata olemassa olevia hyväksyntämenettelyjä.
+
 ## Tuotteen suunta
 
 Enevina Lite on yhden lämpöpumpun paikallinen energianhallinta- ja optimointiohjain. Aktiivinen kehityskohde on olemassa olevan yhteensopivan pumppu- tai Wi-Fi-moduulin käyttö kotiverkossa. Kehitä käyttöönotto, mittaukset ja ohjaus mallin todellisten kyvykkyyksien mukaan.
