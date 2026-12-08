@@ -123,13 +123,13 @@ MpcResult optimize_forced_off_recovery(const Parameters& p,const State& initial,
 MpcResult optimize_stable_off_coast(const Parameters& p,const State& initial,
     Period* periods,size_t count,const CalibrationReport& cal,int64_t now,double target) {
     MpcResult result{};result.status=MpcStatus::Infeasible;
-    if(!periods || count!=4 || !valid(p) || p.variable_setpoints ||
+    if(!periods || count<2 || count>cal.stable_off.size() || !valid(p) || p.variable_setpoints ||
        !p.identified_response || !p.identified_electric || p.electric_intercept_kw!=0 ||
        initial.heat_requested || initial.minutes_in_mode<std::max(p.min_off_minutes,slot_minutes) ||
        !std::isfinite(initial.indoor_c) || !std::isfinite(target) ||
        initial.indoor_c<target || initial.indoor_c>p.maximum_indoor_c ||
        target<p.planning_min_c+p.planning_uncertainty_c ||
-       qualify_stable_off_horizon(cal,now,initial.indoor_c)<count)return result;
+       qualify_stable_off_horizon(cal,now,initial.indoor_c)!=cal.stable_off.size())return result;
     const double alpha=std::exp(-p.loss_kw_per_c*slot_hours/p.thermal_mass_kwh_per_c);
     if(!(alpha>0 && alpha<1))return result;
     std::array<Period,4> checked{};
@@ -305,6 +305,10 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
     };
     const uint64_t begun=clock();
     const uint32_t budget=controls.runtime_budget_ms;
+    const bool short_binary_search=rec.maintenance_storage && !rec.variable_setpoints &&
+        !in.controls.evaluate_first_quarter_switches;
+    const bool all_searches_exact=short_binary_search && b.count<=exact_fixed_horizon_slots;
+    controls.verify_short_fixed_feasibility=short_binary_search;
     size_t count=b.count;
     while(true) {
         const auto error=build(count);
@@ -329,6 +333,11 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                    (controls.cancel_requested && controls.cancel_requested(controls.cancel_context)))
                     return no_plan(MpcFallback::SolverTimeout);
                 rec.status=out.result.status;
+                if(out.result.status==MpcStatus::Infeasible && count>minimum) {
+                    --count;
+                    in.horizon->limit=HorizonLimit::ModelValidation;
+                    continue;
+                }
                 if(out.result.status!=MpcStatus::Ok)
                     return no_plan(MpcFallback::ModelValidating);
                 rec.stable_off_conditioned=true;
@@ -402,7 +411,7 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                 // through an uncontrollable first OFF quarter. The nominal
                 // comfort floor and all subsequent robust margins stay intact.
                 if(out.result.status==MpcStatus::Infeasible && rec.maintenance_storage &&
-                   !rec.variable_setpoints && in.limits.min_c==0 &&
+                   count>=mpc_min_horizon_slots && !rec.variable_setpoints && in.limits.min_c==0 &&
                    !initial.heat_requested && initial.minutes_in_mode<p.min_off_minutes) {
                     const auto retry_now=clock();
                     if(retry_now<begun || retry_now-begun>=budget)
@@ -421,7 +430,7 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                 // alternative separately. Same hard limits and unchanged
                 // HEAT envelopes. No added physical command or permission.
                 if(out.result.status==MpcStatus::Infeasible && rec.maintenance_storage &&
-                   !rec.variable_setpoints && in.meter_incremental && count==4 &&
+                   !rec.variable_setpoints && in.meter_incremental && count<=mpc_min_horizon_slots &&
                    !initial.heat_requested && initial.minutes_in_mode>=p.min_off_minutes &&
                    !controls.evaluate_first_quarter_switches) {
                     if(controls.cancel_requested && controls.cancel_requested(controls.cancel_context))
@@ -440,17 +449,22 @@ void plan_mpc_into(const PlannerInput& in,PlanRow* rows,
                 rec.status=out.result.status;
                 if(out.result.status!=MpcStatus::Infeasible && out.result.status!=MpcStatus::ReplayFailed)
                     return no_plan(fallback_for_status(out.result.status));
-            } else if(in.indoor_c>p.maximum_indoor_c) {
-                out.result.status=MpcStatus::Infeasible;
+            } else {
+                rec.status=out.result.status=MpcStatus::Infeasible;
             }
         }
-        // Try the next shorter independently validated horizon, not an
-        // arbitrary prefix of an infeasible plan. Share one clock budget.
+        // A qualified horizon covers its shorter leads. Re-solve them
+        // with their own terminal target and the same robust margins.
+        // Leave the schedule for other pump and horizon types unchanged.
         size_t shorter=0;
-        for(auto n:validation_horizon_slots)
+        if(short_binary_search && count<=exact_fixed_horizon_slots && count>minimum)shorter=count-1;
+        else for(auto n:validation_horizon_slots)
             if(n>=minimum && n<count)shorter=n;
-        if(!shorter)return no_plan(error==ModelBuildError::OutsideDomain?
-            MpcFallback::TargetOutsideModel:MpcFallback::SolverFailed);
+        if(!shorter) {
+            if(error==ModelBuildError::OutsideDomain)return no_plan(MpcFallback::TargetOutsideModel);
+            return no_plan(all_searches_exact && out.result.status==MpcStatus::Infeasible?
+                MpcFallback::NoFeasiblePlan:MpcFallback::SolverFailed);
+        }
         count=shorter;in.horizon->limit=HorizonLimit::ModelValidation;
     }
     b.count=count;

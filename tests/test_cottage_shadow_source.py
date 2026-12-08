@@ -58,7 +58,24 @@ class ShadowSurfaceTests(unittest.TestCase):
         worker=self.main.split("static void optimizer_worker(void*) {",1)[1].split("\nstatic void status_endpoint()",1)[0]
         self.assertNotIn("id->report(",worker)
         self.assertNotIn("const PlannerOutput po=",worker)
-        self.assertIn("pi.identifier=id;", self.main)
+        self.assertIn("pi.identifier=authority?authority->active():nullptr;", self.main)
+        self.assertIn("authority->observe(o);",self.main)
+        self.assertIn("authority->advance(now,need_energy",self.main)
+        self.assertLess(self.main.index("authority->advance(now,need_energy"),
+                        self.main.index("authority->consider(*id,now,report_scratch->learned,need_energy)"))
+        self.assertIn('emit_lane("challenger_evidence"',self.main)
+        self.assertIn('emit_lane("champion_evidence"',self.main)
+        self.assertIn('emit_lane("previous_evidence"',self.main)
+        self.assertIn("publish_authority(*id,authority",self.main)
+        self.assertIn("history_authority_write",self.main)
+        self.assertIn("authority_restore_gate.attempt",self.main)
+        self.assertIn("authority_restore_gate.pending()",self.main)
+        self.assertIn("AuthorityRestoreResult::Retry",self.main)
+        # The candidate and promotion now share the same gated block.
+        # Both normal and OTA checkpoint paths retain their own gate.
+        self.assertGreaterEqual(self.main.count("authority_restore_gate.writable()"),3)
+        block=self.main.split("if(authority && epoch_known && !reset_unpersisted && !ota_installing &&",1)[1]
+        self.assertIn("authority_restore_gate.writable()",block.split("authority->advance(",1)[0])
         worker = self.main.split("static void optimizer_worker(void*) {", 1)[1].split(
             "static void status_endpoint()", 1)[0]
         self.assertNotIn("optimize(priced_model", worker)

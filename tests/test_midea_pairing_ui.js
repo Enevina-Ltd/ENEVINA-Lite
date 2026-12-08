@@ -10,7 +10,7 @@ const elements=new Map(),$=id=>{
 let requests=[],jobState={pairing_id:7,pairing_pending:false,pairing_succeeded:true},reloads=0;
 const WZ={mideaChanged:true};
 const context={$,WZ,URLSearchParams,wzMideaStep:()=>true,WT:s=>s,state:{site:{pump_adapter:'midea_lan'},status:{air:{config_token:'test'}}},
- text:(id,v)=>{$(id).textContent=v;},setTimeout:fn=>fn(),reloadMidea:async()=>{reloads++;},
+ text:(id,v)=>{$(id).textContent=v;},setTimeout:fn=>fn(),reloadMidea:async()=>{reloads++;},wzPumpPreview:()=>'preview',
  fetch:async(url,opt)=>{requests.push({url,opt});return {ok:true,json:async()=>({queued:true,pairing_id:7})};},
  fetchJSON:async()=>jobState};
 vm.createContext(context);vm.runInContext(code,context);

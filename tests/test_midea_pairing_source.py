@@ -25,7 +25,7 @@ struct Credential {};
 }
 using namespace enevina::midea;
 struct Config {char host[16]{};char device_id[22]{};char token_hex[129]{};char key_hex[65]{};uint8_t protocol=3;};
-struct PairingJob { Config candidate{};uint32_t id=0,revision=0,link=0,endpoint=0,started=0;bool pending=false,succeeded=false,recovering=false;const char* code="not_tested";};
+struct PairingJob { Config candidate{};uint32_t id=0,revision=0,link=0,endpoint=0,started=0,received=0;State sample{};bool pending=false,succeeded=false,recovering=false;const char* code="not_tested";};
 PairingJob pairing;
 Config saved;
 uint32_t legacy_calibration_identity=77;
@@ -55,6 +55,7 @@ constexpr int WL_CONNECTED=1;
 struct {int status(){return WL_CONNECTED;}} WiFi;
 bool cottage_ota_network_maintenance(){return false;}
 bool is_midea_selected(){return selected;}
+uint64_t site_pump_unit(){return 0;}
 int cancels=0,persists=0,reads=0;
 void cottage_midea_automatic_cancel(){++cancels;}
 bool lease_held=true,persist_ok=true,change_link=false;
@@ -90,19 +91,18 @@ int main(){
  setup();lease_held=false;
  assert(process_pairing());assert(pairing.pending && reads==0 && persists==0);
  tick+=25001;assert(process_pairing());assert(!pairing.pending && persists==0);
- setup();persist_ok=false;
- assert(process_pairing());assert(reads==1 && persists==1 && !pairing.succeeded);
- assert(string(saved.host)=="10.0.0.2");
  setup();auto prior=revision.load();
- assert(process_pairing());assert(reads==1 && persists==1 && pairing.succeeded);
- assert(revision.load()==prior+1 && string(saved.host)=="10.0.0.3" && !observed.power);
- assert(last_success.load()==0 && observed_receipt_ms==0 && read_continuity.invalidations==1);
+ assert(process_pairing());assert(reads==1 && persists==0 && pairing.succeeded);
+ assert(pairing.sample.power && pairing.received==tick);
+ assert(revision.load()==prior && string(saved.host)=="10.0.0.2");
+ setup(true);persist_ok=false;
+ assert(process_pairing());assert(persists==1 && string(saved.host)=="10.0.0.2");
  setup(true);prior=revision.load();
  assert(process_pairing());assert(persists==1 && pilot.enabled && cancels==0);
  assert(revision.load()==prior && string(saved.host)=="10.0.0.3" && last_success.load()==0);
  assert(observed_receipt_ms==0 && read_continuity.invalidations==1 && legacy_calibration_identity==77);
- setup();strcpy(pairing.candidate.device_id,"456");
- assert(process_pairing());assert(persists==1 && legacy_calibration_identity==0);
+ setup();pilot.enabled=true;
+ assert(process_pairing());assert(persists==0 && !pairing.succeeded);
  setup(true);strcpy(pairing.candidate.device_id,"456");
  assert(process_pairing());assert(persists==0 && string(saved.host)=="10.0.0.2");
 }
@@ -116,11 +116,19 @@ class MideaPairingWorker(unittest.TestCase):
             subprocess.run([os.environ.get("CXX","g++"),"-std=c++17",str(cpp),"-o",str(exe)],check=True)
             subprocess.run([str(exe)],check=True)
     def test_config_route_never_persists_or_controls(self):
-        route=SERVICE.split('web.on("/api/midea/config"',1)[1].split('web.on("/api/midea/pilot"',1)[0]
+        route=SERVICE.split('web.on("/api/midea/config"',1)[1].split('web.on("/api/midea/commit"',1)[0]
         self.assertNotIn("persist_config(",route)
         self.assertNotIn("write_device",route)
         self.assertIn("pairing.pending=true",route)
+        self.assertNotIn("site_confirm_pump",route)
+        confirmation=SERVICE.split('web.on("/api/midea/commit"',1)[1].split('web.on("/api/midea/pilot"',1)[0]
+        self.assertIn("pairing_fresh()",confirmation)
+        self.assertIn("site_confirm_pump",confirmation)
+        self.assertIn("pilot={}",confirmation)
+        self.assertIn("pending_patch={}",confirmation)
         self.assertIn("pilot.enabled",route)
+        self.assertIn("!pilot.enabled",confirmation)
+        self.assertIn("read_continuity.invalidate()",confirmation)
     def test_recovery_requires_same_unambiguous_identity(self):
         recovery=SERVICE.split("void cottage_midea_recovery_tick()",1)[1]
         for item in ("hit.id!=device_id","hit.protocol!=saved.protocol","hit.conflicted","discovery_job.truncated()","revision.load()==scan_revision","rediscovery_needed(last_result.load())"):

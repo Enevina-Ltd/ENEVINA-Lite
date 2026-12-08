@@ -17,13 +17,11 @@
    its device options provide the saved credential export; save that JSON
    privately as a file. Delete unnecessary copies afterwards. Advanced
    settings retain the manual fallback.
-5. The existing Midea worker authenticates V3 (V2 uses the legacy local
-   protocol) and requires a real basic-state response matching the appliance
-   ID before committing the credentials. An enrollment job has a bounded
-   lifetime; polling its ID cannot mistake an older successful state for a
-   new pairing. Pairing is not permission to write to the pump. Continue the
-   normal wizard after a fresh read; physical control uses the existing
-   model/temperature-limit approval, and the optimizer uses the same adapter.
+5. Wait for the worker to authenticate V3 or read the V2 basic state.
+   The preview shows the verified appliance ID and available measurements.
+   Choose **Vahvista lämpöpumpun valinta / Confirm heat pump** to save the
+   connection. You can perform the same test and confirmation under Settings.
+   Pump control uses separate model and temperature-limit approval.
 
 ## First-time V3 limitation
 
@@ -55,12 +53,12 @@ current service availability for every account, or commercial licensing.
 A connection failure can schedule a rate-limited scan through the existing
 loop discovery service. Only a unique hit with the saved device ID and
 protocol, compatible type and current network/configuration generation is
-eligible. The worker verifies the candidate before persisting an address
-change. Pending or active commands prevent reconfiguration. The same-device
-recovery retains existing approvals and unresolved command reconciliation,
-and requires a fresh normal read before control resumes. No new task or
-watchdog is used. Calibration identity is now protocol + device ID, not IP;
-an existing IP-dependent calibration identifier will change once on upgrade.
+eligible. The worker verifies the candidate before adopting the address.
+Legacy connections save that address in their existing record. Confirmed
+enrolments retain their durable binding and can rediscover the same device
+after reboot. Pending or active commands prevent reconfiguration. The
+same-device recovery retains approvals and unresolved command reconciliation.
+A fresh normal read is required before control resumes.
 
 Credentials stay in the current NVS settings layout and are not returned by
 the API. The development firmware uses **HTTP on a trusted home LAN**, not
@@ -73,8 +71,8 @@ connected manufacturer cloud, Enevina server or HA dependency was introduced.
 
 The helper tools/frezzer_pair_from_core.py is for the authorized existing
 Core integration on a trusted LAN only. It now discovers the matching pump,
-submits the enrollment job and requires fresh verified state; it expects
-the new firmware API.
+submits the enrollment job and confirms a fresh draft for the expected
+appliance identity.
 
 ## Acceptance scope
 

@@ -7,6 +7,7 @@
 #include "cottage_local_http.hpp"
 #include "cottage_secure_ota.hpp"
 #include "cottage_site_settings.hpp"
+#include "cottage/pump_enrollment.hpp"
 #include "cottage_wifi.hpp"
 #include "pump/daikin_legacy.hpp"
 
@@ -101,14 +102,6 @@ bool configured(const Config& config) {
        !std::memchr(config.mac,0,sizeof(config.mac)) || std::strlen(config.mac)!=12)return false;
     IPAddress address;
     return address.fromString(config.host);
-}
-bool persists(const Config& c) {
-    Preferences p;
-    if(!p.begin("cottage_dai",false) || p.putBytes("legacy1",&c,sizeof(c))!=sizeof(c))return false;
-    Config stored{};
-    return p.getBytes("legacy1",&stored,sizeof(stored))==sizeof(stored) &&
-        stored.schema==c.schema && !std::strcmp(c.host,stored.host) &&
-        !std::strcmp(c.mac,stored.mac);
 }
 bool fresh(const Snapshot& s) {
     return s.received && s.link.current() && millis()-s.received_ms<=freshness_ms;
@@ -379,7 +372,7 @@ void enqueue(WebServer& web,Task task,const char* host="") {
     xSemaphoreTake(gate,portMAX_DELAY);
     const bool busy=state.busy || state.pending.task!=Task::None;
     if(!busy) {
-        state.pending={task,live_link(),{},web.arg("draft")=="true"};
+        state.pending={task,live_link(),{},task==Task::Identify || web.arg("draft")=="true"};
         strlcpy(state.pending.host,host,sizeof(state.pending.host));
     }
     xSemaphoreGive(gate);
@@ -404,8 +397,9 @@ void cottage_daikin_register_routes(WebServer& web) {
     if(!gate)return;
     Preferences p;
     Config saved{};
-    if(p.begin("cottage_dai",true) && p.getBytesLength("legacy1")==sizeof(saved) &&
-       p.getBytes("legacy1",&saved,sizeof(saved))==sizeof(saved) && configured(saved))
+    if((site_read_pump_connection("daikin_local_api",&saved,sizeof(saved)) ||
+        (!site_pump_unit() && p.begin("cottage_dai",true) && p.getBytesLength("legacy1")==sizeof(saved) &&
+       p.getBytes("legacy1",&saved,sizeof(saved))==sizeof(saved))) && configured(saved))
         state.saved=saved;
     web.on("/api/daikin/status",HTTP_GET,[&web](){
         if(web_ready(web,false))status(web);
@@ -486,8 +480,12 @@ void cottage_daikin_register_routes(WebServer& web) {
         xSemaphoreTake(gate,portMAX_DELAY);
         const bool matching=state.stage_id && id==String(state.stage_id) && fresh(state.staged) &&
             !state.busy && state.pending.task==Task::None;
-        const bool saved=matching && persists(state.staged.config);
+        const auto& candidate=state.staged.config;
+        const auto unit=pump_unit_identity(candidate.mac,std::strlen(candidate.mac));
+        const bool same=configured(state.saved) && std::strcmp(state.saved.mac,candidate.mac)==0;
+        const bool saved=matching && site_confirm_pump("daikin_local_api",unit,&candidate,sizeof(candidate),same);
         if(saved) {
+            state.staged.link=live_link();
             install(std::move(state.staged));
             state.staged={};state.stage_id=0;
             state.status="ok";
@@ -658,13 +656,8 @@ void cottage_daikin_tick() {
                 }
             }
         } else if(job.task==Task::Identify && result.sample.received) {
-            if(job.draft) {
-                if(++state.next_id==0)++state.next_id;
-                state.staged=std::move(result.sample);state.stage_id=state.next_id;
-            } else if(persists(result.sample.config)) {
-                install(std::move(result.sample));
-                state.staged={};state.stage_id=0;
-            } else result.status="storage";
+            if(++state.next_id==0)++state.next_id;
+            state.staged=std::move(result.sample);state.stage_id=state.next_id;
         } else if(job.task==Task::Read) {
             // A failed active poll withdraws the previous reading. A
             // staged read retains the proposed address for explicit retry.

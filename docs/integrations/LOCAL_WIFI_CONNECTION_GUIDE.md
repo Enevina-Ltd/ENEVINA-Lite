@@ -1,17 +1,33 @@
 # Enevina Lite — alkuperäisen valmistaja-Wi-Fin yhdistäminen (pilvetön LAN)
 
-**Tutkimusohje 19.11.2026; mallikohtainen fyysinen yhteensopivuus ei ole vahvistettu.** Liten Midea V2/V3 -tilanlukusovittimet on jo toteutettu lähdekoodiin mutta ei kenttävarmennettu. Muut tässä kuvatut Wi-Fi-sovittimet ovat referenssitutkimusta, eivät Enevina Liten toimivia ajureita. Nämä ovat ulkoisten HA-/harrastajaprojektien dokumentoituja testipolkuja oman C++/ESP32-S3-toteutuksen kehitykseen. **Yksi Lite → yksi pumppu.** Ei HA:ta, erillistä ohjainta, relettä tai IR-lähetintä valmiin Lite-tuotteen käytössä.
+**Yksi Lite → yksi pumppu.** Käytä pumpun yhteensopivaa alkuperäistä
+Wi-Fi-moduulia kotiverkossa. CN105 + ESPHome yhdistetään erillisen sillan kautta.
+Katso aktiiviset ajurit ja laitenäyttö [tukitaulukosta](LOCAL_WIFI_COMPATIBILITY.md).
 
-## Yleinen yhteyspolku
+## Käyttöönotto ja vaihtaminen
 
-1. Tarkista pumpusta **sisäyksikkö, Wi-Fi-moduulin malli, moduulin firmware ja käytetty sovellus**. Pelkkä kyltti "Wi-Fi" tai merkin nimi ei riitä.
-2. Wi-Fi-moduulin on oltava yhteydessä **omaan 2,4 GHz lähiverkkoon**. Lite ja pumppu saavat puhua toistensa kanssa: client isolation pois tältä yhteydeltä; VLAN-palomuuri avaa vain tarvittavat portit. Anna pumpulle tarvittaessa **DHCP-varaus**.
-3. Löydä IP reitittimen DHCP-listalta; aloita **valmistajakohtaisella read-only-discoveryllä**, ei sokkona tehtävillä ohjauskomentokokeilla.
-4. Selvitä laitteen **protokollaversio**, mahdollinen salasana, token/key, sertifikaatti ja niiden alkuperä (LAN vai pilvi). Tunnukset pidetään vain paikallisessa salatussa/turvallisesti rajatussa laitesäilössä, ei Gitissä eikä UI-lokissa.
-5. Testaa **LAN-tilaluku internetin ollessa katkaistu pumpulta** (ei pumppuun menevän WLANin katkaisua). Jos onnistuu vain jo aiemmin haetulla tokenilla, merkitse **L1**, ei aidosti pilvetöntä L0:aa.
-6. Enevina-ajuri: discovery, tunnistus, salattu paikallinen read-only-tilakysely, kuittausten/parserin virheet, tuoreusaika ja offline-palautuminen. Kirjoitukset ovat erillinen, myöhempi mallikohtainen hyväksyntävaihe.
+1. Liitä Lite ja pumpun moduuli samaan kotiverkkoon. Valitse käyttöönotossa
+   **Lämpöpumppu** tai avaa **Asetukset → Vaihda lämpöpumppu**.
+2. Valitse moduulin rajapinta. Etsi pumppu tai anna pyydetty osoite ja tunniste.
+   Midea V3:lle tarvitaan saman laitteen paritusvarmuuskopio tai token ja avain.
+3. Käynnistä yhteystesti. Tarkista tunniste, tilaluku, raportoidut lämpötilat ja
+   käytettävissä olevat toiminnot. Vahvista valinta. Peruminen tai epäonnistunut
+   testi jättää aiemmin tallennetun pumpun käyttöön.
+4. Uuden pumpun oletus on **pumpun oma huonelämpötila, 0,00 °C**. Ruuvi,
+   mittauskorjaus ja Shelly valitaan erikseen tarvittaessa. Jos pumpun mittaus
+   puuttuu, Lite kertoo syyn ja pumpun oma säädin on käytettävissä.
+5. Jos käytät Shellyä saman liitännän kautta uudella pumpulla, valitse uudelleen
+   **Vain lämpöpumppu**. Koko talon luokitus säilyy. Tarkista mallikohtaiset rajat
+   ennen Liten ohjauksen ottamista käyttöön.
 
-## Malliperhekohtainen käytännön polku
+Kotiverkon API: ajurin `identify`, Green `pair` tai Midean `config`
+käynnistää luonnostestin. Seuraa ajurin `status?draft=true` vastausta
+(CN105-silta palauttaa luonnoksen suoraan). Lähetä saatu `draft_id` ja
+nykyinen asetustunniste ajurin `commit`-reittiin valinnan vahvistamiseksi.
+Midea palauttaa lisäksi `pairing_id`:n työn seurantaan. `/api/settings`
+tallentaa muut asetukset ja kertoo nykyisen pumpun.
+
+## Malliperheiden taustalähteet ja tunnistaminen
 
 ### 1. Midea (kellarin pumppu on ensisijainen pilotti)
 
@@ -40,7 +56,7 @@
 
 ### 4. Mitsubishi Heavy Industries WF-RAC
 
-- Eri valmistaja kuin **Mitsubishi Electric**. Vain Smart M-Air / **WF-RAC**, **WF-RAC-HTTPS** tai **WCBN4612L**.
+- Eri valmistaja kuin **Mitsubishi Electric**. Lite toteuttaa Smart M-Airin **WF-RAC HTTP** -rajapinnan. Lähteissä esiintyvät myös WF-RAC-HTTPS ja WCBN4612L.
 - Pumpun valmistajan Wi-Fi-moduuli liittyy omaan WLANiin. Etsi DHCP:stä tai mDNS-palvelusta `_beaver._tcp`; yhteys moduulin paikalliseen HTTP(S)-API:in **portissa 51443**.
 - Lähde [WF-RAC HA](https://github.com/blues-sechseck/Mitsubishi-WF-RAC-Integration); itsenäinen LAN-esimerkki [AirLAN](https://github.com/erdtsieck/airlan). Laitteen käyttäjä-/write-lock-käytös tutkittava ennen komentoja.
 - Tunnettu harrastajamallisarja SRK20ZS-WF / SRK35ZS-WF / SCM45ZS-W; ei Enevina-hyväksyntää.

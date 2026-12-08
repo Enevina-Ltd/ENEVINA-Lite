@@ -74,6 +74,7 @@ std::string json_extended(const Metrics& m) {
         m.commands_during_fault,m.mode_dwell_blocks,m.unexpected_dwell_violations,
         m.compressor_starts,m.starts,m.learned_samples,m.skipped_samples,m.restored_samples,
         m.reboot_checks,m.nonfinite_slots,m.journal_refreshes,m.journal_failures);
+    o+=fmt(",\"authority_generation\":%u",m.authority_generation);
     o+=",\"writer_gates\":"+json_map(m.gates);
     return o+"}";
 }

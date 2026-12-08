@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 // Automatic, deterministic building + heat-pump identification for the
 // HEAT 16 C / OFF cottage model (cottage/physics.hpp). No AI, no training
 // service: a 6-parameter recursive least-squares (RLS) fit of the SAME
@@ -143,6 +144,8 @@ struct HorizonError {
     double over_c=0,under_c=0; // signed extremes as positive magnitudes
     double timing_bound_c=0;
 };
+// Single error policy shared by planner and authority diagnostics.
+namespace identification_detail { bool horizon_error_ok(const HorizonError& e); }
 struct HorizonValidationReport {
     unsigned slots=0;
     uint32_t completed=0,aborted=0; // completed counts only independent windows
@@ -156,7 +159,7 @@ struct HorizonValidationReport {
 struct ShortTraceGuard {
     bool selected=false;
     unsigned phase=0;
-    HorizonError primary{},all_replay{};
+    HorizonError primary{},all_replay{},fresh_replay{};
 };
 // Conditional evidence for a continuously OFF request after a full
 // observed OFF quarter. The independent lane is chosen by count, never
@@ -254,6 +257,25 @@ public:
 
     explicit BuildingIdentifier(bool variable_setpoints=false);
     void reset();
+    // A fixed, independently validated control snapshot. Learning evidence
+    // remains with the source; only observations AFTER the freeze may
+    // qualify this specific coefficient vector for actuation.
+    bool freeze_from(const BuildingIdentifier& source);
+    bool frozen() const {return frozen_since_>0;}
+    int64_t frozen_since() const {return frozen_since_;}
+    uint32_t frozen_electric_count() const {return frozen_electric_count_;}
+    uint32_t frozen_electric_heat() const {return frozen_electric_heat_;}
+    int64_t frozen_electric_utc() const {return frozen_electric_utc_;}
+    double frozen_electric_relative_error() const {
+        return frozen_electric_sq_>0?std::sqrt(frozen_electric_err_sq_/frozen_electric_sq_):1.;
+    }
+    bool same_meter(uint32_t identity,bool incremental) const {
+        return electric_meter_identity_==identity && electric_incremental_==(identity!=0 && incremental);
+    }
+    bool same_baseload(double watts) const;
+    static constexpr size_t frozen_blob_capacity=12288;
+    bool save_frozen(uint32_t identity,uint8_t* out,size_t cap,size_t& used) const;
+    bool load_frozen(uint32_t identity,const uint8_t* in,size_t size);
     bool variable_setpoints() const { return variable_setpoints_; }
     // Retain the electric fit only while it belongs to the selected meter.
     // Identity zero withdraws consent for the electric fit.
@@ -365,7 +387,7 @@ private:
     std::array<HorizonState,validation_horizon_slots.size()> horizons_{};
     struct ShortTraceLane {
         HorizonValidationReport evidence{};
-        HorizonError all_replay{};
+        HorizonError all_replay{},fresh_replay{};
         unsigned phase=0;
     };
     std::array<ShortTraceLane,2> short_trace_{};
@@ -377,6 +399,10 @@ private:
     void push_trend(int64_t utc, double measured, double one_step, double open_loop);
     void refresh_state();
 
+    int64_t frozen_since_=0; // separate format; legacy adaptive checkpoint unchanged
+    int64_t frozen_electric_utc_=0;
+    uint32_t frozen_electric_count_=0,frozen_electric_heat_=0;
+    double frozen_electric_sq_=0,frozen_electric_err_sq_=0;
     bool variable_setpoints_=false;
     RlsState<thermal_n> thermal_{};
     RlsState<electric_n> electric_{};

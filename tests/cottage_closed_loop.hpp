@@ -13,6 +13,7 @@
 //                           slot, only the first decision executed.
 // Nothing here is a device test or a field result.
 #include "cottage/building_identification.hpp"
+#include "cottage/model_authority.hpp"
 #include "cottage/learning_trace.hpp"
 #include "cottage/mitsubishi_control_policy.hpp"
 #include "cottage/optimization_profile.hpp"
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -87,6 +89,7 @@ struct Scenario {
     // Identifier prior: a deliberately wrong capacity/lift guess.
     bool wrong_prior=false;
     bool meter_pump_only=false;
+    bool fixed_model_authority=false;
     // Extended simulator: all values below are explicit SYNTHETIC test
     // fixtures, not manufacturer performance curves or verified capabilities.
     std::string adapter_id, pump_profile, test_case;
@@ -145,6 +148,7 @@ struct Metrics {
     unsigned violation_slots=0, starts=0;
     double equalized_cost=0;         // cost + energy to return to the initial state
     unsigned mpc_active=0, mpc_attempts=0, solver_failures=0;
+    unsigned authority_generation=0;
     unsigned learned_range_limited_plans=0, invalid_learned_range_plans=0;
     unsigned calibrated_at_slot=0;   // 0 = calibrated before evaluation
     bool calibrated_at_end=false;
@@ -206,12 +210,19 @@ public:
             "lite_price":"calibrated_mpc";
         BuildingIdentifier id(s_.plant.variable_setpoints);
         constexpr uint32_t identity=42;
-        if(s_.extended() && (s_.meter_pump_only || s_.incremental_meter)) {
+        const bool need_energy=s_.incremental_meter || s_.require_pump_energy_model ||
+            (!s_.extended() && s_.meter_pump_only);
+        std::unique_ptr<ModelAuthority> authority;
+        if(s_.fixed_model_authority)
+            authority=std::make_unique<ModelAuthority>(s_.plant.variable_setpoints);
+        if((s_.extended() || authority) && (s_.meter_pump_only || s_.incremental_meter)) {
             id.select_electric_meter(identity,s_.incremental_meter);
             if(s_.incremental_meter) id.note_baseload_regime(170.0);
         }
+        CalibrationReport authority_scratch{};
+        std::vector<uint8_t> authority_checkpoint(authority?ModelAuthority::blob_capacity:0);
         std::vector<LearningTraceRecord> journal;
-        journal.reserve(learning_trace_capacity);
+        journal.reserve(learning_validation_capacity);
         if(s_.wrong_prior) id.set_prior(4*16.67,3*26.0,50.0);
         Parameters plant=s_.plant;
         State st{s_.initial_c,s_.extended() && s_.read_only,120};
@@ -259,10 +270,29 @@ public:
                 const bool saved_validation=saved && id.save_validation(identity,fp,
                     validation.data(),validation.size(),nvalidation);
                 BuildingIdentifier restored(plant.variable_setpoints);
+                bool authority_restored=!authority;
+                std::unique_ptr<ModelAuthority> restored_authority;
+                if(authority) {
+                    size_t n=0;
+                    restored_authority=std::make_unique<ModelAuthority>(plant.variable_setpoints);
+                    authority_restored=authority->save(identity,authority_checkpoint.data(),
+                        authority_checkpoint.size(),n) &&
+                        restored_authority->load(identity,authority_checkpoint.data(),n) &&
+                        restored_authority->generation()==authority->generation();
+                    const auto same=[](const BuildingIdentifier* a,const BuildingIdentifier* b) {
+                        return (!a && !b) || (a && b && a->revision()==b->revision() &&
+                            a->frozen_since()==b->frozen_since());
+                    };
+                    authority_restored=authority_restored &&
+                        same(authority->active(),restored_authority->active()) &&
+                        same(authority->candidate(),restored_authority->candidate()) &&
+                        same(authority->previous(),restored_authority->previous());
+                }
                 if(saved_validation && restored.load(identity,blob.data(),nblob) &&
                    restored.load_validation(identity,fp,validation.data(),nvalidation) &&
-                   restored.samples()==n_before) {
+                   restored.samples()==n_before && authority_restored) {
                     id=restored;
+                    if(authority)authority=std::move(restored_authority);
                     m.restored_samples=n_before;
                     ++m.reboot_checks;
                 }
@@ -298,7 +328,7 @@ public:
                 BootstrapInput ti=bi;ti.prices_contiguous_and_fresh=false;
                 proposal=bootstrap_price_decision(ti);
             } else if(kind==Kind::Mpc && eval) {
-                proposal=mpc_proposal(id,i,now,t_meas,sensor_ok,weather_ok,prices_ok,
+                proposal=mpc_proposal(authority?authority->active():&id,i,now,t_meas,sensor_ok,weather_ok,prices_ok,
                                       st,since_change,boot,m,setpoint,link_ok && !rejected,defrost,meter_ok);
                 if(s_.extended()) {
                     if(last_source_==std::string("MPC")) {
@@ -449,11 +479,25 @@ public:
                     int previous=-1;
                     id.replay_coefficients(r.thermal_before,r.electric_before,r.previous_slot_utc,previous);
                     r.set_previous_mode(previous);
+                    if(authority)authority->observe(o);
                     id.add(o);r.revision_after=id.revision();
                     r.reason=static_cast<uint32_t>(id.last_observation());r.seal();
-                    if(journal.size()==learning_trace_capacity)journal.erase(journal.begin());
+                    if(journal.size()==learning_validation_capacity)journal.erase(journal.begin());
                     journal.push_back(r);
-                } else id.add(o);
+                } else {
+                    if(authority)authority->observe(o);
+                    id.add(o);
+                }
+                if(authority) {
+                    if(s_.extended() && id.samples()>=CalibrationLimits::min_samples && !journal.empty())
+                        authority->replay(identity,journal.data(),journal.size(),now+900);
+                    authority->advance(now+900,need_energy,authority_scratch,[&](const ModelAuthority& model) {
+                        size_t n=0;
+                        return model.save(identity,authority_checkpoint.data(),authority_checkpoint.size(),n);
+                    });
+                    authority->consider(id,now+900,authority_scratch,need_energy);
+                    m.authority_generation=authority->generation();
+                }
                 if(eval && !calibrated_logged && id.calibrated(now+900)) {
                     calibrated_logged=true;m.calibrated_at_slot=static_cast<unsigned>(i-s_.learn_slots+1);
                 }
@@ -502,7 +546,7 @@ public:
     }
 
 private:
-    BootstrapDecision mpc_proposal(const BuildingIdentifier& id,size_t i,int64_t now,
+    BootstrapDecision mpc_proposal(const BuildingIdentifier* id,size_t i,int64_t now,
         double t_meas,bool sensor_ok,bool weather_ok,bool prices_ok,const State& st,
         uint32_t since_change,const BootstrapDecision& boot,Metrics& m,
         double setpoint,bool link_ok,bool defrost,bool meter_ok) {
@@ -531,7 +575,7 @@ private:
                 prices.size(),weather.data(),weather.size(),sim_pricer,nullptr,192,
                 mpc_min_horizon_slots);
         PlannerInput pi{};pi.pump_limits=s_.limits;
-        pi.now_utc=now;pi.identifier=&id;pi.meter_pump_only=s_.meter_pump_only && meter_ok;
+        pi.now_utc=now;pi.identifier=id;pi.meter_pump_only=s_.meter_pump_only && meter_ok;
         pi.meter_incremental=s_.incremental_meter && meter_ok;
         pi.require_pump_energy_model=s_.require_pump_energy_model;
         pi.low_temperature_cycle=pi.maintenance_storage=s_.fixed_cn105_maintenance;
@@ -548,7 +592,7 @@ private:
         if(s_.extended())pi.forecast={true,static_cast<uint32_t>(known/86400),
             1,static_cast<uint32_t>(issue+1)};
         pi.controls.runtime_budget_ms=s_.extended()?1800:60000;
-        const auto rep=id.report(now);
+        const auto rep=id?id->report(now):CalibrationReport{};
         const auto qualification=qualify_horizon(rep,now);
         const bool calibrated=qualification.slots>=mpc_min_horizon_slots;
         PlannerOutput po{};
@@ -564,7 +608,8 @@ private:
                 // UNSAFE_START = the measured room is below the planning floor;
                 // handled by the fallback, it is not a solver failure.
                 if(po.record.status!=MpcStatus::Ok &&
-                   po.record.status!=MpcStatus::UnsafeStart) {
+                   po.record.status!=MpcStatus::UnsafeStart &&
+                   po.record.planning_fallback!=MpcFallback::NoFeasiblePlan) {
                     m.solver_failures++;
                     m.solver_status[mpc_status_label(po.record.status)]++;
                 }
@@ -600,7 +645,7 @@ private:
             else if(out.proposal.action==BootstrapAction::Hold)++m.mpc_hold;
             if(po.record.stable_off_conditioned)++m.stable_off_plans;
             if(hz.limit==HorizonLimit::LearnedOutdoorRange)++m.learned_range_limited_plans;
-            const auto estimate=id.report(now).model;
+            const auto estimate=rep.model;
             for(size_t k=0;k<po.record.count;++k) {
                 const double to=hz.bridge.periods[k].outdoor_c;
                 if(!std::isfinite(to) || to<estimate.outdoor_min_c-CalibrationLimits::outdoor_margin_c ||
@@ -729,6 +774,7 @@ inline const std::array<PumpFixture,12>& pump_fixtures() {
 inline Scenario pump_scenario(const PumpFixture& f,const std::string& scenario) {
     Scenario s{};
     s.adapter_id=f.adapter;s.pump_profile=f.profile;s.test_case=scenario;
+    s.fixed_model_authority=true;
     s.name=s.pump_profile+"__"+scenario;
     s.description="Synthetic plant/capability fixture; no model-specific field claim";
     s.t0=1768168800;s.learn_slots=14*96;s.eval_slots=scenario=="long_off_reheat"?5*96:4*96;
@@ -819,7 +865,8 @@ inline bool simulation_integrity(const Scenario& s,const Metrics& m) {
         (s.reboot_slot==static_cast<size_t>(-1) || m.controller!="calibrated_mpc" ||
             (m.reboot_checks==1 && m.restored_samples>0 && m.learned_samples>=m.restored_samples)) &&
         (m.controller!="calibrated_mpc" ||
-            m.mpc_active==m.mpc_applied+m.mpc_not_applied);
+            m.mpc_active==m.mpc_applied+m.mpc_not_applied) &&
+        (!s.fixed_model_authority || !m.mpc_active || m.authority_generation>0);
 }
 inline const char* economic_verdict(const Metrics& p,const Metrics& m) {
     // A comparable terminal-energy adjustment is approximate, not a

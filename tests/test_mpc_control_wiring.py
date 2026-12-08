@@ -81,7 +81,13 @@ class MpcControlWiring(unittest.TestCase):
     def test_plan_bound_to_its_slot_and_calibration(self):
         self.assertIn("record.first_utc+900", MAIN)
         self.assertIn("in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;", MAIN)
-        self.assertIn("p.count>in.validated_slots || p.model_revision!=in.model_revision", ARB)
+        self.assertIn("const unsigned validated=in.plan.stable_off_conditioned?", ARB)
+        self.assertIn("in.stable_off_validated_slots:in.validated_slots;", ARB)
+        self.assertIn("in.stable_off_validated_slots=qualify_stable_off_horizon(calibration_snapshot,now,in.indoor_c);", MAIN)
+        self.assertIn("p.count>validated || p.model_revision!=in.model_revision", ARB)
+        self.assertIn("p.forced_off_recovery || p.initial_heat || p.first_heat || in.pump_heat", ARB)
+        self.assertIn("p.count<2 || p.count>4 || in.stable_off_validated_slots<4", ARB)
+        self.assertIn("p.first_setpoint_c!=0", ARB)
         self.assertIn("in.now_utc>=p.first_utc+900", ARB)
         self.assertIn("pi.controls.runtime_budget_ms=1800;", WORKER)
         self.assertIn("pi.controls.cancel_requested=cottage_cancel;", WORKER)
@@ -89,6 +95,12 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("future_weather(weather,64,&ws)",WORKER)
         self.assertIn("record.has_plan && forecast_changed",WORKER)
         self.assertIn("!in.forecast_current || !(p.forecast==in.forecast)",ARB)
+
+    def test_authority_error_metrics_require_observations(self):
+        lane = MAIN.split("const auto emit_lane=", 1)[1].split('emit_lane("challenger_evidence"', 1)[0]
+        for metric, horizon in (("rms15",15), ("bias15",15), ("rms60",60), ("bias60",60)):
+            self.assertIn(f'json_number_or_null({metric},sizeof({metric}),x.{metric},"%.4f",x.samples{horizon}>0)', lane)
+            self.assertIn(r'\"'+metric+r'\":%s', lane)
 
     def test_no_nan_or_untrusted_energy_in_json(self):
         plan = MAIN.split("static void plan_endpoint() {", 1)[1].split("static void mpc_endpoint() {", 1)[0]
@@ -136,7 +148,7 @@ class MpcControlWiring(unittest.TestCase):
         self.assertNotIn("cn105_bridge_get", WORKER)
         self.assertIn("common_request_history.interval(slot.pump_start,view)", WORKER)
         self.assertIn("o.heat_requested=view_heat;", WORKER)
-        arb = MAIN.split("static ArbiterInput build_arbiter_input(", 1)[1].split("\n}\n", 1)[0]
+        arb = MAIN.split("static void build_arbiter_input_into(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("const auto state=optimizer_pump_state(now,midea);", arb)
         self.assertIn("mpc_confirmed_slot_utc.load()==in.plan.first_utc", arb)
         self.assertIn("state.automatic_queued_utc>=in.plan.computed_utc", arb)
@@ -186,7 +198,11 @@ class MpcControlWiring(unittest.TestCase):
     def test_model_bound_to_indoor_sensor_and_plan_display_uses_controller_validity(self):
         # Codex P2 #1 (PR #63): the learned model describes the room the bound
         # RuuviTag measures; re-binding resets learning and revokes plans.
-        ident = MAIN.split("static uint32_t identifier_identity(bool legacy_midea=false) {", 1)[1].split("\n}\n", 1)[0]
+        ident = MAIN.split("static uint32_t identifier_identity(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("site_pump_epoch()", ident)
+        restore = MAIN.split("static bool identifier_restore(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("cottage_midea_selected() && !site_pump_epoch()", restore)
+        self.assertIn("model_store_identity(legacy_site,reset_epoch)", restore)
         self.assertIn("c23_indoor_binding_id()", ident)
         air = (ROOT / "firmware/cottage/src/cottage_air_service.cpp").read_text(encoding="utf-8")
         bind = air.split("if(binding_changed) {", 1)[1].split("log_event(4", 1)[0]
@@ -236,7 +252,8 @@ class MpcControlWiring(unittest.TestCase):
         # Codex P2 (PR #63): the legacy rows are cleared on every verified mode
         # change, including the plan's own acknowledged transition.
         plan = MAIN.split("static void plan_endpoint() {", 1)[1].split("static void json_number_or_null", 1)[0]
-        self.assertIn("const MpcPlanRecord record=mpc_plan;", plan)
+        self.assertIn("scratch->record=mpc_plan;", plan)
+        self.assertIn("const auto& record=scratch->record;", plan)
         self.assertIn("mpc_row_count", plan)
         self.assertIn("std::copy(mpc_rows,mpc_rows+n,rows_mem.get());", plan)
         self.assertIn("record.status==MpcStatus::Ok", plan)
@@ -245,7 +262,7 @@ class MpcControlWiring(unittest.TestCase):
         self.assertNotIn("plan_rows", plan)
 
     def test_owner_comfort_limits_reach_planner_and_controller(self):
-        arb = MAIN.split("static ArbiterInput build_arbiter_input(", 1)[1].split("\n}\n", 1)[0]
+        arb = MAIN.split("static void build_arbiter_input_into(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("in.limits=owner_comfort_limits();", arb)
         self.assertIn("pi.limits=owner_comfort_limits();", WORKER)
         self.assertIn("static ComfortLimits owner_comfort_limits()", MAIN)
@@ -264,8 +281,8 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("apply_profile(input,site.profile,site.comfort_min_c,site.comfort_max_c", boot)
 
     def test_meter_scope_uses_owner_confirmation_and_binds_both_reads(self):
-        self.assertIn("confirmed_shelly_meter_identity(site_settings_snapshot())", MAIN)
-        self.assertIn("confirmed_shelly_meter_identity(settings)", MAIN)
+        self.assertIn("confirmed_shelly_meter_identity(site_settings_snapshot(),site_pump_epoch())", MAIN)
+        self.assertIn("confirmed_shelly_meter_identity(settings,epoch)", MAIN)
         self.assertIn("slot.energy_meter_identity==meter_id", WORKER)
         self.assertIn("meter.meter_identity==meter_id", WORKER)
         self.assertIn("pi.meter_pump_only=meter_id!=0;", WORKER)

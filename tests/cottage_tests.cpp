@@ -71,11 +71,14 @@ static void room_temperature_uses_the_selected_fresh_source() {
     pump.source=PumpStateSource::Gateway;
     pump.evidence.received_utc=now-5;
     pump.indoor_c=22.5;
-    const auto a=room_temperature_sample({},ruuvi,pump,now);
-    check(valid_temperature(a,now) && a.indoor_c==20.6,"default uses Ruuvi");
+    const auto a=room_temperature_sample({RoomTemperatureSource::Ruuvi,0},ruuvi,pump,now);
+    check(valid_temperature(a,now) && a.indoor_c==20.6,"explicit Ruuvi selection is honored");
     const RoomTemperatureConfig selected{RoomTemperatureSource::Pump,-150};
     check(!room_temperature_sample(selected,ruuvi,pump,now).received,"unproven pump reading is unavailable");
     pump.source=PumpStateSource::DirectLan;
+    const auto factory=room_temperature_sample({},ruuvi,pump,now);
+    check(valid_temperature(factory,now) && factory.indoor_c==22.5,
+          "factory uses uncorrected pump temperature even with bound Ruuvi");
     const auto b=room_temperature_sample(selected,ruuvi,pump,now);
     check(valid_temperature(b,now) && b.indoor_c==21.0 && b.captured_utc==now-5,"calibrated LAN reading");
     const TemperatureSample no_ruuvi{};
@@ -94,11 +97,11 @@ static void room_temperature_uses_the_selected_fresh_source() {
     const auto c=room_temperature_sample(selected,ruuvi,pump,now);
     check(valid_temperature(c,now) && c.captured_utc==now-8,"original verified UART time");
     const TemperatureSample local_ruuvi{true,0,10.5,true,1000};
-    const auto local=local_room_temperature_sample({},local_ruuvi,{},2000);
+    const auto local=local_room_temperature_sample({RoomTemperatureSource::Ruuvi,0},local_ruuvi,{},2000);
     check(valid_local_temperature(local,2000) && local.captured_utc==0 && local.indoor_c==10.5,
           "clockless local Ruuvi, no invented UTC");
     check(!valid_temperature(local,now),"boot-relative sample must not train UTC model");
-    check(!local_room_temperature_sample({},local_ruuvi,{},181001).received,"stale local Ruuvi");
+    check(!local_room_temperature_sample({RoomTemperatureSource::Ruuvi,0},local_ruuvi,{},181001).received,"stale local Ruuvi");
     pump.local_bus_sample=true;pump.local_capture_ms=1000;
     const auto local_pump=local_room_temperature_sample(selected,{},pump,2000);
     check(valid_local_temperature(local_pump,2000) && local_pump.indoor_c==21.0,"clockless verified UART");

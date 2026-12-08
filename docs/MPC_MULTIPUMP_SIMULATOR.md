@@ -45,7 +45,7 @@ without prices, Lite price control, and Lite MPC with real fallback):
 
 - Normal weather and time-varying prices.
 - A 60-hour mild period followed by renewed demand, beyond the 48-hour
-  learning journal. Constant background gain in the cottage, unobserved
+  short learning journal (the authority replay archive retains up to 14 days). Constant background gain in the cottage, unobserved
   temporary internal gain in residential fixtures. No forced OFF commands.
 - Negative total prices, morning/evening peaks and price shocks.
 - Cold spell and observed defrost, including physically undersized
@@ -59,7 +59,11 @@ thermostat and no Lite actuation. All controllers share the same 14-day
 price-controlled warmup, deterministic noise and exogenous weather/prices.
 They start the 4- or 5-day comparison without resetting the building or
 injecting a trained identifier. The model learns prospectively from closed
-quarters. The real bounded local prefit journal is refreshed before planning.
+quarters. The production ModelAuthority freezes, independently validates and
+promotes a champion before MPC can act; the adaptive learner never commands
+directly. The bounded validation archive is replayed after closed quarters.
+The reboot case restores and verifies both the learner and frozen authority
+roles, generation, revisions and freeze times.
 Current weather forecast errors, grid quantization, start delays, residual
 heat, different building heat capacities, heat loss and COP, native
 thermostat modulation, and known defrost reduce the fit's advantages.
@@ -73,7 +77,8 @@ costs, actual simulated electricity, temperature extrema, degree-hours
 outside common limits, estimated compressor-run starts and request starts,
 MPC proposal/applied/HEAT/OFF/HOLD counts, longest OFF/idle and fallback
 streaks, activity during and after the long mild episode, fallback reasons,
-solver status/runtime, model samples, checkpoint restore and command gates.
+solver status/runtime, model samples, authority generation, checkpoint restore
+and command gates.
 The trace gives per-quarter room temperature, outdoor temperature, requested
 mode/setpoint, price, energy, cost, data availability and model sample count.
 A simulated applied decision means the requested mode/setpoint was obtained

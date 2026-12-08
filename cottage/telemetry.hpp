@@ -38,7 +38,7 @@ bool valid_temperature(const TemperatureSample& sample,int64_t now_utc,int64_t m
 bool valid_local_temperature(const TemperatureSample& sample,uint32_t now_ms,uint32_t max_age_ms=180000);
 enum class RoomTemperatureSource : uint8_t { Ruuvi, Pump };
 struct RoomTemperatureConfig {
-    RoomTemperatureSource source=RoomTemperatureSource::Ruuvi;
+    RoomTemperatureSource source=RoomTemperatureSource::Pump;
     int16_t correction_c100=0;
 };
 inline bool valid_room_temperature_config(RoomTemperatureConfig c) {
