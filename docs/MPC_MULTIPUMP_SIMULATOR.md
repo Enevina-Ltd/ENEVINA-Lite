@@ -21,7 +21,14 @@ build/cottage_closed_loop_cli --trace midea_v3__long_off_reheat mpc > trace-mide
 ```
 
 The existing CLI invocation and legacy single-plant tests remain available.
-The `cottage_multipump_simulation` CTest runs the full matrix: it fails on
+The twelve `cottage_multipump_simulation_0` through
+`cottage_multipump_simulation_11` CTests collectively run the full matrix,
+partitioned by scenario ordinal to keep Debug runs within the existing
+300-second per-test timeout. Every scenario belongs to exactly one shard;
+each shard still verifies catalogue coverage. For example,
+`cottage_closed_loop_cli --matrix-shard 0 12 shard0.json shard0.md` runs the
+first shard. The unsharded `--matrix` and `--strict-matrix` reports are
+unchanged. The regression fails on
 an unrepresented selectable air-to-air adapter, unsafe/unverified simulated
 command, invalid setpoint, dwell violation, invalid learned-range plan,
 MPC during declared unavailable inputs, nonfinite output, incomplete

@@ -84,7 +84,24 @@ bool write_report(const char* path,const std::string& body) {
     const bool ok=std::fwrite(body.data(),1,body.size(),f)==body.size();
     return std::fclose(f)==0 && ok;
 }
-int run_matrix(int argc,char** argv,bool strict) {
+// Parse a small nonnegative decimal without exceptions or overflow.
+bool matrix_index(const char* arg,unsigned& value) {
+    value=0;
+    if(!arg || !*arg)return false;
+    for(const char* p=arg;*p;++p) {
+        if(*p<'0' || *p>'9' || value>max_horizon_slots)return false;
+        value=10*value+unsigned(*p-'0');
+    }
+    return value<=max_horizon_slots;
+}
+int run_matrix(int argc,char** argv,bool strict,unsigned shard=0,unsigned shards=1,
+               int report_index=2) {
+    const auto matrix=multipump_scenarios();
+    if(!shards || shards>matrix.size() || shard>=shards) {
+        std::fprintf(stderr,"Invalid matrix shard\n");return 2;
+    }
+    if(shards>1)std::printf("SHARD %u/%u\n",shard,shards);
+
     std::string json="{\"evidence\":\"SIMULATED_HOST_ONLY\","
         "\"note\":\"Synthetic fixtures, not manufacturer curves or physical device evidence. "
         "Same native production planner, arbiter and command gate; quarter-level actuation. "
@@ -110,7 +127,9 @@ int run_matrix(int argc,char** argv,bool strict) {
             std::fprintf(stderr,"Missing simulator coverage: %s\n",adapter.id);return 2;
         }
     }
-    for(const auto& scenario:multipump_scenarios()) {
+    for(size_t ordinal=0;ordinal<matrix.size();++ordinal) {
+        if(ordinal%shards!=shard)continue;
+        const auto& scenario=matrix[ordinal];
         Harness h(scenario);
         const Metrics t=h.run(Kind::Thermostat),p=h.run(Kind::Price),m=h.run(Kind::Mpc);
         const bool same_initial=std::fabs(t.start_c-p.start_c)<1e-9 &&
@@ -140,14 +159,18 @@ int run_matrix(int argc,char** argv,bool strict) {
             economics,gate);
         md+=row;std::fputs(row.c_str(),stdout);std::fflush(stdout);++count;
     }
+    const size_t expected=1+(matrix.size()-1-shard)/shards;
+    if(count!=expected || count==0) {
+        std::fprintf(stderr,"Incomplete matrix shard\n");return 2;
+    }
     const auto totals=fmt("{\"cases\":%u,\"integrity_pass\":%u,\"acceptance_pass\":%u,"
         "\"mpc_applied_cases\":%u,\"lower_cost_cases\":%u,\"normal_control_profiles\":%u,"
         "\"normal_heat_active_profiles\":%u}",count,safe,ready,active,lower_cost,normal,normal_active);
     json+="],\"summary\":"+totals+"}\n";
     md+="\nSimulation only. "+totals+"\n";
     std::printf("SUMMARY %s\n",totals.c_str());
-    if(argc>2 && !write_report(argv[2],json))return 2;
-    if(argc>3 && !write_report(argv[3],md))return 2;
+    if(argc>report_index && !write_report(argv[report_index],json))return 2;
+    if(argc>report_index+1 && !write_report(argv[report_index+1],md))return 2;
     return (safe!=count || normal!=normal_active || (strict && ready!=count))?1:0;
 }
 } // namespace
@@ -155,6 +178,15 @@ int run_matrix(int argc,char** argv,bool strict) {
 int main(int argc,char** argv) {
     if(argc>=2 && (std::string(argv[1])=="--matrix" || std::string(argv[1])=="--strict-matrix"))
         return run_matrix(argc,argv,std::string(argv[1])=="--strict-matrix");
+    if(argc>=2 && std::string(argv[1])=="--matrix-shard") {
+        unsigned shard=0,shards=0;
+        if(argc<4 || argc>6 || !matrix_index(argv[2],shard) ||
+           !matrix_index(argv[3],shards)) {
+            std::fprintf(stderr,"Usage: --matrix-shard INDEX COUNT [json] [markdown]\n");
+            return 2;
+        }
+        return run_matrix(argc,argv,false,shard,shards,4);
+    }
     auto all=scenarios();
     // Per-slot traces for diagnosing closed-loop regressions, without
     // changing a scenario or exposing any field data.
