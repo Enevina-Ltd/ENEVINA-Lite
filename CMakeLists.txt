@@ -464,6 +464,18 @@ foreach(t cottage_identification_tests cottage_mpc_control_tests cottage_closed_
 endforeach()
 add_executable(cottage_closed_loop_cli tools/cottage_closed_loop_cli.cpp)
 target_link_libraries(cottage_closed_loop_cli PRIVATE enevina_cottage enevina_core)
+# Run the full adapter/condition safety regression on every native CTest
+# suite. Economic/comfort acceptance is a separate, deliberately strict
+# release gate (cottage_closed_loop_cli --strict-matrix).
+# Partition by stable scenario ordinal, not selected adapters. Every matrix
+# scenario belongs to exactly one shard. A Debug run stays within the
+# per-test deadline without relaxing any simulation or acceptance criterion.
+foreach(shard RANGE 0 11)
+  add_test(NAME cottage_multipump_simulation_${shard}
+      COMMAND cottage_closed_loop_cli --matrix-shard ${shard} 12)
+  set_tests_properties(cottage_multipump_simulation_${shard} PROPERTIES TIMEOUT 300)
+endforeach()
+
 add_executable(cottage_mpc_resource_bench tools/cottage_mpc_resource_bench.cpp)
 target_link_libraries(cottage_mpc_resource_bench PRIVATE enevina_cottage enevina_core)
 # The bench counts heap use by replacing global operator new. A MinGW

@@ -4953,13 +4953,18 @@ static void mpc_endpoint() {
     web.streamContent(buf);
     const auto emit_lane=[&](const char* name,const AuthorityTelemetry::Lane& x) {
         // Stream independently; never enlarge the shared endpoint buffer.
+        char rms15[24],bias15[24],rms60[24],bias60[24];
+        json_number_or_null(rms15,sizeof(rms15),x.rms15,"%.4f",x.samples15>0);
+        json_number_or_null(bias15,sizeof(bias15),x.bias15,"%.4f",x.samples15>0);
+        json_number_or_null(rms60,sizeof(rms60),x.rms60,"%.4f",x.samples60>0);
+        json_number_or_null(bias60,sizeof(bias60),x.bias60,"%.4f",x.samples60>0);
         snprintf(buf,buf_capacity,
             "\"%s\":{\"thermal\":\"%s\",\"electric\":\"%s\","
-            "\"samples15\":%u,\"heat15\":%u,\"off15\":%u,\"rms15\":%.4f,\"bias15\":%.4f,"
-            "\"samples60\":%u,\"heat60\":%u,\"off60\":%u,\"rms60\":%.4f,\"bias60\":%.4f,",
+            "\"samples15\":%u,\"heat15\":%u,\"off15\":%u,\"rms15\":%s,\"bias15\":%s,"
+            "\"samples60\":%u,\"heat60\":%u,\"off60\":%u,\"rms60\":%s,\"bias60\":%s,",
             name,authority_evidence_name(x.thermal),authority_evidence_name(x.electric),
-            x.samples15,x.heat15,x.off15,x.rms15,x.bias15,
-            x.samples60,x.heat60,x.off60,x.rms60,x.bias60);
+            x.samples15,x.heat15,x.off15,rms15,bias15,
+            x.samples60,x.heat60,x.off60,rms60,bias60);
         web.streamContent(buf);
         char err[24];json_number_or_null(err,sizeof(err),x.electric_error,"%.5f",x.electric_samples>0);
         snprintf(buf,buf_capacity,
