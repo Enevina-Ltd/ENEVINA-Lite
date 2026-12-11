@@ -1605,11 +1605,14 @@ static enevina::PumpRoomState cn105_room_state() {
        link!=cottage_wifi_link_generation())return state;
     control_note_observed_mode(observed_mode,{endpoint,link});
     // Regular optimizer GET, including HOLD/disarmed cycles. A matching
-    // observation can close uncertainty, not fabricate a POST acknowledgement.
+    // observation or an expired command with a fresh known state can close
+    // uncertainty, not fabricate a POST acknowledgement. Invalidate gateway
+    // continuity in either case; the next write still uses a new decision and
+    // the full independent preflight.
     xSemaphoreTake(lock_data,portMAX_DELAY);
     if(endpoint==site_settings_endpoint_generation() && link==cottage_wifi_link_generation() &&
-       cn105_reconciliation.observe(cottage_control_authorization_generation(),true,
-           observed_mode,setpoint)) {
+       cn105_reconciliation.observe_cn105(cottage_control_authorization_generation(),true,
+           observed_mode,setpoint,static_cast<uint64_t>(esp_timer_get_time()/1000))) {
         cn105_gateway_requests.invalidate();
         cn105_gateway_requests.note_mode(observed_mode,setpoint,control_last_bridge_read_utc.load(),
             static_cast<uint64_t>(esp_timer_get_time()/1000),endpoint,link);
@@ -1973,7 +1976,7 @@ static bool cn105_bridge_post(const MitsubishiHttpRequest& command,
         cn105_reconciliation.unresolved(authorization_generation,
             step==ControlStep::SetOff?enevina::PumpRoomMode::Off:
             step==ControlStep::SetHeat || bridge_heat?enevina::PumpRoomMode::Heat:enevina::PumpRoomMode::Off,
-            step!=ControlStep::SetOff,required_target);
+            step!=ControlStep::SetOff,required_target,cn105_command_readback.sent.monotonic_ms);
         control_last_dispatched_phase_stop.store(step==ControlStep::SetOff && phase_stop);
         control_last_step.store(static_cast<int>(step));
         control_last_command_utc.store(sent_utc);

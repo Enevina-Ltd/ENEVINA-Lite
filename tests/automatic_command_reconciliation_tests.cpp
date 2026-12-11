@@ -48,5 +48,53 @@ int main(){
     assert(pending.awaiting(7));
     assert(pending.observe(7,true,PumpRoomMode::Heat,20));
     assert(!pending.observe(7,true,PumpRoomMode::Heat,20));
-    std::cout<<"PASS uncertain automatic dispatch, matching fresh readback, mode preservation and explicit reauthorization\n";
+    // Field regression: a HEAT POST timed out, but subsequent live CN105
+    // GETs continued to report OFF at the existing 16 C setpoint.
+    pending.unresolved(8,PumpRoomMode::Heat,true,16,1000);
+    assert(!pending.observe_cn105(8,true,PumpRoomMode::Off,16,90999));
+    assert(!pending.observe_cn105(8,false,PumpRoomMode::Off,16,91000));
+    assert(!pending.observe_cn105(9,true,PumpRoomMode::Off,16,91000));
+    assert(!pending.observe_cn105(8,true,PumpRoomMode::Other,16,91000));
+    assert(!pending.observe_cn105(8,true,PumpRoomMode::Unknown,16,91000));
+    assert(!pending.observe_cn105(8,true,PumpRoomMode::Off,NAN,91000));
+    assert(!pending.observe_cn105(8,true,PumpRoomMode::Off,16,999));
+    assert(pending.awaiting(8));
+    assert(pending.observe_cn105(8,true,PumpRoomMode::Off,16,91000));
+    assert(!pending.awaiting(8));
+    // Reconcile does not replay the old request. Recompute from current
+    // proposal, preserve owner authorization and the existing mode dwell.
+    ControlSnapshot s{};
+    s.armed=s.heating_mode=s.temperature_fresh=s.market_fresh=
+        s.cn105_link_fresh=s.bridge_get_ok=true;
+    s.current_setpoint_c=16;
+    s.proposal.action=BootstrapAction::HeatSetpoint;
+    s.proposal.heat_setpoint_c=16;
+    s.proposal.requested_room_c=12;
+    s.proposal.low_temperature_cycle=true;
+    s.ms_since_mode_change=cn105_low_temperature_dwell_minutes*60000u-1;
+    assert(choose_mitsubishi_control(s).gate==ControlBlock::ModeDwell);
+    ++s.ms_since_mode_change;
+    assert(choose_mitsubishi_control(s).step==ControlStep::SetHeat);
+    s.armed=false;
+    assert(choose_mitsubishi_control(s).gate==ControlBlock::Disabled);
+    s.armed=true;s.proposal.action=BootstrapAction::Hold;
+    assert(choose_mitsubishi_control(s).step==ControlStep::None);
+    // A repeat dispatch gets its own full observation window; a matching
+    // fresh observation still resolves immediately.
+    pending.unresolved(8,PumpRoomMode::Heat,true,16,100000);
+    assert(!pending.observe_cn105(8,true,PumpRoomMode::Off,16,100001));
+    assert(pending.observe_cn105(8,true,PumpRoomMode::Heat,16,100002));
+    // Other adapters retain their original semantics and cannot use the
+    // opt-in recovery without a recorded monotonic dispatch.
+    pending.unresolved(10,PumpRoomMode::Heat,true,16);
+    assert(!pending.observe_cn105(10,true,PumpRoomMode::Off,16,1000000));
+    assert(!pending.observe(10,true,PumpRoomMode::Off,16));
+    assert(pending.awaiting(10));
+    // CN105 setpoint mismatch and failed OFF also resolve only from a new
+    // known mode after expiry; no matching acknowledgement is synthesized.
+    pending.unresolved(11,PumpRoomMode::Heat,true,20,1000);
+    assert(pending.observe_cn105(11,true,PumpRoomMode::Heat,16,91000));
+    pending.unresolved(12,PumpRoomMode::Off,false,0,1000);
+    assert(pending.observe_cn105(12,true,PumpRoomMode::Heat,16,91000));
+    std::cout<<"PASS uncertain automatic dispatch and expired CN105 recovery with fresh readback and normal control dwell\n";
 }
