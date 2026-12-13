@@ -96,6 +96,12 @@ class MpcControlWiring(unittest.TestCase):
         self.assertIn("record.has_plan && forecast_changed",WORKER)
         self.assertIn("!in.forecast_current || !(p.forecast==in.forecast)",ARB)
 
+    def test_authority_error_metrics_require_observations(self):
+        lane = MAIN.split("const auto emit_lane=", 1)[1].split('emit_lane("challenger_evidence"', 1)[0]
+        for metric, horizon in (("rms15",15), ("bias15",15), ("rms60",60), ("bias60",60)):
+            self.assertIn(f'json_number_or_null({metric},sizeof({metric}),x.{metric},"%.4f",x.samples{horizon}>0)', lane)
+            self.assertIn(r'\"'+metric+r'\":%s', lane)
+
     def test_no_nan_or_untrusted_energy_in_json(self):
         plan = MAIN.split("static void plan_endpoint() {", 1)[1].split("static void mpc_endpoint() {", 1)[0]
         self.assertIn('strlcpy(kwh,"null",sizeof(kwh));', plan)

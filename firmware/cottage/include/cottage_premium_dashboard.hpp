@@ -5546,15 +5546,13 @@ function render(){
   c.append(g);
   if(cal.authority){
     const a=cal.authority,en=lang()==='en',ag=node('div','mpc-grid');
-    ag.append(box(en?'Control model':'Ohjausmalli',a.champion?(en?'Approved snapshot':'Hyväksytty malli'):(en?'Not yet approved':'Ei vielä hyväksytty'),
+    ag.append(box(en?'Control model':'Ohjausmalli',a.champion?(en?'Stored champion':'Tallennettu champion-malli'):(en?'Not yet approved':'Ei vielä hyväksytty'),
       (en?'Generation ':'Malliversio ')+(a.generation??0)));
     ag.append(box(en?'Learning model':'Oppiva malli',(a.learner_samples??0)+' '+t('samples'),
       LEARNING_BLOCK[lang()][a.learner_block]||a.learner_block||''));
     ag.append(box(en?'Candidate validation':'Ehdokkaan validointi',a.challenger?f((a.challenger_validated_slots??0)/4,1)+' '+t('h'):'—',
       a.previous?(en?'Previous model retained':'Edellinen malli säilytetty'):null));
-    const q=cal.challenger_evidence;
-    if(a.challenger&&q){
-      const reason={MISSING:en?'Missing':'Puuttuu',READY:en?'Ready':'Valmis',STALE:en?'Stale':'Vanhentunut',
+    const reason={MISSING:en?'Missing':'Puuttuu',READY:en?'Ready':'Valmis',STALE:en?'Stale':'Vanhentunut',
         THERMAL_SAMPLES:en?'More thermal windows needed':'Tarvitaan lisää lämpötilajaksoja',
         THERMAL_REGIMES:en?'More heating/cooling evidence needed':'Tarvitaan lämmitys- ja jäähtymisjaksoja',
         THERMAL_ERROR:en?'Thermal prediction error':'Lämpöennusteen virhe',
@@ -5565,6 +5563,14 @@ function render(){
         ELECTRIC_ERROR:en?'Energy prediction error':'Kulutusennusteen virhe',
         ELECTRIC_FIT:en?'Energy model rejected':'Kulutusmalli hylätty',
         FULL_WINDOW_ERROR:en?'Long-window prediction failed':'Pitkän ennustejakson virhe'};
+    const q=cal.challenger_evidence;
+    const champion=cal.champion_evidence;
+    if(a.champion&&champion){
+      ag.append(box(en?'Champion thermal evidence':'Championin lämpönäyttö',reason[champion.thermal]||champion.thermal));
+      ag.append(box(en?'Champion energy evidence':'Championin kulutusnäyttö',a.energy_required===false?(en?'Not required':'Ei hyväksyntävaatimus'):(reason[champion.electric]||champion.electric),
+        num(champion.electric_relative_error)!==null?f(100*champion.electric_relative_error,1)+' %':null));
+    }
+    if(a.challenger&&q){
       ag.append(box(en?'Candidate thermal evidence':'Ehdokkaan lämpönäyttö',reason[q.thermal]||q.thermal,
         '15 min '+q.samples15+'/12 · 60 min '+q.samples60+'/12 · HEAT/OFF '+q.heat60+'/'+q.off60+' (4/4)'));
       ag.append(box(en?'Candidate energy evidence':'Ehdokkaan kulutusnäyttö',a.energy_required===false?(en?'Not required':'Ei hyväksyntävaatimus'):(reason[q.electric]||q.electric),
@@ -5637,6 +5643,8 @@ function render(){
   } else c.append(node('p','callout',t('nomodel')));
   if((d.pump_connection_ready??d.pump_source_verified)===false)c.append(node('p','callout warn',t('unverified')));
   else if(d.gateway_request===true)c.append(node('p','tiny muted',lang()==='en'?'Learns from gateway requests and measured room response; UART proof is optional.':'Oppii sillan lämmityspyynnöistä ja mitatusta huonelämpötilasta; UART-todennus on valinnainen.'));
+  if(d.pump_connection_ready===true&&d.pump_source_verified===false)
+    c.append(node('p','tiny muted',lang()==='en'?'Connection ready; pump-side source not verified.':'Yhteys valmis; pumpun omaa tietolähdettä ei ole varmennettu.'));
   const ch=chart(d);
   if(ch){c.append(ch,legend());}
   const p=d.plan||{};

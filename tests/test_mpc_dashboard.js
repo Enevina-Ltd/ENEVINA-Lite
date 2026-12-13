@@ -104,6 +104,16 @@ const active={...learning,state:'ACTIVE',fallback:'NONE',source:'MPC',armed:true
     r=await run({...learning,pump_source_verified:false,pump_connection_ready:true,gateway_request:true},language);
     assert.ok(r.card.textContent.includes(language==='en'?'Learns from gateway requests':'Oppii sillan lämmityspyynnöistä'));
     assert.ok(!r.card.textContent.includes('A fresh pump reading is unavailable.'));
+    assert.ok(r.card.textContent.includes(language==='en'?'Connection ready; pump-side source not verified.':'Yhteys valmis; pumpun omaa tietolähdettä ei ole varmennettu.'));
+    const rejected={...learning,calibration:{...learning.calibration,
+      authority:{champion:true,challenger:false,generation:1,energy_required:true},
+      champion_evidence:{thermal:'FULL_WINDOW_ERROR',electric:'ELECTRIC_ERROR',electric_relative_error:.28889}}};
+    r=await run(rejected,language);
+    const diag=r.card.textContent;
+    assert.ok(diag.includes(language==='en'?'Stored champion':'Tallennettu champion-malli'));
+    assert.ok(diag.includes(language==='en'?'Long-window prediction failed':'Pitkän ennustejakson virhe'));
+    assert.ok(diag.includes(language==='en'?'Energy prediction error':'Kulutusennusteen virhe'));
+    assert.ok(!diag.includes(language==='en'?'Approved snapshot':'Hyväksytty malli'));
   }
   for(const language of ['fi','en']){
     const detail={...learning,calibration:{...learning.calibration,
