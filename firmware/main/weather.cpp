@@ -35,7 +35,9 @@
 namespace enevina_firmware {
 namespace {
 constexpr char tag[]="enevina_weather";
-WeatherCache cache;
+// Keep resident weather data in PSRAM on Arduino, as the market cache does.
+ForecastBuffer<WeatherCache> cache;
+WeatherFetchStatus fetch_status{};
 WeatherLocation current_location{};
 int64_t last_saved_utc=0;
 SemaphoreHandle_t mutex=nullptr;
@@ -69,9 +71,9 @@ void load_cache(uint32_t expected_generation,
            size==sizeof(*saved) &&
            valid_weather_cache(*saved,expected_location,time(nullptr))) {
             xSemaphoreTake(mutex,portMAX_DELAY);
-            if(expected_generation==location_generation) {
-                cache=*saved;++cache_revision;
-                last_saved_utc=cache.fetched_utc;
+            if(cache && expected_generation==location_generation) {
+                *cache=*saved;++cache_revision;
+                last_saved_utc=cache->fetched_utc;
             }
             xSemaphoreGive(mutex);
         }
@@ -116,11 +118,20 @@ esp_err_t met_header(esp_http_client_event_t* event) {
 }
 bool fetch_weather(WeatherCache& next,double fetch_lat,double fetch_lon,
                    const WeatherLocation& expected_location,
-                   const WeatherCache* previous,int& http_status) {
+                   const WeatherCache* previous,WeatherFetchDiagnostic& diagnostic) {
+    diagnostic.result=WeatherFetchResult::Transport;
+    int& http_status=diagnostic.http_status;
 #ifdef COTTAGE_SHARED_MEMORY_GUARD
     // Do not overlap MET Norway TLS with BLE or Nord Pool. No internal-RAM fallback.
     NetworkBudgetLease network_lease(8000,78*1024,16*1024);
-    if(!network_lease.held())return false;
+    const auto& gate=network_lease.diagnostic();
+    diagnostic.gate_free_internal=gate.free_internal;
+    diagnostic.gate_largest_internal=gate.largest_internal;
+    if(!network_lease.held()) {
+        diagnostic.result=gate.failure==NetworkBudgetFailure::LowMemory?
+            WeatherFetchResult::LocalLowMemory:WeatherFetchResult::LocalBusy;
+        return false;
+    }
     PublicTlsMemoryScope tls_memory(PublicTlsSource::Weather);
 #endif
     // MET Norway Locationforecast is global. Max 4 decimal coordinate digits
@@ -160,6 +171,8 @@ bool fetch_weather(WeatherCache& next,double fetch_lat,double fetch_lon,
 #endif
         const int64_t content_size=esp_http_client_fetch_headers(client);
         http_status=esp_http_client_get_status_code(client);
+        diagnostic.result=(http_status==200 || http_status==304)?
+            WeatherFetchResult::Payload:WeatherFetchResult::Http;
         const int64_t now=time(nullptr);
         const int64_t http_expires=enevina::met::expires_utc(headers.expires);
         if(http_status==304 && previous &&
@@ -205,7 +218,7 @@ bool fetch_weather(WeatherCache& next,double fetch_lat,double fetch_lon,
                     if(expanded && met_expand_http(
                          headers.encoding,body,used,expanded,output_capacity,
                          decoded) && decoded>0) {
-                        next=WeatherCache{};
+                        new(&next) WeatherCache{};
                         next.fetched_utc=now;
                         next.expires_utc=enevina::met::min_safe_retry(
                             now,http_expires);
@@ -228,6 +241,7 @@ bool fetch_weather(WeatherCache& next,double fetch_lat,double fetch_lon,
         esp_http_client_close(client);
     }
     esp_http_client_cleanup(client);
+    if(ok)diagnostic.result=WeatherFetchResult::Success;
     return ok;
 }
 
@@ -235,6 +249,8 @@ void poll_weather(void*) {
     bool cache_load_attempted=false;
     uint32_t last_generation=UINT32_MAX;
     int64_t failed_retry_not_before=0;
+    // Avoid a full WeatherCache copy on the internal task stack.
+    ForecastBuffer<WeatherCache> previous;
     while(true) {
         const time_t now=time(nullptr);
         bool updated=false;
@@ -259,27 +275,52 @@ void poll_weather(void*) {
                 load_cache(selected_generation,selected_location);
                 cache_load_attempted=true;
             }
-            WeatherCache previous{};
+            bool cache_present=false;
+            int64_t expires=0;
             xSemaphoreTake(mutex,portMAX_DELAY);
-            if(valid_weather_cache(cache,selected_location,now))
-                previous=cache;
+            if(cache && valid_weather_cache(*cache,selected_location,now)) {
+                cache_present=true;expires=cache->expires_utc;
+            }
             xSemaphoreGive(mutex);
-            const bool cache_present=previous.count>=2;
             const bool can_fetch=now>=failed_retry_not_before &&
-                (!cache_present || now>=previous.expires_utc);
-            auto next=can_fetch ? forecast_buffer<WeatherCache>():ForecastBuffer<WeatherCache>{};
-            if(next) {
-                int http_status=0;
-                if(fetch_weather(*next,selected_lat,selected_lon,
-                      selected_location,cache_present?&previous:nullptr,
-                      http_status)) {
+                (!cache_present || now>=expires);
+            if(can_fetch && !previous)previous=forecast_buffer<WeatherCache>();
+            auto next=can_fetch && previous ? forecast_buffer<WeatherCache>():
+                ForecastBuffer<WeatherCache>{};
+            if(can_fetch) {
+                WeatherFetchDiagnostic diagnostic{};
+                bool ok=false,attempt_current=false;
+                if(next && previous) {
+                    xSemaphoreTake(mutex,portMAX_DELAY);
+                    attempt_current=selected_generation==location_generation && configured;
+                    cache_present=attempt_current && cache &&
+                        valid_weather_cache(*cache,selected_location,now);
+                    if(cache_present)*previous=*cache;
+                    xSemaphoreGive(mutex);
+                    if(attempt_current)ok=fetch_weather(*next,selected_lat,selected_lon,
+                        selected_location,cache_present?previous.get():nullptr,diagnostic);
+                } else {
+                    diagnostic.result=WeatherFetchResult::LocalBuffer;
+                    attempt_current=true;
+                }
+                if(attempt_current) {
+                    const auto finished=time(nullptr);
+                    xSemaphoreTake(mutex,portMAX_DELAY);
+                    const bool current=selected_generation==location_generation && configured;
+                    if(current) {
+                        record_weather_attempt(fetch_status,diagnostic,finished);
+                        failed_retry_not_before=fetch_status.next_retry_utc;
+                    }
+                    xSemaphoreGive(mutex);
+                }
+                if(ok) {
                     xSemaphoreTake(mutex,portMAX_DELAY);
                     const bool still_current=
                         selected_generation==location_generation && configured;
                     bool must_save=false;
                     if(still_current) {
-                        const bool changed=!same_weather_points(cache,*next);
-                        cache=*next;
+                        const bool changed=!same_weather_points(*cache,*next);
+                        *cache=*next;
                         if(changed)++cache_revision;
                         must_save=changed || last_saved_utc<=0 ||
                                   now-last_saved_utc>=6*3600;
@@ -296,15 +337,12 @@ void poll_weather(void*) {
                         ESP_LOGI(tag,"validated %lu hourly forecast points",
                             static_cast<unsigned long>(next->count));
                     }
-                } else {
-                    // Do not hammer MET Norway when the API is unavailable,
-                    // the response is rejected, or we are rate-limited.
-                    failed_retry_not_before=now+
-                        (http_status==429?2*3600:3600);
-                    ESP_LOGW(tag,"MET Norway unavailable (HTTP %d); cache retained",
-                             http_status);
+                } else if(attempt_current) {
+                    // A local deferral never contacted the provider.
+                    // Real HTTP/TLS/payload failures keep the old backoff.
+                    ESP_LOGW(tag,"Weather %s (HTTP %d); cache retained",
+                        weather_fetch_result_name(diagnostic.result),diagnostic.http_status);
                 }
-
             }
         }
         const int wait_ms=updated?60*60*1000:
@@ -321,12 +359,22 @@ uint32_t weather_reader_stack_free() {
 }
 bool ensure_weather_reader() {
     if(weather_task)return true;
-    // Lite N16R8 has a shared TLS memory budget: physical MET Norway
-    // polling left 3552 bytes of its 7168-byte stack unused. Retain
-    // 6144 bytes under the Lite guard (still >2 KiB measured margin).
-    // Non-Lite firmware keeps its original weather reader stack.
+    if(!mutex)return false;
+    xSemaphoreTake(mutex,portMAX_DELAY);
+    if(!cache)cache=forecast_buffer<WeatherCache>();
+    const bool ready=bool(cache);
+    xSemaphoreGive(mutex);
+    if(!ready) {
+        ESP_LOGE(tag,"weather cache allocation failed");
+        return false;
+    }
+    // The full cache copy now lives in PSRAM. On the exact migration
+    // build the weather call-chain's own frames fell from 1776 bytes
+    // to 176+608 bytes (-992). Reclaim only 512 bytes of the prior
+    // stack; the measured device watermark must still be checked in
+    // the real workload before release. Other task stacks are unchanged.
 #ifdef COTTAGE_SHARED_MEMORY_GUARD
-    constexpr uint32_t kWeatherReaderStack=6144;
+    constexpr uint32_t kWeatherReaderStack=5632;
 #else
     constexpr uint32_t kWeatherReaderStack=7168;
 #endif
@@ -363,7 +411,8 @@ bool weather_update_location(const char* selected) {
             normalized_location(new_lat,new_lon):WeatherLocation{};
         configured=enabled;
         ++location_generation;++cache_revision;
-        cache=WeatherCache{}; // Wrong-location forecast must never be shown.
+        if(cache)new(cache.get()) WeatherCache{}; // Wrong-location forecast must never be shown.
+        fetch_status=WeatherFetchStatus{};
         last_saved_utc=0;
     }
     xSemaphoreGive(mutex);
@@ -396,15 +445,16 @@ WeatherStatus weather_status() {
     if(!mutex || now<=1700000000) return result;
     xSemaphoreTake(mutex,portMAX_DELAY);
     result.configured=configured;result.cache_revision=cache_revision;
-    if(configured && valid_weather_cache(cache,current_location,now)) {
-        result.points=cache.count;
-        result.fetched_utc=cache.fetched_utc;
-        result.valid_until_utc=cache.points[cache.count-1].timestamp_utc;
-        for(size_t i=0;i<cache.count;++i) {
-            if(cache.points[i].timestamp_utc>=now) {
+    result.fetch=fetch_status;
+    if(configured && cache && valid_weather_cache(*cache,current_location,now)) {
+        result.points=cache->count;
+        result.fetched_utc=cache->fetched_utc;
+        result.valid_until_utc=cache->points[cache->count-1].timestamp_utc;
+        for(size_t i=0;i<cache->count;++i) {
+            if(cache->points[i].timestamp_utc>=now) {
                 result.available=true;
-                result.next_utc=cache.points[i].timestamp_utc;
-                result.next_temperature_c=cache.points[i].temperature_c;
+                result.next_utc=cache->points[i].timestamp_utc;
+                result.next_temperature_c=cache->points[i].temperature_c;
                 break;
             }
         }
@@ -423,11 +473,11 @@ size_t future_weather(enevina::OutdoorPoint* output,size_t capacity,
     size_t n=0;
     xSemaphoreTake(mutex,portMAX_DELAY);
     if((!expected || expected->cache_revision==cache_revision) &&
-       configured && valid_weather_cache(cache,current_location,now) &&
-       cache.fetched_utc>0 && now>=cache.fetched_utc &&
-       now-cache.fetched_utc<=6*3600)
-        for(size_t i=0;i<cache.count && n<capacity;++i)
-            output[n++]=cache.points[i];
+       configured && cache && valid_weather_cache(*cache,current_location,now) &&
+       cache->fetched_utc>0 && now>=cache->fetched_utc &&
+       now-cache->fetched_utc<=6*3600)
+        for(size_t i=0;i<cache->count && n<capacity;++i)
+            output[n++]=cache->points[i];
     xSemaphoreGive(mutex);
     return n;
 }

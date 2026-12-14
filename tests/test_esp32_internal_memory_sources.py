@@ -43,10 +43,10 @@ class TestInternalRam(unittest.TestCase):
     def test_weather_worker_created_after_site_selection(self):
         self.assertIn("if(configured)ensure_weather_reader();",WEATHER)
         self.assertIn("if(enabled && !ensure_weather_reader())return false;",WEATHER)
-        # Lite recovers 1 KiB internal RAM for signed OTA; all other
-        # firmware targets retain the earlier 7168-byte stack.
+        # Previous cache moved off-stack; exact migration frames shrink 992 B.
+        # Reclaim only 512 additional bytes; standalone retains 7168.
         self.assertIn('#ifdef COTTAGE_SHARED_MEMORY_GUARD',WEATHER)
-        self.assertIn('constexpr uint32_t kWeatherReaderStack=6144;',WEATHER)
+        self.assertIn('constexpr uint32_t kWeatherReaderStack=5632;',WEATHER)
         self.assertIn('constexpr uint32_t kWeatherReaderStack=7168;',WEATHER)
         self.assertIn('xTaskCreate(poll_weather,"weather_read",kWeatherReaderStack',WEATHER)
         self.assertIn("if(changed && weather_task)xTaskNotifyGive(weather_task)",WEATHER)

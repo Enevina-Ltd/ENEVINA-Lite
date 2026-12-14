@@ -39,7 +39,7 @@ class TestOTAMemoryFixes(unittest.TestCase):
     def test_sized_stacks_keep_stated_pilot_headroom(self):
         self.assertIn('xTaskCreatePinnedToCore(c23_ble_worker,"cottage_ruuvi",5120',MAIN)
         self.assertIn('xTaskCreatePinnedToCore(cottage_midea_service_worker,"cottage_midea",\n                                   8192',MAIN)
-        self.assertIn('constexpr uint32_t kWeatherReaderStack=6144;',MET)
+        self.assertIn('constexpr uint32_t kWeatherReaderStack=5632;',MET)
         self.assertIn('constexpr uint32_t kWeatherReaderStack=7168;',MET)
         self.assertIn("#ifdef COTTAGE_SHARED_MEMORY_GUARD",MET)
         self.assertIn('task_ota!=nullptr',MAIN)

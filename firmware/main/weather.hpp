@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "forecast/fmi.hpp"
+#include "weather_retry.hpp"
 
 namespace enevina_firmware {
 struct WeatherStatus {
@@ -13,6 +14,7 @@ struct WeatherStatus {
     int64_t fetched_utc=0;
     size_t points=0;
     uint32_t cache_revision=0;
+    WeatherFetchStatus fetch{};
 };
 // Uses persisted site coordinates rather than a hard-coded firmware location.
 // nullptr keeps compatibility with standalone firmware build defaults.

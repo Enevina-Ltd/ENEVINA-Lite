@@ -80,10 +80,10 @@ class MpcControlWiring(unittest.TestCase):
 
     def test_plan_bound_to_its_slot_and_calibration(self):
         self.assertIn("record.first_utc+900", MAIN)
-        self.assertIn("in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;", MAIN)
+        self.assertIn("in.validated_slots=qualify_horizon(*calibration_snapshot,now).slots;", MAIN)
         self.assertIn("const unsigned validated=in.plan.stable_off_conditioned?", ARB)
         self.assertIn("in.stable_off_validated_slots:in.validated_slots;", ARB)
-        self.assertIn("in.stable_off_validated_slots=qualify_stable_off_horizon(calibration_snapshot,now,in.indoor_c);", MAIN)
+        self.assertIn("in.stable_off_validated_slots=qualify_stable_off_horizon(*calibration_snapshot,now,in.indoor_c);", MAIN)
         self.assertIn("p.count>validated || p.model_revision!=in.model_revision", ARB)
         self.assertIn("p.forced_off_recovery || p.initial_heat || p.first_heat || in.pump_heat", ARB)
         self.assertIn("p.count<2 || p.count>4 || in.stable_off_validated_slots<4", ARB)

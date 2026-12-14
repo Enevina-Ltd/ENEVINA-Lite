@@ -364,7 +364,10 @@ static size_t mpc_row_count=0;
 static TrendPoint* mpc_trend=nullptr;
 static size_t mpc_trend_count=0;
 static MpcPlanRecord mpc_plan{};
-static CalibrationReport calibration_snapshot{};
+// Published under lock_data exactly as before. Allocate the large, RAM-only
+// report in PSRAM before starting any consumer task; never spill into
+// internal RAM needed for concurrent BLE / HTTPS and OTA.
+static CalibrationReport* calibration_snapshot=nullptr;
 struct AuthorityTelemetry {
     uint32_t generation=0,learner_samples=0,learner_revision=0;
     uint32_t active_revision=0,candidate_revision=0,candidate_slots=0;
@@ -1223,12 +1226,12 @@ static void build_arbiter_input_into(ArbiterInput& in,int64_t now,const Temperat
     in.forecast=plan_forecast_identity(trial_market,plan_weather);
     in.forecast_current=plan_forecast_current(now,trial_market,plan_weather);
     xSemaphoreTake(lock_data,portMAX_DELAY);
-    in.calibration=calibration_snapshot.state;
-    in.validated_slots=qualify_horizon(calibration_snapshot,now).slots;
-    in.model_revision=calibration_snapshot.revision;
+    in.calibration=calibration_snapshot->state;
+    in.validated_slots=qualify_horizon(*calibration_snapshot,now).slots;
+    in.model_revision=calibration_snapshot->revision;
     in.plan=mpc_plan;
     if(in.plan.maintenance_storage)
-        in.stable_off_validated_slots=qualify_stable_off_horizon(calibration_snapshot,now,in.indoor_c);
+        in.stable_off_validated_slots=qualify_stable_off_horizon(*calibration_snapshot,now,in.indoor_c);
     const bool verified_pump=current_cycle_pump_proof(now,state);
     const bool adapter_phase=current_adapter_phase(now,state);
     const bool verified_fault=verified_pump?pump.fault==true:adapter_phase && state.fault==true;
@@ -2723,26 +2726,26 @@ static void publish_authority(const BuildingIdentifier& learner,const ModelAutho
     }
     if(active) {
         info.active=true;info.active_revision=active->revision();info.active_since=active->frozen_since();
-        active->report_into(calibration_snapshot,now);
-        evidence(*active,calibration_snapshot,info.active_evidence);
+        active->report_into(*calibration_snapshot,now);
+        evidence(*active,*calibration_snapshot,info.active_evidence);
     } else {
-        learner.report_into(calibration_snapshot,now);
-        calibration_snapshot.state=learner.samples()?CalibrationState::Learning:CalibrationState::NoData;
-        if(calibration_snapshot.block==CalibrationBlock::None)
-            calibration_snapshot.block=CalibrationBlock::NeedValidationWindows;
-        for(size_t i=0;i<calibration_snapshot.horizons.size();++i) {
-            calibration_snapshot.horizons[i]=HorizonValidationReport{};
-            calibration_snapshot.horizons[i].slots=validation_horizon_slots[i];
+        learner.report_into(*calibration_snapshot,now);
+        calibration_snapshot->state=learner.samples()?CalibrationState::Learning:CalibrationState::NoData;
+        if(calibration_snapshot->block==CalibrationBlock::None)
+            calibration_snapshot->block=CalibrationBlock::NeedValidationWindows;
+        for(size_t i=0;i<calibration_snapshot->horizons.size();++i) {
+            calibration_snapshot->horizons[i]=HorizonValidationReport{};
+            calibration_snapshot->horizons[i].slots=validation_horizon_slots[i];
         }
-        for(auto& h:calibration_snapshot.short_trace)h=ShortTraceGuard{};
-        for(auto& h:calibration_snapshot.stable_off)h=StableOffEvidence{};
-        calibration_snapshot.windows=calibration_snapshot.windows_with_switch=0;
-        calibration_snapshot.validation_rms_c=calibration_snapshot.validation_bias_c=0;
-        calibration_snapshot.validation_max_abs_c=0;
-        calibration_snapshot.model.plausible=false;
+        for(auto& h:calibration_snapshot->short_trace)h=ShortTraceGuard{};
+        for(auto& h:calibration_snapshot->stable_off)h=StableOffEvidence{};
+        calibration_snapshot->windows=calibration_snapshot->windows_with_switch=0;
+        calibration_snapshot->validation_rms_c=calibration_snapshot->validation_bias_c=0;
+        calibration_snapshot->validation_max_abs_c=0;
+        calibration_snapshot->model.plausible=false;
         // Training evidence has no authorization until the independent
         // fixed snapshot qualifies. Keep historical counts on the learner.
-        calibration_snapshot.model.electric_trusted=false;
+        calibration_snapshot->model.electric_trusted=false;
     }
     authority_snapshot=info;
 }
@@ -3296,12 +3299,12 @@ static void optimizer_worker(void*) {
            maintenance_cycle_snapshot.target_c==cycle_mode.hold_target_c)
             old_candidate=maintenance_cycle_snapshot.candidate;
         if(tariff_input) {
-            tariff_input->model=calibration_snapshot.model;
-            tariff_input->samples=calibration_snapshot.samples;
-            tariff_input->off_samples=calibration_snapshot.off_slots;
-            if(calibration_snapshot.state==CalibrationState::Degraded ||
-               calibration_snapshot.last_sample_utc<=0 ||
-               now-calibration_snapshot.last_sample_utc>6*3600)
+            tariff_input->model=calibration_snapshot->model;
+            tariff_input->samples=calibration_snapshot->samples;
+            tariff_input->off_samples=calibration_snapshot->off_slots;
+            if(calibration_snapshot->state==CalibrationState::Degraded ||
+               calibration_snapshot->last_sample_utc<=0 ||
+               now-calibration_snapshot->last_sample_utc>6*3600)
                 tariff_input->model.plausible=false;
         }
         xSemaphoreGive(lock_data);
@@ -4498,10 +4501,10 @@ static void status_endpoint() {
         const auto arb=arbitrate(inputs);
         const auto& mp=inputs.plan;
         xSemaphoreTake(lock_data,portMAX_DELAY);
-        const auto cal_state=calibration_snapshot.state;
-        const auto cal_block=calibration_snapshot.block;
-        const bool cal_has_samples=calibration_snapshot.samples>0;
-        const auto cal_slots=qualify_horizon(calibration_snapshot,now).slots;
+        const auto cal_state=calibration_snapshot->state;
+        const auto cal_block=calibration_snapshot->block;
+        const bool cal_has_samples=calibration_snapshot->samples>0;
+        const auto cal_slots=qualify_horizon(*calibration_snapshot,now).slots;
         const auto base=baseload_snapshot;
         scratch->authority=authority_snapshot;
         const auto& authority_info=scratch->authority;
@@ -4607,6 +4610,16 @@ static void status_endpoint() {
     cJSON_AddNumberToObject(root,"weather_last_fetch_utc",
                             static_cast<double>(weather.fetched_utc));
     cJSON_AddNumberToObject(root,"weather_points",weather.points);
+    cJSON_AddNumberToObject(root,"weather_last_attempt_utc",weather.fetch.last_attempt_utc);
+    cJSON_AddNumberToObject(root,"weather_next_retry_utc",weather.fetch.next_retry_utc);
+    cJSON_AddStringToObject(root,"weather_last_result",
+        enevina_firmware::weather_fetch_result_name(weather.fetch.last.result));
+    cJSON_AddNumberToObject(root,"weather_last_http",weather.fetch.last.http_status);
+    cJSON_AddNumberToObject(root,"weather_local_busy",weather.fetch.local_busy);
+    cJSON_AddNumberToObject(root,"weather_local_low_memory",weather.fetch.local_low_memory);
+    cJSON_AddNumberToObject(root,"weather_local_buffer",weather.fetch.local_buffer);
+    cJSON_AddNumberToObject(root,"weather_last_gate_free",weather.fetch.last.gate_free_internal);
+    cJSON_AddNumberToObject(root,"weather_last_gate_largest",weather.fetch.last.gate_largest_internal);
     cJSON_AddNumberToObject(root,"uptime_ms",millis());
     cJSON_AddNumberToObject(root,"boot_reset_reason_code",boot_reset_reason_code);
     cJSON_AddStringToObject(root,"firmware_version","c2.4-dev");
@@ -4868,7 +4881,7 @@ static void mpc_endpoint() {
     PlanRow* rows=rows_mem.get();          // trivially copyable PODs
     TrendPoint* trend=trend_mem.get();
     xSemaphoreTake(lock_data,portMAX_DELAY);
-    scratch->calibration=calibration_snapshot;
+    scratch->calibration=*calibration_snapshot;
     scratch->record=mpc_plan;
     const CalibrationReport& cal=scratch->calibration;
     const MpcPlanRecord& plan=scratch->record;
@@ -5603,6 +5616,15 @@ void setup() {
         Serial.println("C2_SHADOW_FATAL: expected >=7MB PSRAM unavailable");
         while(true) { delay(1000); }
     }
+    // PSRAM was checked above; do not start readers or control if the
+    // initial published model report cannot be constructed.
+    void* calibration_mem=heap_caps_malloc(sizeof(CalibrationReport),
+        MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!calibration_mem) {
+        Serial.println("MPC_INIT: PSRAM report allocation failed");
+        while(true)delay(1000);
+    }
+    calibration_snapshot=new(calibration_mem) CalibrationReport{};
     if(!enevina_firmware::network_budget_init()) {
         Serial.println("C24_FATAL: memory guard allocation failed");
         while(true) delay(1000);
