@@ -38,9 +38,10 @@ class CrashStackSource(unittest.TestCase):
         endpoint=MAIN.split('static void mpc_endpoint() {',1)[1].split('static void weather_forecast_endpoint()',1)[0]
         self.assertIn('sizeof(MpcWebScratch),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT',endpoint)
         self.assertIn('build_arbiter_input_into(scratch->input,',endpoint)
-        self.assertIn('scratch->calibration=calibration_snapshot;',endpoint)
+        self.assertIn('scratch->calibration=*calibration_snapshot;',endpoint)
         self.assertIn('scratch->record=mpc_plan;',endpoint)
         self.assertNotIn('const CalibrationReport cal=calibration_snapshot;',endpoint)
+        self.assertNotIn('const CalibrationReport cal=*calibration_snapshot;',endpoint)
         self.assertNotIn('const MpcPlanRecord plan=mpc_plan;',endpoint)
         self.assertNotIn('confirmed_shared_meter_identity(site_settings_snapshot())',endpoint)
         self.assertIn('baseload_current(base,base_scope.shared,now)',endpoint)

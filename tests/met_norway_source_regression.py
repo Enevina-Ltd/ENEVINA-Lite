@@ -20,7 +20,7 @@ class NorwegianWeather(unittest.TestCase):
     self.assertIn("met_expand_http(",WEATHER)
     self.assertIn("min_safe_retry",WEATHER)
     self.assertIn("http_status==304",WEATHER)
-    self.assertIn("http_status==429",WEATHER)
+    self.assertIn("d.http_status==429",(ROOT/"firmware/main/weather_retry.hpp").read_text())
     self.assertIn("CC BY 4.0",UI)
  def test_location_and_cache_switch(self):
     self.assertIn("weather_cache_version=3",CACHE)
